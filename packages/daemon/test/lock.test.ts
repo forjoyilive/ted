@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { readDaemonInfo } from '@ted/protocol'
+import { readDaemonInfo, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { DaemonAlreadyRunningError, type RunningDaemon, startDaemon } from '../src/index.ts'
 import { holdsLock, tryLock, waitForLock } from '../src/lock.ts'
@@ -53,7 +53,7 @@ test('the lock is released when the daemon process is killed', async () => {
 test('only one of several daemons starting at once wins', async () => {
   for (let trial = 0; trial < 150; trial++) {
     const results = await Promise.allSettled(
-      Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9' })),
+      Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9', lockWaitMs: 0 })),
     )
     const winners = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
     const losers = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []))
@@ -63,6 +63,14 @@ test('only one of several daemons starting at once wins', async () => {
     for (const reason of losers) expect(reason).toBeInstanceOf(DaemonAlreadyRunningError)
   }
 }, 60_000)
+
+test('a daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
+  const probe = tryLock(tedPaths(home).daemonLock)
+  setTimeout(() => probe?.release(), 300)
+  daemon = await startDaemon({ home, version: '9.9.9' })
+
+  expect(daemon.port).toBeGreaterThan(0)
+})
 
 test('a host waits out a brief probe of its lock, but not a lock someone keeps', async () => {
   const file = path.join(home, 'host.lock')
