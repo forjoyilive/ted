@@ -446,6 +446,7 @@ describe('starting when the blocker merges', () => {
     let client = await startTed(slowHosts)
     const gate = path.join(scratch, 'gate')
     const briefFile = path.join(scratch, 'brief.md')
+    const readNext = path.join(scratch, 'read-next')
     await writeFile(
       briefFile,
       '## Goal\n\nParse dates.\n\n## Decisions so far\n\nKeep the parser.\n\n## Current state\n\nParser half done.\n\n## Open questions\n\nNone.\n\n## Next step\n\nFinish integration.\n',
@@ -458,7 +459,13 @@ describe('starting when the blocker merges', () => {
         { run: advance },
         { run: ['ted', 'brief', 'write', '--file', briefFile] },
         { endTurn: true },
-        { readNextAfter: path.join(scratch, 'never-read-the-next-message') },
+        { readNextAfter: readNext },
+        {
+          everyMessage: [
+            { run: ['ted', 'task', 'block', '--by', blocker.displayId] },
+            { endTurn: true },
+          ],
+        },
       ),
       { start: true },
     )
@@ -485,6 +492,7 @@ describe('starting when the blocker merges', () => {
     const worktree = path.join(home, 'worktrees', task.displayId, 'widgets')
     const unfinished = path.join(worktree, 'parser.txt')
     await writeFile(unfinished, 'unfinished parser\n')
+    await writeFile(readNext, '')
 
     await block(client, task, blocker)
     await waitFor(client, task, (t) => t.status?.kind === 'blocked', 'to be Blocked')
