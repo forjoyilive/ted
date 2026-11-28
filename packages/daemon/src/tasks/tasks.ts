@@ -5301,6 +5301,20 @@ export function createTasks(options: {
   }
 
   let closed = false
+  const idleNudge = createIdleNudge({
+    store,
+    clock,
+    nudgeAfterMs: options.nudgeAfterMs ?? 60_000,
+    owed: leadOwed,
+    send: (runId, text) => runs.send(runId, text),
+    lastSaid,
+    liveLead,
+    find,
+    restartFromBrief,
+    closed: () => closed,
+    inBackground,
+  })
+
   const unsubscribe = store.subscribe((event) => {
     if (event.type !== 'run-updated' || event.run.taskId === undefined) return
     const { run } = event
@@ -10870,20 +10884,6 @@ export function createTasks(options: {
         ),
       )
     },
-  })
-
-  const idleNudge = createIdleNudge({
-    store,
-    clock,
-    nudgeAfterMs: options.nudgeAfterMs ?? 60_000,
-    owed: leadOwed,
-    send: (runId, text) => runs.send(runId, text),
-    lastSaid,
-    liveLead,
-    find,
-    restartFromBrief,
-    closed: () => closed,
-    inBackground,
   })
 
   const sendBackHold = createSendBackHold({

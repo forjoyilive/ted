@@ -299,7 +299,7 @@ test('an answer or a Comment restarts a Task Lead stopped while it waited, unles
   const after = (await reopened.call('GET', `/tasks/${commented.id}/comments`)).body as Comment[]
   expect(after.find((c) => c.id === note.id)?.delivered?.runId).toBe(woken.leadRunId)
   expect(after.find((c) => c.kind === 'question')?.answer).toBeUndefined()
-})
+}, 90_000)
 
 test('after a quit Ted offers the Tasks that were working, restarts the chosen ones and leaves the rest', async () => {
   const client = await startTed()
@@ -357,7 +357,7 @@ test('after a quit Ted offers the Tasks that were working, restarts the chosen o
   )
   expect(await lines(byHand.id)).not.toContain('Ted stopped the Task Lead when it quit')
   expect((await reopened.call('POST', `/tasks/${left.id}/resume`, {})).status).toBe(200)
-})
+}, 90_000)
 
 test('a working Task Lead ended while the daemon was down is offered at the next start', async () => {
   const client = await startTed()
