@@ -458,12 +458,7 @@ describe('starting when the blocker merges', () => {
         { run: advance },
         { run: ['ted', 'brief', 'write', '--file', briefFile] },
         { endTurn: true },
-        {
-          everyMessage: [
-            { run: ['ted', 'task', 'block', '--by', blocker.displayId] },
-            { endTurn: true },
-          ],
-        },
+        { readNextAfter: path.join(scratch, 'never-read-the-next-message') },
       ),
       { start: true },
     )
@@ -479,14 +474,10 @@ describe('starting when the blocker merges', () => {
       { start: true },
     )
     const failing = await create(client, steps(waitForBlocker, { endTurn: true }), { start: true })
-    // The Work message that follows Intake makes the stub block NB-3 on NB-1 itself, so
-    // the idle Run can stop before a poll sees it.
     const first = await waitFor(
       client,
       task,
-      (t) =>
-        t.stage === 'work' &&
-        (t.runs[0]?.state === 'idle' || (t.status?.kind === 'blocked' && t.runs.length === 0)),
+      (t) => t.stage === 'work' && t.runs[0]?.state === 'idle',
       'to work before waiting for a blocker',
       45_000,
     )

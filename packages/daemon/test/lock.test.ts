@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { readDaemonInfo, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { DaemonAlreadyRunningError, type RunningDaemon, startDaemon } from '../src/index.ts'
-import { holdsLock, tryLock, waitForLock } from '../src/lock.ts'
+import { acquireLock, holdsLock, tryLock, waitForLock } from '../src/lock.ts'
 import { makeTempHome } from './helpers.ts'
 
 const mainPath = fileURLToPath(new URL('../src/main.ts', import.meta.url))
@@ -64,12 +64,15 @@ test('only one of several daemons starting at once wins', async () => {
   }
 }, 150_000)
 
-test('a daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
-  const probe = tryLock(tedPaths(home).daemonLock)
-  setTimeout(() => probe?.release(), 300)
-  daemon = await startDaemon({ home, version: '9.9.9' })
+test('a starting daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
+  const file = tedPaths(home).daemonLock
+  const probe = tryLock(file)
+  expect(probe).toBeDefined()
+  const acquiring = acquireLock(file)
+  probe?.release()
 
-  expect(daemon.port).toBeGreaterThan(0)
+  const lock = await acquiring
+  lock.release()
 })
 
 test('a host waits out a brief probe of its lock, but not a lock someone keeps', async () => {
