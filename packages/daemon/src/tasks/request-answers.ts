@@ -46,6 +46,7 @@ import type { WorkflowResolution } from '../workflow/workflows.ts'
 import { answerMessage } from './answer-message.ts'
 import { entersMerge } from './cleanup.ts'
 import { type createFailureCases, failureText } from './failure-cases.ts'
+import type { IdleNudge } from './idle-nudge.ts'
 import { leadPending, mergeAnywayChoice, noCiAgainRepo, sendToLeadChoice } from './merge-watcher.ts'
 import { checkPreparationWorkflow } from './preparation.ts'
 import { approvedShape, createProposalTasks } from './proposal-tasks.ts'
@@ -143,8 +144,7 @@ export interface RequestAnswerPort {
   moveTask(taskId: string, factoryId: string, planKey: string): Promise<TaskMoved>
   tellChat(chatId: string, text: string): Promise<void>
   wake(): void
-  sendNudge(task: StoredTask, run: Run): Promise<void>
-  restartFromBrief(task: StoredTask, asked: Comment, answer: () => void): Promise<void>
+  idleNudge: Pick<IdleNudge, 'answer'>
   useDefaultModel(id: string): Promise<Task>
   linesText(comment: Comment): string | undefined
   gateName(comment: Comment): string
@@ -233,8 +233,7 @@ export function createRequestAnswers(
     moveTask,
     tellChat,
     wake,
-    sendNudge,
-    restartFromBrief,
+    idleNudge,
     useDefaultModel,
     linesText,
     gateName,
@@ -262,8 +261,6 @@ export function createRequestAnswers(
       automatic !== undefined,
       queueAnswer,
     )
-  const nudgeAgainChoice = 'Nudge again'
-  const restartFromBriefChoice = 'Restart from the brief'
   const useDefaultChoice = 'Use the default model'
   const retryChoice = 'Retry'
   function unanswered(comment: Comment): void {
@@ -1224,31 +1221,15 @@ export function createRequestAnswers(
         }
         return answered
       }
-      if (comment.purpose?.kind === 'idle-run' && choice === nudgeAgainChoice) {
-        const answered = answerRequest(task, comment, {
+      const idle = idleNudge.answer(task, comment, choice, (chosen) =>
+        answerRequest(task, comment, {
           kind: 'answered',
           at,
-          choice,
+          choice: chosen,
           ...(text !== '' && { text }),
-        })
-        const run = liveLead(find(task.id))
-        if (run) await sendNudge(task, run)
-        return answered
-      }
-      if (comment.purpose?.kind === 'idle-run' && choice === restartFromBriefChoice) {
-        const answered: Comment[] = []
-        await restartFromBrief(find(task.id), comment, () => {
-          answered.push(
-            answerRequest(task, comment, {
-              kind: 'answered',
-              at,
-              choice,
-              ...(text !== '' && { text }),
-            }),
-          )
-        })
-        return answered[0] ?? store.getComment(comment.id) ?? comment
-      }
+        }),
+      )
+      if (idle) return await idle
       const aboutModel = comment.purpose?.kind === 'model'
       if (comment.purpose?.kind === 'model' && choice === useDefaultChoice) {
         const run = liveLead(find(task.id))

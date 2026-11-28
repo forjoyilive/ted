@@ -17,6 +17,7 @@ import { diffTexts } from '../agents/diff.ts'
 import type { LoggedEvent, TedStore } from '../store/index.ts'
 import { type OvernightGuard, overnightGuardTexts } from '../workflow/resolve.ts'
 import { summary } from './github-activity.ts'
+import { nudgeMessage } from './idle-nudge.ts'
 import { depthNames } from './rounds.ts'
 
 export interface ThreadContext {
@@ -41,9 +42,6 @@ const planEndLines: Record<string, string> = {
   archived:
     'Planning chat archived without approval. Ted told the Task Lead to ask its size question again.',
 }
-
-export const nudgeMessage =
-  'Continue. If you need the human to decide or do something, ask with `ted outcome ask "<question>"`; a plain `ted comment` doesn’t wait for them. If you can’t go on, end your reply with one line that starts `Stuck because:` and says why; Ted shows that line to the human.'
 
 const agentNames: Record<string, string> = {
   claude: 'Claude',
