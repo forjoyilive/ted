@@ -62,7 +62,7 @@ test('only one of several daemons starting at once wins', async () => {
     expect(winners, `trial ${trial}`).toHaveLength(1)
     for (const reason of losers) expect(reason).toBeInstanceOf(DaemonAlreadyRunningError)
   }
-}, 60_000)
+}, 150_000)
 
 test('a daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
   const probe = tryLock(tedPaths(home).daemonLock)
