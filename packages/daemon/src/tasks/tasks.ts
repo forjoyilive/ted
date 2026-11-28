@@ -416,6 +416,7 @@ import {
   hierarchyChangedText,
   hierarchyText,
 } from './hierarchy-text.ts'
+import { createIdleNudge, type LeadOwed } from './idle-nudge.ts'
 import { createInFlight, hierarchyRefusal } from './in-flight.ts'
 import {
   answered as answeredItems,
@@ -569,7 +570,7 @@ import {
   type ReviewerChoice,
 } from './sub-agents.ts'
 import { titleFromText } from './task-title.ts'
-import { nudgeMessage, taskThreadEvents } from './thread.ts'
+import { taskThreadEvents } from './thread.ts'
 import { createTrackerConsent, type TrackerConsent } from './tracker-sync/consent.ts'
 import type { TrackerTaskActions } from './tracker-sync/sync.ts'
 import {
@@ -1097,8 +1098,6 @@ export function createTasks(options: {
       }),
     onReleased: () => void pump(),
   })
-  const nudgeTimers = new Map<string, Timer>()
-  const nudgeAfterMs = options.nudgeAfterMs ?? 60_000
   const stallAfterMs = options.stallAfterMs ?? 30 * 60_000
   const overnightSeen = new Map<string, boolean>()
   const mergeGuards = new Map<string, { key: string; guard: OvernightGuard | undefined }>()
@@ -5268,6 +5267,7 @@ export function createTasks(options: {
     task: StoredTask,
     asked: Comment,
     answer: () => void,
+    askAgain: () => void,
   ): Promise<void> {
     await leadLifecycle.restartFromBrief(
       task.id,
@@ -5287,7 +5287,7 @@ export function createTasks(options: {
         ].join('\n\n'),
       answer,
       {
-        askAgain: () => postIdleQuestion(task.id, asked.body),
+        askAgain,
         waitsForBlockers: () => unmergedBlockers(task.id).length > 0,
       },
     )
@@ -5306,7 +5306,7 @@ export function createTasks(options: {
     const { run } = event
     setImmediate(() => {
       if (closed) return
-      watchIdle(run)
+      idleNudge.runChanged(run)
       inBackground('update the model request', () => askAboutModel(run))
       if (run.taskId !== undefined) {
         const taskId = run.taskId
@@ -7007,8 +7007,7 @@ export function createTasks(options: {
           await options.chats?.()?.tellChat(chatId, text)
         },
         wake,
-        sendNudge,
-        restartFromBrief,
+        idleNudge,
         useDefaultModel,
         linesText,
         gateName,
@@ -10495,7 +10494,7 @@ export function createTasks(options: {
       await beginning.get(task.id)?.catch(() => undefined)
       settingUp.get(task.id)?.abort()
       await Promise.all(find(task.id).runs.map((run) => runs.stop(run.id)))
-      closeIdleQuestion(task.id, 'The Task was stopped.')
+      idleNudge.close(task.id, 'The Task was stopped.')
     } finally {
       store.setTaskStopping(task.id, false)
       stoppingByHand.delete(task.id)
@@ -10594,56 +10593,22 @@ export function createTasks(options: {
     return publicTask(task.id)
   }
 
-  function watchIdle(run: Run): void {
-    const timer = nudgeTimers.get(run.id)
-    if (run.state !== 'idle') {
-      timer?.cancel()
-      nudgeTimers.delete(run.id)
-      if (run.state === 'working' && run.taskId !== undefined) {
-        if (store.getTask(run.taskId)?.leadRunId === run.id) {
-          closeIdleQuestion(run.taskId, 'The Task Lead carried on.')
-        }
-      }
-      return
-    }
-    if (timer || run.taskId === undefined) return
-    const task = store.getTask(run.taskId)
-    const nudged = task ? nudgesSinceHeard(task, run.id) : 0
-    const next = clock.timeout(
-      () => {
-        nudgeTimers.delete(run.id)
-        if (!closed) inBackground('nudge the Task Lead', () => nudgeIfIdle(run.id))
-      },
-      nudgeAfterMs * (nudgeSteps[nudged] ?? 1),
-    )
-    next.unref()
-    nudgeTimers.set(run.id, next)
-  }
-
-  async function nudgeIfIdle(runId: string): Promise<void> {
-    const run = store.getRun(runId)
-    if (run?.state !== 'idle' || run.problem !== undefined || run.taskId === undefined) return
-    const task = store.getTask(run.taskId)
-    if (!task || task.leadRunId !== run.id || task.archived || task.stopped) return
-    if (task.stage === 'backlog' || task.stage === 'done') return
-    if (mergesHere(task.stage) && !leadPending(store, task.id)) return
-    if (inFlight.is(task.id, 'transition')) return
-    if (tedWorkingFor(task, run)) {
-      watchIdle(run)
-      return
-    }
+  function leadOwed(task: StoredTask, run: Run): LeadOwed {
+    if (mergesHere(task.stage) && !leadPending(store, task.id)) return 'owed'
+    if (inFlight.is(task.id, 'transition')) return 'owed'
+    if (tedWorkingFor(task, run)) return 'ted-working'
     if (
       inFlight.is(task.id, 'merging') ||
       task.pendingLeadMessages.length > 0 ||
       queuedAnswers(task.id).length > 0
     )
-      return
-    if (store.heldRuns().some((h) => h.taskId === task.id)) return
-    if (inFlight.is(task.id, 'stoppingForBlockers') || shouldStopForBlockers(task, run)) return
-    if (openRequests(task.id).some((c) => !isTrackerGroupAsk(c))) return
-    if (planningInChat(task.id)) return
-    if (nudgesSinceHeard(task, run.id) < nudgeSteps.length) await sendNudge(task, run)
-    else askAboutIdle(task, run)
+      return 'owed'
+    if (store.heldRuns().some((h) => h.taskId === task.id)) return 'owed'
+    if (inFlight.is(task.id, 'stoppingForBlockers') || shouldStopForBlockers(task, run))
+      return 'owed'
+    if (openRequests(task.id).some((c) => !isTrackerGroupAsk(c))) return 'owed'
+    if (planningInChat(task.id)) return 'owed'
+    return 'nothing'
   }
 
   function tedWorkingFor(task: StoredTask, lead: Run): boolean {
@@ -10655,60 +10620,17 @@ export function createTasks(options: {
     )
   }
 
-  function nudgesSinceHeard(task: StoredTask, runId: string): number {
-    const comments = store.listComments(task.id)
-    const heard = [
-      ...store.listStageEntries(task.id).map((e) => e.at),
-      ...comments.flatMap((c) => (c.author.kind === 'human' ? [c.createdAt] : [])),
-      ...comments.flatMap((c) => (c.answer === undefined ? [] : [c.answer.at])),
-    ].reduce(latest, '')
-    return store.nudgesSince(task.id, runId, heard)
-  }
-
-  async function sendNudge(task: Task, run: Run): Promise<void> {
-    store.leadNudged(task.id, run.id)
-    await runs.send(run.id, nudgeMessage)
-  }
-
-  function askAboutIdle(task: StoredTask, run: Run): void {
+  function lastSaid(run: Run): string | undefined {
     const agent = agents.get(run.agent)
     const spoke = runs.output.findLast(run.id, ({ line }) => {
       const text = agent.agentTextFrom(line)
       return text !== undefined && text.trim() !== ''
     })
-    const said = spoke && agent.agentTextFrom(spoke.line)
-    const reason = said === undefined ? undefined : stuckReason(said)
-    const stopped = `It stopped again after ${nudgeSteps.length} nudges without asking you anything`
-    postIdleQuestion(
-      task.id,
-      reason !== undefined
-        ? `${reason}\n\n${stopped}.`
-        : said === undefined
-          ? `${stopped}, and it wrote no message.`
-          : `${stopped} or saying why. Its last message:\n\n> ${oneLine(said, 500)}`,
-    )
-  }
-
-  function postIdleQuestion(taskId: string, body: string): void {
-    store.postComment({
-      taskId,
-      kind: 'question',
-      author: { kind: 'ted' },
-      title: idleTitle,
-      purpose: { kind: 'idle-run' },
-      body,
-      choices: [nudgeAgainChoice, restartFromBriefChoice],
-    })
+    return spoke && agent.agentTextFrom(spoke.line)
   }
 
   function openRequests(taskId: string): Comment[] {
     return store.listComments(taskId).filter((c) => c.kind !== 'note' && c.answer === undefined)
-  }
-
-  function closeIdleQuestion(taskId: string, text: string): void {
-    for (const question of openRequests(taskId).filter(isIdleQuestion)) {
-      store.answerComment(question.id, { kind: 'answered', at: new Date().toISOString(), text })
-    }
   }
 
   options.steering.addSource({
@@ -10813,14 +10735,7 @@ export function createTasks(options: {
     accepted(run, texts) {
       acknowledgeLeadMessages(run)
       markAccepted(run, texts)
-      const timer = nudgeTimers.get(run.id)
-      timer?.cancel()
-      nudgeTimers.delete(run.id)
-      setImmediate(() => {
-        if (closed) return
-        const now = store.getRun(run.id)
-        if (now) watchIdle(now)
-      })
+      idleNudge.accepted(run)
     },
     stoppedOutside(run, at) {
       const task = workingLead(run)
@@ -10955,6 +10870,20 @@ export function createTasks(options: {
         ),
       )
     },
+  })
+
+  const idleNudge = createIdleNudge({
+    store,
+    clock,
+    nudgeAfterMs: options.nudgeAfterMs ?? 60_000,
+    owed: leadOwed,
+    send: (runId, text) => runs.send(runId, text),
+    lastSaid,
+    liveLead,
+    find,
+    restartFromBrief,
+    closed: () => closed,
+    inBackground,
   })
 
   const sendBackHold = createSendBackHold({
@@ -11148,7 +11077,7 @@ export function createTasks(options: {
   }
 
   for (const run of store.listRuns()) {
-    if (run.state === 'idle' && run.taskId !== undefined) watchIdle(run)
+    if (run.state === 'idle' && run.taskId !== undefined) idleNudge.runChanged(run)
   }
 
   leadLifecycle.recoverStartup()
@@ -13841,8 +13770,7 @@ export function createTasks(options: {
       snoozeTimer?.cancel()
       releaseSnoozeIdle?.()
       stopBusyTimer()
-      for (const timer of nudgeTimers.values()) timer.cancel()
-      nudgeTimers.clear()
+      idleNudge.stop()
       unsubscribe()
       stopPumping()
       watch?.close()
@@ -14106,24 +14034,6 @@ const mergeOffMessage =
 
 function textOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-const idleTitle = 'The Task Lead is stuck'
-const nudgeAgainChoice = 'Nudge again'
-const restartFromBriefChoice = 'Restart from the brief'
-const nudgeSteps = [1, 5, 15]
-const stuckLine = /^[\s>*_-]*stuck because:[\s*_]*(.*?)[\s*_]*$/i
-
-function stuckReason(text: string): string | undefined {
-  const reason = text
-    .split('\n')
-    .map((line) => stuckLine.exec(line)?.[1] ?? '')
-    .findLast((found) => found !== '')
-  return reason === undefined ? undefined : oneLine(reason, 300)
-}
-
-function isIdleQuestion(comment: Comment): boolean {
-  return comment.purpose?.kind === 'idle-run' && comment.answer === undefined
 }
 
 const useDefaultChoice = 'Use the default model'

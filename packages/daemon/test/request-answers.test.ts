@@ -9,10 +9,12 @@ import {
   sizeChoices,
 } from '@ted/protocol'
 import { afterEach, beforeEach, expect, expectTypeOf, test, vi } from 'vitest'
+import { systemClock } from '../src/clock.ts'
 import { RequestError } from '../src/errors.ts'
 import { type NewComment, openStore, type TedStore } from '../src/store/index.ts'
 import type { RequestsArea } from '../src/store/requests.ts'
 import { answerMessage } from '../src/tasks/answer-message.ts'
+import { createIdleNudge, type IdleNudgeOptions } from '../src/tasks/idle-nudge.ts'
 import { linearConnector, linearRecords } from '../src/tasks/linear-sync.ts'
 import { createRequestAnswers, type RequestAnswerPort } from '../src/tasks/request-answers.ts'
 import { roundAnswerMessage } from '../src/tasks/rounds.ts'
@@ -28,6 +30,7 @@ let taskId: string
 let effects: string[]
 let archiveId = ''
 let port: RequestAnswerPort
+let restartFromBrief: IdleNudgeOptions['restartFromBrief']
 const unexpected = (): never => {
   throw new Error('unexpected effect')
 }
@@ -38,6 +41,10 @@ beforeEach(async () => {
   store = await openStore({ directory })
   taskId = (await store.createTask({ title: 'Answer requests' })).id
   effects = []
+  restartFromBrief = async (_task, asked, answer) => {
+    answer()
+    effects.push(`restarted:${asked.body}`)
+  }
   port = {
     store,
     find: (id) => {
@@ -131,13 +138,22 @@ beforeEach(async () => {
       effects.push(`chat:${chatId}:${text}`)
     },
     wake: () => {},
-    sendNudge: async () => {
-      effects.push('nudged')
-    },
-    restartFromBrief: async (_task, asked, answer) => {
-      answer()
-      effects.push(`restarted:${asked.body}`)
-    },
+    idleNudge: createIdleNudge({
+      store,
+      clock: systemClock,
+      nudgeAfterMs: 60_000,
+      owed: unexpected,
+      send: async () => {
+        effects.push('nudged')
+      },
+      lastSaid: unexpected,
+      liveLead: (task) => port.liveLead(task),
+      find: (id) => port.find(id),
+      restartFromBrief: (task, asked, answer, askAgain) =>
+        restartFromBrief(task, asked, answer, askAgain),
+      closed: () => false,
+      inBackground: unexpected,
+    }),
     useDefaultModel: async () => {
       effects.push('default-model')
       return port.find(taskId)
@@ -377,7 +393,7 @@ test('the stored idle purpose restarts from the brief after recording the answer
 })
 
 test('a refused Restart from the brief leaves the idle question open', async () => {
-  port.restartFromBrief = async () => {
+  restartFromBrief = async () => {
     throw new RequestError(409, 'Ted isn’t starting new work right now')
   }
   const comment = post({ kind: 'idle-run' }, { choices: ['Nudge again', 'Restart from the brief'] })

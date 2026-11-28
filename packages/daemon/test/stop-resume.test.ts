@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import type { Clock } from '../src/clock.ts'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
 import { loadRunTokens } from '../src/run-token.ts'
-import { nudgeMessage } from '../src/tasks/thread.ts'
+import { nudgeMessage } from '../src/tasks/idle-nudge.ts'
 import {
   api,
   commitToOrigin,
