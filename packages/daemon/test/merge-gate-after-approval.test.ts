@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises'
 import path from 'node:path'
-import { type Comment, type SendBack, type Task, tedPaths } from '@ted/protocol'
+import { type Comment, type RunChat, type SendBack, type Task, tedPaths } from '@ted/protocol'
 import { describe, expect, test } from 'vitest'
 import { loadRunTokens } from '../src/run-token.ts'
 import { api, commitToOrigin, tokenFor, waitUntil } from './helpers.ts'
@@ -243,6 +243,17 @@ describe('Sending after sign-off', () => {
       )
       return chat.started && chat.status === 'working' ? chat : undefined
     }, 'the Coordinator to start')
+    await waitUntil(async () => {
+      const { items, run } = await client.ok<RunChat>('GET', `/runs/${pending.leadRunId}/chat`)
+      const told = items.findIndex(
+        (item) => 'text' in item && item.text.includes('The human cancelled the merge'),
+      )
+      const replied = told >= 0 && items.slice(told + 1).some((item) => item.kind === 'agent')
+      const current = await getTask(client, task.id)
+      return replied && run.state !== 'working' && current.status?.kind !== 'working'
+        ? current
+        : undefined
+    }, 'the Task Lead to finish its turn on the cancelled merge')
     const coordinator = api(
       port,
       (await loadRunTokens(tedPaths(ctx.home).runTokenKey)).issue(started.runId),
