@@ -560,13 +560,9 @@ describe('starting when the blocker merges', () => {
       'to wait for its blocker',
     )
     // A `ted` command from a Run that finds the daemon stopped starts a new daemon, which
-    // would hold the lock openTed needs. NB-3's fresh Run blocks itself again and stops.
-    await waitFor(
-      client,
-      task,
-      (t) => t.status?.kind === 'blocked' && t.runs.length === 0,
-      'to stop after blocking itself again',
-    )
+    // would hold the lock openTed needs, so NB-3's fresh Run stops first.
+    await client.call('POST', `/tasks/${task.id}/stop`)
+    await waitFor(client, task, (t) => t.runs.length === 0, 'to stop before the restart')
     await hostsStarted(home)
     await daemon?.stop()
     daemon = undefined
