@@ -42,8 +42,9 @@ export async function waitForLock(lockPath: string, ms: number): Promise<Lock | 
   }
 }
 
-export function acquireLock(lockPath: string): Lock {
-  const lock = tryLock(lockPath)
+// A daemon that is stopping, or a brief isLockHeld probe, can hold the lock for a moment.
+export async function acquireLock(lockPath: string, waitMs = 2_000): Promise<Lock> {
+  const lock = await waitForLock(lockPath, waitMs)
   if (!lock) throw new DaemonAlreadyRunningError()
   return lock
 }

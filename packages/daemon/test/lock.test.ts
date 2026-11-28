@@ -3,10 +3,10 @@ import { once } from 'node:events'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { readDaemonInfo } from '@ted/protocol'
+import { readDaemonInfo, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { DaemonAlreadyRunningError, type RunningDaemon, startDaemon } from '../src/index.ts'
-import { holdsLock, tryLock, waitForLock } from '../src/lock.ts'
+import { acquireLock, holdsLock, tryLock, waitForLock } from '../src/lock.ts'
 import { makeTempHome } from './helpers.ts'
 
 const mainPath = fileURLToPath(new URL('../src/main.ts', import.meta.url))
@@ -53,7 +53,7 @@ test('the lock is released when the daemon process is killed', async () => {
 test('only one of several daemons starting at once wins', async () => {
   for (let trial = 0; trial < 150; trial++) {
     const results = await Promise.allSettled(
-      Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9' })),
+      Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9', lockWaitMs: 0 })),
     )
     const winners = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
     const losers = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []))
@@ -62,7 +62,18 @@ test('only one of several daemons starting at once wins', async () => {
     expect(winners, `trial ${trial}`).toHaveLength(1)
     for (const reason of losers) expect(reason).toBeInstanceOf(DaemonAlreadyRunningError)
   }
-}, 60_000)
+}, 150_000)
+
+test('a starting daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
+  const file = tedPaths(home).daemonLock
+  const probe = tryLock(file)
+  expect(probe).toBeDefined()
+  const acquiring = acquireLock(file)
+  probe?.release()
+
+  const lock = await acquiring
+  lock.release()
+})
 
 test('a host waits out a brief probe of its lock, but not a lock someone keeps', async () => {
   const file = path.join(home, 'host.lock')

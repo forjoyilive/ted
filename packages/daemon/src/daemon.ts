@@ -146,6 +146,7 @@ export interface DaemonOptions {
     logBytes?: number
   }
   runs?: { stopGraceMs?: number; inputAckMs?: number; inputRetries?: number; inputRetryMs?: number }
+  lockWaitMs?: number
   simulators?: { supported?: boolean; pollMs?: number; idleMs?: number }
   emulators?: { supported?: boolean; pollMs?: number; idleMs?: number; bootTimeoutMs?: number }
   online?: DaemonOnlineOptions
@@ -279,7 +280,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
     keyring:
       options.asana?.keyring ?? (await loadKeyring(process.env, process.platform, 'asana-oauth')),
   })
-  const lock = acquireLock(paths.daemonLock)
+  const lock = await acquireLock(paths.daemonLock, options.lockWaitMs)
   if (quitMarkedSync(options.home)) {
     lock.release()
     throw new QuitMarkedError()

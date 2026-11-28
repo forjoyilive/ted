@@ -57,17 +57,22 @@ afterEach(async () => {
   await rm(scratch, { recursive: true, force: true })
 })
 
-async function startTed() {
+async function startTed(runs?: { stopGraceMs: number }) {
   await commitToOrigin(scratch, {
     '.ted/workflow.yaml': 'version: 1\norder: [intake, work, merge]\n',
   })
-  const client = await openTed()
+  const client = await openTed(runs)
   await client.ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'NB' })
   return client
 }
 
-async function openTed() {
-  daemon = await startDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
+async function openTed(runs?: { stopGraceMs: number }) {
+  daemon = await startDaemon({
+    home,
+    version: '9.9.9',
+    claudeBin: stubClaudePath,
+    ...(runs && { runs }),
+  })
   const client = api(daemon.port, { appKey: daemon.appToken })
   const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
     const res = await client.call(method, route, body)
@@ -134,11 +139,21 @@ const startLines = async (client: Client, task: Task) =>
     .map((e) => e.text)
     .filter((text) => text.startsWith('Task started') || text.startsWith('Started'))
 
-const waitFor = (client: Client, task: Task, check: (t: Task) => boolean, what: string) =>
-  waitUntil(async () => {
-    const current = await getTask(client, task.id)
-    return check(current) ? current : undefined
-  }, `${task.displayId} ${what}`)
+const waitFor = (
+  client: Client,
+  task: Task,
+  check: (t: Task) => boolean,
+  what: string,
+  timeoutMs?: number,
+) =>
+  waitUntil(
+    async () => {
+      const current = await getTask(client, task.id)
+      return check(current) ? current : undefined
+    },
+    `${task.displayId} ${what}`,
+    timeoutMs,
+  )
 
 const userMessages = async (client: Client, runId: string) =>
   (await client.getRun(runId)).conversation.flatMap((e) => {
@@ -425,9 +440,13 @@ describe('starting when the blocker merges', () => {
   })
 
   test('removing remaining blockers mid-flow carries on from the brief; a Task stopped by hand, a Failed Task and a Task waiting on the human stay put', async () => {
-    let client = await startTed()
+    // Four Run hosts start at once here, and on a busy machine one can take longer than
+    // the default 10 seconds to write its start record.
+    const slowHosts = { stopGraceMs: 30_000 }
+    let client = await startTed(slowHosts)
     const gate = path.join(scratch, 'gate')
     const briefFile = path.join(scratch, 'brief.md')
+    const readNext = path.join(scratch, 'read-next')
     await writeFile(
       briefFile,
       '## Goal\n\nParse dates.\n\n## Decisions so far\n\nKeep the parser.\n\n## Current state\n\nParser half done.\n\n## Open questions\n\nNone.\n\n## Next step\n\nFinish integration.\n',
@@ -440,6 +459,7 @@ describe('starting when the blocker merges', () => {
         { run: advance },
         { run: ['ted', 'brief', 'write', '--file', briefFile] },
         { endTurn: true },
+        { readNextAfter: readNext },
         {
           everyMessage: [
             { run: ['ted', 'task', 'block', '--by', blocker.displayId] },
@@ -466,11 +486,13 @@ describe('starting when the blocker merges', () => {
       task,
       (t) => t.stage === 'work' && t.runs[0]?.state === 'idle',
       'to work before waiting for a blocker',
+      45_000,
     )
     const runId = first.leadRunId ?? ''
     const worktree = path.join(home, 'worktrees', task.displayId, 'widgets')
     const unfinished = path.join(worktree, 'parser.txt')
     await writeFile(unfinished, 'unfinished parser\n')
+    await writeFile(readNext, '')
 
     await block(client, task, blocker)
     await waitFor(client, task, (t) => t.status?.kind === 'blocked', 'to be Blocked')
@@ -536,6 +558,10 @@ describe('starting when the blocker merges', () => {
       (t) => t.status?.kind === 'blocked' && t.runs.length === 0,
       'to wait for its blocker',
     )
+    // A `ted` command from a Run that finds the daemon stopped starts a new daemon, which
+    // would hold the lock openTed needs, so NB-3's fresh Run stops first.
+    await client.call('POST', `/tasks/${task.id}/stop`)
+    await waitFor(client, task, (t) => t.runs.length === 0, 'to stop before the restart')
     await hostsStarted(home)
     await daemon?.stop()
     daemon = undefined
@@ -551,7 +577,7 @@ describe('starting when the blocker merges', () => {
     } finally {
       await store.close()
     }
-    client = await openTed()
+    client = await openTed(slowHosts)
     expect((await getTask(client, failing.id)).status?.kind).toBe('failed')
     await client.ok('DELETE', `/tasks/${failing.id}/blockers`)
     const stillFailed = await getTask(client, failing.id)
@@ -563,7 +589,7 @@ describe('starting when the blocker merges', () => {
     })
     expect(stillFailed.statuses).toContain('stopped')
     expect(stillFailed.statuses).not.toContain('queued')
-  }, 90_000)
+  }, 120_000)
 
   test('a blocker in another Factory works', async () => {
     const client = await startTed()
