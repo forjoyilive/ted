@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import { EventEmitter } from 'node:events'
 import {
   mkdir,
   mkdtemp,
@@ -68,6 +67,22 @@ async function editOutside(file: string, text: string) {
   const pending = path.join(home, 'pending-library-file')
   await writeFile(pending, text)
   await rename(pending, path.join(libraryDir(), file))
+}
+
+function announced(events: DaemonEvent[]): (string | undefined)[] {
+  return events.flatMap((e) => (e.type === 'library-changed' ? [e.version] : []))
+}
+
+async function announcedOnceThenEdited(events: DaemonEvent[], saved: string, note: string) {
+  await editOutside('notes.md', note)
+  await waitUntil(
+    async () => announced(events).some((version) => version !== saved) || undefined,
+    'the outside edit after the save',
+  )
+  const versions = announced(events)
+  expect(versions).toHaveLength(2)
+  expect(versions[0]).toBe(saved)
+  return versions[1]
 }
 
 function blobHash(text: string): string {
@@ -409,22 +424,14 @@ describe('Library settings', () => {
       expect(await libraryFile('workflow.yaml')).toBe(
         'version: 1\nstages:\n  merge:\n    enabled: true\n',
       )
-      await new Promise((resolve) => setTimeout(resolve, 500))
-      expect(events.filter((e) => e.type === 'library-changed')).toEqual([
-        { type: 'library-changed', version: fixed.version },
-      ])
+      await announcedOnceThenEdited(events, fixed.version, 'Edited after the save\n')
     } finally {
       subscription.close()
     }
   })
 
-  test('an outside edit the watcher never reports is still picked up', async () => {
-    const client = await start({
-      libraryWatch: {
-        watchDirectory: () => ({ on: () => undefined, close: () => undefined }),
-        recheckMs: 20,
-      },
-    })
+  test('an outside edit is picked up by the re-read, and each save is announced once', async () => {
+    const client = await start({ libraryWatch: { pollMs: 20 } })
     await client.view()
     const info = await readDaemonInfo(home)
     if (!info) throw new Error('no daemon.json')
@@ -444,33 +451,20 @@ describe('Library settings', () => {
       ])
 
       let version = view.version
-      for (const gate of [false, true, false]) {
+      for (const [round, gate] of [false, true, false].entries()) {
         events.length = 0
-        version = (await client.save({ stages: { design: { gate } } }, version)).version
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        expect(events.filter((e) => e.type === 'library-changed')).toEqual([
-          { type: 'library-changed', version },
-        ])
+        const saved = (await client.save({ stages: { design: { gate } } }, version)).version
+        const edited = await announcedOnceThenEdited(events, saved, `Edited after save ${round}\n`)
+        if (!edited) throw new Error('no version for the outside edit')
+        version = edited
       }
     } finally {
       subscription.close()
     }
   })
 
-  test('external edits refresh an inherited Workflow after the Library watcher fails', async () => {
-    const watcher = new EventEmitter()
-    let watcherClosed = false
-    const client = await start({
-      libraryWatch: {
-        watchDirectory: () => ({
-          on: (event, listener) => watcher.on(event, listener),
-          close: () => {
-            watcherClosed = true
-          },
-        }),
-        pollMs: 20,
-      },
-    })
+  test('external edits refresh an inherited Workflow', async () => {
+    const client = await start({ libraryWatch: { pollMs: 20 } })
     const factory = await client.ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'LW' })
     const route = `/factories/${factory.id}/settings`
     await waitUntil(async () => (await client.call('GET', route)).status === 200, 'the clone')
@@ -482,11 +476,6 @@ describe('Library settings', () => {
     const events: DaemonEvent[] = []
     const subscription = await appClient(info, daemon?.appToken).subscribe((e) => events.push(e))
     try {
-      watcher.emit(
-        'error',
-        Object.assign(new Error('too many open files, watch'), { code: 'EMFILE' }),
-      )
-      expect(watcherClosed).toBe(true)
       await mkdir(path.join(libraryDir(), 'stages'), { recursive: true })
       const stage = path.join(libraryDir(), 'stages', 'design.md')
       for (const text of ['# First external edit\n', '# Second external edit\n']) {

@@ -24,11 +24,13 @@ import { openStore, type TedStore } from '../src/store/index.ts'
 import type { TaskTreeArea } from '../src/store/task-tree.ts'
 import {
   api,
+  cleanUpAll,
   commitToOrigin,
   hostsStarted,
   killRunHosts,
   makeOriginRepo,
   makeTempHome,
+  stopDaemonWithin,
   stubClaudePath,
   waitUntil,
 } from './helpers.ts'
@@ -50,11 +52,15 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  await daemon?.stop()
+  const stopping = daemon
+  const [testHome, removeTestHome, testScratch] = [home, cleanup, scratch]
   daemon = undefined
-  await killRunHosts(home)
-  await cleanup()
-  await rm(scratch, { recursive: true, force: true })
+  await cleanUpAll([
+    ['stopping the daemon', () => stopDaemonWithin(stopping)],
+    ['killing Run hosts', () => killRunHosts(testHome)],
+    ['removing the home', removeTestHome],
+    ['removing the scratch folder', () => rm(testScratch, { recursive: true, force: true })],
+  ])
 })
 
 async function startTed(runs?: { stopGraceMs: number }) {
