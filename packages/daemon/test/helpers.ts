@@ -436,6 +436,27 @@ export async function pretendStateSchemaChanged(home: string): Promise<void> {
   }
 }
 
+// LiveStore's file layer takes no SQLite locks and its leader writes from a worker thread,
+// so a read during a write sees that write's journal as a crash's and is refused.
+export function readOpenStoreFile<T>(file: string, read: (db: DatabaseSync) => T): T {
+  const pause = new Int32Array(new SharedArrayBuffer(4))
+  for (;;) {
+    const db = new DatabaseSync(file, { readOnly: true })
+    try {
+      return read(db)
+    } catch (error) {
+      if (
+        !(error instanceof Error && error.message.includes('attempt to write a readonly database'))
+      ) {
+        throw error
+      }
+    } finally {
+      db.close()
+    }
+    Atomics.wait(pause, 0, 0, 1)
+  }
+}
+
 export async function editEventlog(home: string, sql: string): Promise<void> {
   const dir = path.join(home, 'store', 'ted')
   const file = (await storeDbFiles(dir)).find((f) => f.startsWith('eventlog'))
