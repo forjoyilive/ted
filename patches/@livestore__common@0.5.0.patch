@@ -1,0 +1,24 @@
+diff --git a/dist/rematerialize-from-eventlog.js b/dist/rematerialize-from-eventlog.js
+index d3632ec3e4d0e671b201cc0715c09c3ffb028c61..28899a35894da07a8e590dea731b506dc9a2e722 100644
+--- a/dist/rematerialize-from-eventlog.js
++++ b/dist/rematerialize-from-eventlog.js
+@@ -48,14 +48,14 @@ dbState, schema, onProgress, materializeEvent, batchSize = STATE_REBUILD_BATCH_S
+             yield* Effect.logWarning(`Schema hash mismatch for event definition ${row.name}. Trying to materialize event anyway.`);
+         }
+         // Checking whether the schema has changed in an incompatible way
+-        yield* Schema.decodeUnknownEffect(eventDef.schema)(args).pipe(Effect.mapError((cause) => UnknownError.make({
+-            cause,
+-            note: `\
++        yield* Schema.decodeUnknownEffect(eventDef.schema)(args).pipe(Effect.mapError((cause) => {
++            const note = `\
+ There was an error during rematerializing from the eventlog while decoding
+ the persisted event args for event definition "${row.name}".
+ This likely means the schema has changed in an incompatible way.
+-`,
+-        })));
++`;
++            return Object.assign(UnknownError.make({ cause, note }), { message: note });
++        }));
+         yield* materializeEvent(eventEncoded, { skipEventlog: true });
+     });
+     const stmt = dbEventlog.prepare(sql `\

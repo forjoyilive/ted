@@ -9,8 +9,9 @@ import { markEventsSynced } from './sync-head.ts'
 const read = reader()
 const args = read.object(getWorkerArgs().extraArgs, 'extraArgs')
 const directory = read.string(args, 'directory')
-const progress = sendOpenProgress(read.string(args, 'progressChannel'))
-if (read.boolean(args, 'countEvents')) progress.total(await eventCount(directory))
+if (read.boolean(args, 'countEvents')) {
+  sendOpenProgress(read.string(args, 'progressChannel'), await eventCount(directory))
+}
 const marked = await markEventsSynced(directory)
 if (marked.kind === 'failed') {
   console.error(

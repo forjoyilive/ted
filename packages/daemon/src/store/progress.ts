@@ -4,6 +4,7 @@ import type { OpenProgress } from './types.ts'
 
 const forwardEvery = 100
 const flushAfterMs = 50
+const lastCountsWaitMs = 2_000
 
 let onMaterialized: ((count: number) => void) | undefined
 
@@ -15,26 +16,40 @@ export function receiveOpenProgress(
   channel.unref()
   let done = 0
   let total = 0
+  let finished: (() => void) | undefined
   channel.onmessage = (message) => {
     const data: Untyped = message instanceof MessageEvent ? message.data : undefined
     if (isObject(data) && isInteger(data.total)) {
       total = data.total
       return
     }
+    if (isObject(data) && data.finished === true) {
+      finished?.()
+      return
+    }
     if (!isInteger(data)) return
     done += data
     onProgress?.({ done: Math.min(done, total), total })
   }
-  return (opened: boolean) => {
-    channel.postMessage('opened')
+  return async (opened: boolean) => {
+    if (opened && onProgress) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, lastCountsWaitMs)
+        finished = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        channel.postMessage('opened')
+      })
+    }
     channel.close()
-    if (opened && done < total) onProgress?.({ done: total, total })
   }
 }
 
-export function sendOpenProgress(channelName: string) {
+export function sendOpenProgress(channelName: string, total: number): void {
   const channel = new BroadcastChannel(channelName)
   channel.unref()
+  channel.postMessage({ total })
   let pending = 0
   let timer: NodeJS.Timeout | undefined
   const flush = () => {
@@ -46,18 +61,14 @@ export function sendOpenProgress(channelName: string) {
   }
   channel.onmessage = () => {
     onMaterialized = undefined
-    clearTimeout(timer)
+    flush()
+    channel.postMessage({ finished: true })
     channel.close()
   }
   onMaterialized = (count) => {
     pending += count
     if (pending >= forwardEvery) flush()
     else timer ??= setTimeout(flush, flushAfterMs)
-  }
-  return {
-    total(count: number) {
-      channel.postMessage({ total: count })
-    },
   }
 }
 

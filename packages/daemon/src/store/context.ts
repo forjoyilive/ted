@@ -91,7 +91,14 @@ import {
   type WaitingRequest,
   type WorktreeCommandOutcome,
 } from '@ted/protocol'
-import { isInteger, isObject, isOneOf, parseJson, type Untyped } from '@ted/protocol/parse'
+import {
+  isInteger,
+  isObject,
+  isOneOf,
+  isString,
+  parseJson,
+  type Untyped,
+} from '@ted/protocol/parse'
 import { planTitle as titleFromMessage } from '@ted/protocol/plan'
 import {
   compareStages,
@@ -271,10 +278,9 @@ function describeOpenError(error: unknown): string {
   for (let at: unknown = error; at !== undefined && at !== null; ) {
     const current = at as { message?: unknown; note?: unknown; cause?: unknown }
     const note = typeof current.note === 'string' ? current.note : ''
-    event ??= /event definition "([^"]+)"/.exec(note)?.[1]
-    if (typeof current.message === 'string' && current.message.trim() !== '') {
-      message = current.message
-    }
+    const text = isString(current.message) ? current.message : ''
+    event ??= /event definition "([^"]+)"/.exec(`${note} ${text}`)?.[1]
+    if (text.trim() !== '') message = text
     at = current.cause
   }
   const text = message.replace(/\s+/g, ' ').trim() || 'unknown error'
@@ -385,12 +391,12 @@ export async function openContext({
     }),
     disableDevtools: true,
   }).then(
-    (opened) => {
-      stopProgress(true)
+    async (opened) => {
+      await stopProgress(true)
       return opened
     },
-    (error: unknown) => {
-      stopProgress(false)
+    async (error: unknown) => {
+      await stopProgress(false)
       throw new Error(describeOpenError(error), { cause: error })
     },
   )
