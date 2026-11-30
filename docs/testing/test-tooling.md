@@ -71,7 +71,7 @@ How a rerun skips files that passed:
 ## Stalled test threads
 
 - Most daemon tests start the daemon inside the Vitest worker, so synchronous work in the daemon runs on the thread that Vitest’s test and hook timeouts need. While that thread is blocked, no timeout fires.
-- `packages/daemon/test/support/setup.ts` starts a watchdog thread (`support/stall-watchdog.ts`) in every test file. When the test thread has not run for 15 s, it prints a `TED_TEST_STALL` line with the file, the test and the thread’s JavaScript stack. At 60 s it prints it again and kills the test file’s process, which Vitest reports as “Worker exited unexpectedly with signal SIGKILL”, and the run goes on with the next file. A thread stuck in a synchronous system call gets no stack, only a note saying so.
+- `packages/daemon/test/support/setup.ts` starts a watchdog thread (`support/stall-watchdog.ts`) in every test file. When the test thread has not run for 15 s, it prints a `TED_TEST_STALL` line with the file, the test and the thread’s JavaScript stack. At 60 s it prints it again and kills the test file’s process, which Vitest reports as “Worker exited unexpectedly with signal SIGKILL”, and the run goes on with the next file. A thread stuck in a synchronous system call has no JavaScript stack to show; on macOS the watchdog then prints the test thread’s native stack from `/usr/bin/sample` (up to 120 lines), so the report names the call that blocked.
 
 ## Retries in the `electron` project
 

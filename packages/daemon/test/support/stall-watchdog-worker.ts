@@ -1,6 +1,11 @@
+import { execFile } from 'node:child_process'
 import { writeSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { Session } from 'node:inspector/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { parentPort, workerData } from 'node:worker_threads'
 
 interface WatchdogData {
@@ -30,6 +35,29 @@ function frameLine(frame: CallFrame, scripts: Map<string, string>): string {
   return `    at ${frame.functionName || '<anonymous>'} (${where}:${frame.location.lineNumber + 1})`
 }
 
+const nativeLines = 120
+
+async function nativeStack(): Promise<string> {
+  if (process.platform !== 'darwin') return ''
+  const dir = await mkdtemp(join(tmpdir(), 'ted-stall-'))
+  try {
+    const file = join(dir, 'sample.txt')
+    await promisify(execFile)('/usr/bin/sample', [String(pid), '2', '-mayDie', '-file', file], {
+      timeout: 20_000,
+    })
+    const lines = (await readFile(file, 'utf8')).split('\n')
+    const start = lines.findIndex((line) => line.includes('com.apple.main-thread'))
+    if (start < 0) return ''
+    const end = lines.findIndex((line, i) => i > start && /^ {4}\d+ Thread_/.test(line))
+    const main = lines.slice(start, end < 0 ? undefined : end).slice(0, nativeLines)
+    return `\n    Native stack of the test thread (/usr/bin/sample):\n${main.join('\n')}`
+  } catch (error) {
+    return `\n    (no native stack: ${error instanceof Error ? error.message : String(error)})`
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
 async function mainThreadStack(): Promise<string> {
   const session = new Session()
   try {
@@ -49,7 +77,9 @@ async function mainThreadStack(): Promise<string> {
       })(),
       sleep(pauseMs).then(() => undefined),
     ])
-    if (!frames) return '    (stuck outside JavaScript, in a native or synchronous system call)'
+    if (!frames) {
+      return `    (stuck outside JavaScript, in a native or synchronous system call)${await nativeStack()}`
+    }
     await session.post('Debugger.resume').catch(() => undefined)
     return frames
       .slice(0, 20)
