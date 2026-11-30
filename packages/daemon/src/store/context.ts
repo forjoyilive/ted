@@ -137,6 +137,7 @@ import {
 import { createFailureStore } from './failures.ts'
 import { eventlogFile, storeId } from './files.ts'
 import { intervalBoundaries } from './interval-schema.ts'
+import { waitForLeader } from './persisted.ts'
 import { receiveOpenProgress } from './progress.ts'
 import { legacyPurpose, structuralPurpose } from './request-purpose.ts'
 import {
@@ -228,8 +229,6 @@ export const linearSteps = ['started', 'review', 'done'] as const
 function pick(values: Record<string, unknown>, names: string[]): Record<string, unknown> {
   return Object.fromEntries(Object.entries(values).filter(([name]) => names.includes(name)))
 }
-
-const persistTimeoutMs = 10_000
 
 const runFields = [
   'id',
@@ -459,27 +458,12 @@ export async function openContext({
   }) as typeof store.commit
 
   const internals = store[StoreInternalsSymbol]
-  const persisted = async () => {
-    const committed = Effect.runSync(internals.syncProcessor.syncState.get).localHead
-    let deadline = Date.now() + persistTimeoutMs
-    let last: typeof committed | undefined
-    for (;;) {
-      const written = (await Effect.runPromise(internals.clientSession.leaderThread.syncState.get))
-        .localHead
-      if (
-        written.global > committed.global ||
-        (written.global === committed.global && written.client >= committed.client)
-      ) {
-        return
-      }
-      if (last && (written.global !== last.global || written.client !== last.client)) {
-        deadline = Date.now() + persistTimeoutMs
-      }
-      last = written
-      if (Date.now() > deadline) throw new Error('the event log did not save in time')
-      await new Promise((resolve) => setTimeout(resolve, 1))
-    }
-  }
+  const persisted = () =>
+    waitForLeader(
+      Effect.runSync(internals.syncProcessor.syncState.get).localHead,
+      async () =>
+        (await Effect.runPromise(internals.clientSession.leaderThread.syncState.get)).localHead,
+    )
 
   const allFactories = queryDb(factories.orderBy('createdAt', 'asc'))
   const allTasks = queryDb(tasks.orderBy('number', 'asc'))
