@@ -406,13 +406,13 @@ import { createGitHubSync } from './github-sync.ts'
 import { createPullRequestWatch } from './github-watch.ts'
 import { createHeldRequests } from './held-requests.ts'
 import {
-  type HierarchyMember,
-  type HierarchyView,
-  hierarchyChangedText,
-  hierarchyText,
-} from './hierarchy-text.ts'
+  unfinishedChildren as childrenUnfinished,
+  createHierarchy,
+  unmergedBlockers as unmergedOf,
+} from './hierarchy.ts'
+import { hierarchyText } from './hierarchy-text.ts'
 import { createIdleNudge, type LeadOwed } from './idle-nudge.ts'
-import { createInFlight, hierarchyRefusal } from './in-flight.ts'
+import { createInFlight } from './in-flight.ts'
 import {
   answered as answeredItems,
   answeredSince,
@@ -1487,6 +1487,24 @@ export function createTasks(options: {
   const pullRequestQueue = new Map<string, Promise<void>>()
   const clearingAway = new Map<string, Promise<void>>()
   const removingFactories = new Set<string>()
+  const taskTree = createHierarchy({
+    store,
+    find,
+    inFlight,
+    hasLiveRun,
+    hasLiveLead: (task) => liveLead(task) !== undefined,
+    beginning,
+    stoppingByHand,
+    mergeWatching: (taskId) => mergeWatcher.inFlight(taskId),
+    removingFactories,
+    statusOf: (taskId) => publicTask(taskId).status?.kind,
+    wakeAfterRemoval,
+    archivedFamily,
+    tell: (taskId, text) =>
+      inBackground('tell the Task Lead its hierarchy changed', async () => {
+        await deliver(find(taskId), text)
+      }),
+  })
   const mergePollMs = options.mergePollMs ?? 30_000
   const ciStuckMs = options.ciStuckMs ?? { noChecks: 10 * 60_000, pending: 60 * 60_000 }
   const watch =
@@ -5336,8 +5354,9 @@ export function createTasks(options: {
       ...(doneParent !== undefined && { doneParent }),
       parentRefusal: (taskId) => {
         try {
-          requireHierarchyIdle([taskId])
-          if (taskId !== doneParent || find(taskId).stage !== 'done') safeParent(find(taskId))
+          taskTree.requireIdle([taskId])
+          if (taskId !== doneParent || find(taskId).stage !== 'done')
+            taskTree.requireSafeParent(find(taskId))
           return undefined
         } catch (error) {
           return error instanceof Error ? error.message : String(error)
@@ -5594,7 +5613,7 @@ export function createTasks(options: {
           allowance: remaining,
           unchanged,
         })
-        const created = [task.id, ...descendants(task.id)].flatMap((id) => {
+        const created = [task.id, ...taskTree.descendants(task.id)].flatMap((id) => {
           const made = store.getTask(id)
           return made ? [{ taskId: made.id, displayId: made.displayId }] : []
         })
@@ -5673,7 +5692,7 @@ export function createTasks(options: {
           { allowance: remaining, unchanged },
         )
         return {
-          created: 1 + descendants(task.id).length,
+          created: 1 + taskTree.descendants(task.id).length,
           entry: {
             identifier: issue.identifier,
             title: task.title,
@@ -5864,9 +5883,9 @@ export function createTasks(options: {
       const id = 'taskId' in parent ? parent.taskId : result.created.get(parent.gid)?.id
       return id === undefined ? [] : [id]
     })
-    for (const id of new Set([...existingParents, ...heldIds])) holdParent(id)
+    taskTree.hold(new Set([...existingParents, ...heldIds]))
     for (const id of reread) if (!heldIds.includes(id)) wakeTask(id)
-    tellHierarchyChanged([...existingParents, ...plan.links.map((link) => link.taskId)])
+    taskTree.tell([...existingParents, ...plan.links.map((link) => link.taskId)])
     const startAll = resolution !== undefined && !held && input.start === true
     if (startAll) {
       const cause: StartCause | undefined = automation && { cause: 'automation' }
@@ -6218,7 +6237,7 @@ export function createTasks(options: {
         : resumeSession === undefined && isCleanup(current.stage)
           ? cleanupStage.progress(task.id, resolution.workflow)
           : undefined
-    const hierarchyPrompt = hierarchyText(hierarchyView(task.id))
+    const hierarchyPrompt = hierarchyText(taskTree.view(task.id))
     const prompt = [
       overnightGuidance(overnightMode, task.setup),
       ...pending.map((message) => message.text),
@@ -6730,7 +6749,7 @@ export function createTasks(options: {
         archiveAsked: (task, options) => {
           const revision =
             options.hierarchyRevision ??
-            (underToArchive(task.id).length === 0 ? hierarchyRevision(task.factoryId) : undefined)
+            (underToArchive(task.id).length === 0 ? taskTree.revision(task.factoryId) : undefined)
           const chosen = {
             ...options,
             ...(revision !== undefined && { hierarchyRevision: revision }),
@@ -8027,40 +8046,6 @@ export function createTasks(options: {
     return task
   }
 
-  function hierarchyRevision(factoryId: string): string {
-    return createHash('sha256')
-      .update(
-        JSON.stringify(
-          store
-            .listTasks()
-            .filter((task) => task.factoryId === factoryId)
-            .sort((a, b) => a.id.localeCompare(b.id))
-            .map((task) => [
-              task.id,
-              task.parentId,
-              task.childIds,
-              task.stage,
-              task.archived,
-              task.blockedBy,
-              task.status,
-              task.runs,
-              task.updatedAt,
-              task.merged,
-            ]),
-        ),
-      )
-      .digest('hex')
-  }
-
-  function hierarchy(ref: string, caller?: Caller): TaskHierarchy {
-    const task = caller?.kind === 'run' ? ownTask(ref, caller).task : find(ref)
-    return {
-      parentId: task.parentId ?? null,
-      childIds: store.childrenOf(task.id),
-      revision: hierarchyRevision(task.factoryId),
-    }
-  }
-
   async function requestArchive(
     ref: string,
     caller: Caller,
@@ -8197,140 +8182,7 @@ export function createTasks(options: {
   }
 
   function underToArchive(taskId: string): string[] {
-    return descendants(taskId).filter((id) => !find(id).archived)
-  }
-
-  function descendants(taskId: string): string[] {
-    const found: string[] = []
-    const seen = new Set([taskId])
-    const walk = (id: string) => {
-      for (const child of store.childrenOf(id)) {
-        if (seen.has(child)) throw new RequestError(409, 'Task hierarchy contains a cycle')
-        seen.add(child)
-        found.push(child)
-        walk(child)
-      }
-    }
-    walk(taskId)
-    return found
-  }
-
-  function hierarchyMember(taskId: string, depth = 0): HierarchyMember {
-    const task = find(taskId)
-    return {
-      displayId: task.displayId,
-      title: task.title,
-      stage: task.stage,
-      merged: store.isMerged(task.id),
-      archived: task.archived !== undefined,
-      children:
-        depth > 20 ? [] : store.childrenOf(task.id).map((id) => hierarchyMember(id, depth + 1)),
-    }
-  }
-
-  function hierarchyView(taskId: string): HierarchyView {
-    const task = find(taskId)
-    const parentId = store.parentOf(task.id)
-    return {
-      displayId: task.displayId,
-      parent: parentId === undefined ? undefined : hierarchyMember(parentId),
-      children: store.childrenOf(task.id).map((id) => hierarchyMember(id)),
-    }
-  }
-
-  function tellHierarchyChanged(ids: readonly (string | undefined)[]): void {
-    for (const id of new Set(ids)) {
-      if (id === undefined || !store.getTask(id) || !liveLead(find(id))) continue
-      const text = hierarchyChangedText(hierarchyView(id))
-      inBackground('tell the Task Lead its hierarchy changed', async () => {
-        await deliver(find(id), text)
-      })
-    }
-  }
-
-  function hierarchyPreview(ref: string): TaskHierarchyPreview {
-    const task = find(ref)
-    return {
-      revision: hierarchyRevision(task.factoryId),
-      descendants: descendants(task.id).map((id) => {
-        const child = find(id)
-        return { id, displayId: child.displayId, title: child.title }
-      }),
-      archivedWith: task.archived ? archivedFamily(task.id) : [],
-    }
-  }
-
-  function requireHierarchyRevision(task: StoredTask, revision?: string): void {
-    if (!revision || revision !== hierarchyRevision(task.factoryId))
-      throw new RequestError(
-        409,
-        'Hierarchy changed or was not confirmed; read the hierarchy preview and confirm again',
-      )
-  }
-
-  function safeParent(task: StoredTask): void {
-    const queued = store.queue().some((entry) => entry.id === task.id)
-    if (
-      task.archived ||
-      task.stage === 'done' ||
-      hasLiveRun(task) ||
-      inFlight.busy(task.id, ['hierarchy', 'deleting', 'transition', 'held']) ||
-      beginning.has(task.id) ||
-      stoppingByHand.has(task.id) ||
-      mergeWatcher.inFlight(task.id) ||
-      store.mergePending(task.id) ||
-      !(task.stage === 'backlog' || queued || task.stopped || task.waitsForBlockers)
-    ) {
-      throw new RequestError(
-        409,
-        `${task.displayId} cannot change its children now. ${task.stage === 'done' ? 'Done parents stay closed; use Unlink and restore for an archived child.' : task.archived ? 'Restore the parent first.' : 'Stop the parent and wait for its Runs, checks and transitions to finish, then try again.'}`,
-      )
-    }
-  }
-
-  function requireHierarchyIdle(ids: readonly string[]): void {
-    for (const id of ids) {
-      if (inFlight.inHierarchyWork(id) || removingFactories.has(find(id).factoryId))
-        throw hierarchyRefusal(find(id).displayId)
-    }
-  }
-
-  function holdParent(taskId: string): void {
-    if (unmergedBlockers(taskId).length > 0 && store.queue().some((q) => q.id === taskId))
-      store.waitForBlockers(taskId)
-  }
-
-  function releaseParent(taskId: string, wasBlocked: boolean): void {
-    const task = find(taskId)
-    if (!wasBlocked) return
-    if (
-      unmergedBlockers(taskId).length > 0 &&
-      (task.preparation !== 'ready' || store.childrenOf(taskId).length > 0)
-    )
-      return
-    if (
-      unmergedBlockers(taskId).length === 0 &&
-      store.madeParent(taskId) &&
-      store.childrenOf(taskId).some((c) => store.isMerged(c))
-    ) {
-      wakeAfterRemoval(taskId)
-      return
-    }
-    if (task.stage === 'backlog') {
-      if (task.startRequested && unmergedBlockers(taskId).length === 0) {
-        wakeAfterRemoval(taskId)
-        return
-      }
-      if (task.startRequested) store.setStartRequested(taskId, false)
-      store.stopTask(taskId, { runs: 0, why: 'blockers-removed' })
-    } else if (
-      (task.preparation === 'ready' ||
-        task.waitsForBlockers ||
-        store.queue().some((entry) => entry.id === taskId)) &&
-      !liveLead(task) &&
-      !task.archived
-    )
-      carryOnOrStop(taskId)
+    return taskTree.descendants(taskId).filter((id) => !find(id).archived)
   }
 
   function wakeAfterRemoval(taskId: string): void {
@@ -8338,64 +8190,19 @@ export function createTasks(options: {
     wakeTask(taskId)
   }
 
-  function needsTheUser(taskId: string): boolean {
-    const task = find(taskId)
-    const status = publicTask(taskId).status?.kind
-    return task.preparation === 'ready' || status === 'failed' || status === 'waiting-on-you'
-  }
-
-  function carryOnOrStop(taskId: string): void {
-    const task = find(taskId)
-    const queued = store.queue().some((entry) => entry.id === taskId)
-    if (
-      unmergedBlockers(taskId).length > 0 ||
-      needsTheUser(taskId) ||
-      !(task.waitsForBlockers || queued)
-    ) {
-      store.stopTask(taskId, { runs: 0, why: 'blockers-removed' })
-    } else if (task.waitsForBlockers) {
-      wakeAfterRemoval(taskId)
-    }
-  }
-
-  function setParent(ref: string, input: SetTaskParentRequest): Task {
-    const task = find(ref)
-    requireHierarchyRevision(task, input.revision)
-    const parent = input.parentId === null ? undefined : find(input.parentId)
-    const old = task.parentId ? find(task.parentId) : undefined
-    requireHierarchyIdle([task.id, ...[old, parent].flatMap((t) => (t ? [t.id] : []))])
-    if (parent?.factoryId !== undefined && parent.factoryId !== task.factoryId)
-      throw new RequestError(409, 'Parent and child must belong to the same Factory')
-    if (parent?.id === task.id) throw new RequestError(409, 'A Task cannot parent itself')
-    if (parent?.id === old?.id) return publicTask(task.id)
-    if (old) safeParent(old)
-    if (parent) {
-      safeParent(parent)
-      if (cycleFrom(task.id, parent.id))
-        throw new RequestError(409, 'Parent link would create a hierarchy or blocker cycle')
-    }
-    const wasBlocked = old !== undefined && unmergedBlockers(old.id).length > 0
-    store.setTaskParent(task.id, parent?.id ?? null)
-    if (old) releaseParent(old.id, wasBlocked)
-    if (parent) holdParent(parent.id)
-    tellHierarchyChanged([task.id, old?.id, parent?.id])
-    return publicTask(task.id)
-  }
-
   function archivePlan(ref: string, revision?: string, detach = false) {
     const task = live(ref)
-    const children = descendants(task.id)
-    if (children.length > 0) requireHierarchyRevision(task, revision)
+    const children = taskTree.descendants(task.id)
+    if (children.length > 0) taskTree.requireRevision(task, revision)
     const ids = [task.id, ...children]
-    requireHierarchyIdle(ids)
+    taskTree.requireIdle(ids)
     const parent = task.parentId ? find(task.parentId) : undefined
-    if (parent && !store.isMerged(task.id)) safeParent(parent)
+    const change = taskTree.changing(parent, parent !== undefined && !store.isMerged(task.id))
     return {
       task,
       ids: detach ? [task.id] : ids,
       direct: store.childrenOf(task.id).filter((id) => !find(id).archived),
-      parent,
-      wasBlocked: parent !== undefined && unmergedBlockers(parent.id).length > 0,
+      change,
     }
   }
 
@@ -8408,7 +8215,7 @@ export function createTasks(options: {
     }: ArchiveTaskRequest = {},
   ): Task {
     const detach = choice === 'detach'
-    const { task, ids, direct, parent, wasBlocked } = archivePlan(ref, revision, detach)
+    const { task, ids, direct, change } = archivePlan(ref, revision, detach)
     const archived: string[] = []
     for (const id of [...ids].reverse()) {
       const current = find(id)
@@ -8421,14 +8228,14 @@ export function createTasks(options: {
     }
     if (detach) {
       for (const child of direct) store.setTaskParent(child, null)
-      tellHierarchyChanged(direct)
+      taskTree.tell(direct)
     } else if (ids.length > 1) {
       store.recordTreeArchive(
         task.id,
         archived.filter((id) => id !== task.id),
       )
     }
-    if (parent) releaseParent(parent.id, wasBlocked)
+    change.release()
     wake()
     return publicTask(task.id)
   }
@@ -8486,7 +8293,7 @@ export function createTasks(options: {
         !liveLead(current) &&
         !current.archived
       ) {
-        carryOnOrStop(taskId)
+        taskTree.carryOnOrStop(taskId)
       }
     }
   }
@@ -8506,7 +8313,7 @@ export function createTasks(options: {
     if (dependent.archived && !restoring.has(id)) return false
     if (inFlight.is(id, 'deleting')) return false
     if (store.blockers(id).some((link) => link.blockerId === taskId)) return false
-    if (cycleFrom(taskId, id)) return false
+    if (taskTree.wouldCycle(taskId, id)) return false
     const holds = !store.isMerged(taskId) && store.queue().some((q) => q.id === id)
     const midFlow = dependent.repos.some((r) => !r.removed)
     const then = !holds ? undefined : midFlow ? 'wait' : 'backlog'
@@ -8588,7 +8395,7 @@ export function createTasks(options: {
     const together = new Set(store.archivedWith(rootId))
     const restored = new Set([rootId])
     const family: string[] = []
-    for (const id of descendants(rootId)) {
+    for (const id of taskTree.descendants(rootId)) {
       const parentId = store.parentOf(id)
       if (!together.has(id) || !find(id).archived || !parentId || !restored.has(parentId)) continue
       restored.add(id)
@@ -8646,12 +8453,13 @@ export function createTasks(options: {
     const parent = task.parentId ? find(task.parentId) : undefined
     const family = input.children === 'restore' ? archivedFamily(task.id) : []
     const affected = [task.id, ...(parent ? [parent.id] : []), ...family]
-    requireHierarchyIdle(affected)
+    taskTree.requireIdle(affected)
     if (parent && input.unlinkParent) {
-      requireHierarchyRevision(task, input.hierarchyRevision)
-      if (parent.stage !== 'done' && !parent.archived) safeParent(parent)
+      taskTree.requireRevision(task, input.hierarchyRevision)
+      if (parent.stage !== 'done' && !parent.archived) taskTree.requireSafeParent(parent)
     }
-    if (parent && !input.unlinkParent && !store.isMerged(task.id)) safeParent(parent)
+    if (parent && !input.unlinkParent && !store.isMerged(task.id))
+      taskTree.requireSafeParent(parent)
     const hierarchyDone = inFlight.mark(affected, 'hierarchy')
     try {
       if (parent && input.unlinkParent) {
@@ -8662,13 +8470,13 @@ export function createTasks(options: {
       const restoring = new Set([task.id, ...family])
       await restoreArchived(task.id, restoring)
       for (const id of family) await restoreArchived(id, restoring)
-      for (const id of [...family].reverse()) holdParent(id)
-      if (family.length > 0) holdParent(task.id)
-      if (parent && !input.unlinkParent) holdParent(parent.id)
+      for (const id of [...family].reverse()) taskTree.hold([id])
+      if (family.length > 0) taskTree.hold([task.id])
+      if (parent && !input.unlinkParent) taskTree.hold([parent.id])
     } finally {
       hierarchyDone()
     }
-    if (parent) tellHierarchyChanged([task.id])
+    if (parent) taskTree.tell([task.id])
     await pump()
     wake()
     return publicTask(task.id)
@@ -8677,9 +8485,9 @@ export function createTasks(options: {
   async function remove(ref: string, input: DeleteTaskRequest): Promise<void> {
     const task = find(ref)
     if (removingFactories.has(task.factoryId)) return removeOne(ref)
-    const children = descendants(task.id)
+    const children = taskTree.descendants(task.id)
     if (children.length > 0) {
-      requireHierarchyRevision(task, input.hierarchyRevision)
+      taskTree.requireRevision(task, input.hierarchyRevision)
       if (!input.children)
         throw new RequestError(
           409,
@@ -8687,23 +8495,23 @@ export function createTasks(options: {
         )
     }
     const parent = task.parentId ? find(task.parentId) : undefined
-    if (parent) safeParent(parent)
+    if (parent) taskTree.requireSafeParent(parent)
     const ids = input.children === 'delete' ? [task.id, ...children] : [task.id]
     const affected = [...new Set([...ids, ...children, ...(parent ? [parent.id] : [])])]
-    requireHierarchyIdle(affected)
-    const wasBlocked = parent !== undefined && unmergedBlockers(parent.id).length > 0
+    taskTree.requireIdle(affected)
+    const change = taskTree.changing(parent, false)
     const hierarchyDone = inFlight.mark(affected, 'hierarchy')
     try {
       if (parent) store.setTaskParent(task.id, null)
       if (input.children !== 'delete') {
         const direct = store.childrenOf(task.id)
         for (const id of direct) store.setTaskParent(id, null)
-        tellHierarchyChanged(direct)
+        taskTree.tell(direct)
       }
-      if (parent) releaseParent(parent.id, wasBlocked)
+      change.release()
       for (const id of [...ids].reverse()) await removeOne(id)
     } finally {
-      if (parent) releaseParent(parent.id, wasBlocked)
+      change.release()
       hierarchyDone()
     }
     if (parent && store.blockersRemoved(parent.id)) wakeTask(parent.id)
@@ -9004,7 +8812,7 @@ export function createTasks(options: {
           ...first.members.map((m) => m.id),
           ...(parentId === undefined ? [] : [parentId]),
         ]
-        requireHierarchyIdle(affected)
+        taskTree.requireIdle(affected)
         const hierarchyDone = inFlight.mark(affected, 'hierarchy')
         try {
           return await moveHeld(first, factoryId, by, planKey)
@@ -10024,29 +9832,12 @@ export function createTasks(options: {
     ].join('\n\n')
   }
 
-  function cycleFrom(blockerId: string, taskId: string): string[] | undefined {
-    const seen = new Set<string>()
-    const walk = (id: string): string[] | undefined => {
-      if (id === taskId) return [id]
-      if (seen.has(id)) return undefined
-      seen.add(id)
-      for (const link of store.blockers(id)) {
-        const rest = walk(link.blockerId)
-        if (rest) return [id, ...rest]
-      }
-      return undefined
-    }
-    return walk(blockerId)
-  }
-
   function unfinishedChildren(taskId: string): boolean {
-    return store
-      .blockers(taskId)
-      .some((link) => link.kind === 'child' && !link.merged && !link.satisfied)
+    return childrenUnfinished(store, taskId)
   }
 
   function unmergedBlockers(taskId: string) {
-    return store.blockers(taskId).filter((b) => !b.merged && !b.satisfied)
+    return unmergedOf(store, taskId)
   }
 
   function shouldStopForBlockers(task: StoredTask, run: Run): boolean {
@@ -11265,7 +11056,7 @@ export function createTasks(options: {
       repair = find(selection.taskId)
       if (repair.factoryId !== task.factoryId || repair.archived || repair.stage === 'done')
         throw new RequestError(409, 'choose an open repair Task in the same Factory')
-      if (repair.id === task.id || cycleFrom(repair.id, task.id))
+      if (repair.id === task.id || taskTree.wouldCycle(repair.id, task.id))
         throw new RequestError(409, 'this repair would create a blocker cycle')
       store.approveRepair(approval, repair)
     } else {
@@ -11711,9 +11502,9 @@ export function createTasks(options: {
       const parent = find(parentRef)
       if (!factory || parent.factoryId !== factory.id)
         throw new RequestError(409, 'Parent and child must belong to the same Factory')
-      requireHierarchyIdle([parent.id])
-      safeParent(parent)
-      if (blockers.some((id) => cycleFrom(id, parent.id)))
+      taskTree.requireIdle([parent.id])
+      taskTree.requireSafeParent(parent)
+      if (blockers.some((id) => taskTree.wouldCycle(id, parent.id)))
         throw new RequestError(409, 'Parent link would create a hierarchy or blocker cycle')
       return parent
     }
@@ -11745,7 +11536,7 @@ export function createTasks(options: {
     )
     if (creator) {
       requireSameCreator(caller, creator.task.id)
-      requireHierarchyIdle([creator.task.id])
+      taskTree.requireIdle([creator.task.id])
       refuseLeadLimit(find(creator.task.id))
     }
     const parent = child ? creator?.task : parentFor()
@@ -11823,8 +11614,8 @@ export function createTasks(options: {
       }),
     })
     if (parent) {
-      holdParent(parent.id)
-      tellHierarchyChanged([parent.id])
+      taskTree.hold([parent.id])
+      taskTree.tell([parent.id])
     }
     if (issue) noteUnfetched(task.id, issue, linearFiles)
     if (automation && issue) linearConsent.askGroup(task.id, automation.name, issue.team)
@@ -11843,7 +11634,7 @@ export function createTasks(options: {
       !githubIntake &&
       startNow === true
     ) {
-      for (const id of descendants(task.id)) {
+      for (const id of taskTree.descendants(task.id)) {
         await queueAndAnswer(id, automation && { cause: 'automation' }).catch((error: unknown) => {
           console.error(redactSecrets(`couldn’t start ${find(id).displayId}: ${String(error)}`))
         })
@@ -12261,9 +12052,11 @@ export function createTasks(options: {
       return asanaSync.consent.forgetGroup(factoryId, project, list)
     },
 
-    hierarchy,
-    hierarchyPreview,
-    setParent,
+    hierarchy: (ref, caller) =>
+      taskTree.read(caller?.kind === 'run' ? ownTask(ref, caller).task : find(ref)),
+    hierarchyPreview: (ref) => taskTree.preview(find(ref)),
+    setParent: (ref, input) =>
+      publicTask(taskTree.setParent(find(ref), input.parentId, input.revision)),
     archive: archiveHierarchy,
     requestArchive,
     requestMove,
@@ -12288,7 +12081,7 @@ export function createTasks(options: {
             t.factoryId === factory.id &&
             t.stage === 'done' &&
             !t.archived &&
-            descendants(t.id).every((id) => find(id).archived),
+            taskTree.descendants(t.id).every((id) => find(id).archived),
         )
       for (const task of done) archiveNow(find(task.id), false)
       if (done.length > 0) wake()
@@ -12341,7 +12134,7 @@ export function createTasks(options: {
         throw new RequestError(409, `${task.displayId} can’t block itself`)
       }
       if (task.stage === 'done') throw new RequestError(409, `${task.displayId} is done`)
-      const cycle = cycleFrom(blocker.id, task.id)
+      const cycle = taskTree.wouldCycle(blocker.id, task.id)
       if (cycle) {
         const ids = [task.id, ...cycle].map((id) => store.getTask(id)?.displayId ?? id)
         throw new RequestError(
