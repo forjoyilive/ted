@@ -1,3 +1,5 @@
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { isMainThread, Worker } from 'node:worker_threads'
 
 export const stallWarnMs = 15_000
@@ -17,7 +19,10 @@ export function startStallWatchdog(options: {
 }): StallWatchdog | undefined {
   if (!isMainThread) return undefined
   const beats = new Int32Array(new SharedArrayBuffer(4))
-  const worker = new Worker(new URL('./stall-watchdog-worker.ts', import.meta.url), {
+  // In jsdom test files Vite rewrites a relative URL built from import.meta.url into a web
+  // asset URL, which Worker refuses, so build a file path instead.
+  const workerFile = join(dirname(fileURLToPath(import.meta.url)), 'stall-watchdog-worker.ts')
+  const worker = new Worker(workerFile, {
     workerData: {
       beats,
       file: options.file,

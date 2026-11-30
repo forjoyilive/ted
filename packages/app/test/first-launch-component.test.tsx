@@ -329,6 +329,28 @@ test.each(['not-installed', 'too-old'] as const)(
   },
 )
 
+test('Check again re-checks agents and integrations and is disabled while checking', async () => {
+  const noModels = 'Pi lists no models. Add a model to Pi, then choose Check again.'
+  const a = await open([health(), health({ agent: 'pi', state: 'unavailable', reason: noModels })])
+  const pi = within(await screen.findByRole('group', { name: 'Pi' }))
+  await pi.findByText(noModels)
+  const agentCheck = deferred<AgentHealth[]>()
+  a.handle('checkAgentHealth', () => agentCheck.promise)
+  a.handle('checkIntegrations', () => integrations)
+  const checkAgain = button('Check again')
+  await user().click(checkAgain)
+  expect(a.request).toHaveBeenCalledWith('checkAgentHealth')
+  expect(a.request).toHaveBeenCalledWith('checkIntegrations')
+  expect(checkAgain.disabled).toBe(true)
+  await act(async () => {
+    a.emit({ type: 'agent-health-changed', health: health({ agent: 'pi' }) })
+    agentCheck.resolve([health(), health({ agent: 'pi' })])
+  })
+  await pi.findByText('Ready')
+  expect(pi.queryByText(noModels)).toBeNull()
+  expect(checkAgain.disabled).toBe(false)
+})
+
 test('Try with sample data opens it in another window, and says what went wrong when it can’t', async () => {
   const a = await open([
     health({ state: 'not-installed' }),
