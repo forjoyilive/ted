@@ -52,6 +52,7 @@ const commit = async (file: string, content: string) => {
 
 const plainWorkflow = (): ResolvedWorkflow => {
   const workflow = resolveWorkflow([])
+  workflow.order = ['work', 'validate', 'review', 'merge']
   workflow.stages = ['work', 'validate', 'review', 'merge']
   workflow.settings.stages.review = { gate: true }
   return workflow
