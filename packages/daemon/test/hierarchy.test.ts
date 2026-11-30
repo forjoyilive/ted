@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import type { BlockerLink, QueuedTask, StoredTask } from '../src/store/index.ts'
-import { createHierarchy, type HierarchyStore } from '../src/tasks/hierarchy.ts'
+import { createHierarchy, type HierarchyStore, unfinishedChildren } from '../src/tasks/hierarchy.ts'
 import type { InFlightKind } from '../src/tasks/in-flight.ts'
 
 function family() {
@@ -113,6 +113,7 @@ function family() {
 
   return {
     hierarchy,
+    store,
     add,
     update,
     find,
@@ -206,7 +207,7 @@ describe('releasing a parent after a link goes', () => {
   })
 
   test('wakes a split parent whose remaining children have merged', () => {
-    const f = parentOf(['c1', 'c2'], { stage: 'work', waitsForBlockers: true })
+    const f = parentOf(['c1', 'c2'])
     f.madeParents.add('p')
     f.merged.add('c1')
     unlink(f, 'c2')
@@ -244,6 +245,13 @@ describe('releasing a parent after a link goes', () => {
     f.statuses.set('p', 'waiting-on-you')
     unlink(f, 'c')
     expect(f.log).toEqual(['stop p blockers-removed'])
+  })
+
+  test('leaves a queued working parent that was not waiting for blockers', () => {
+    const f = parentOf(['c'], { stage: 'work' })
+    f.queued.push('p')
+    unlink(f, 'c')
+    expect(f.log).toEqual([])
   })
 
   test('leaves a working parent whose Task Lead is live', () => {
@@ -305,4 +313,17 @@ describe('setting a parent', () => {
       /P has a hierarchy operation underway/,
     )
   })
+})
+
+test('only unmerged children that are not archived count as unfinished', () => {
+  const f = family()
+  f.add('p')
+  f.add('merged', { parentId: 'p' })
+  f.add('archived', { parentId: 'p', archived: {} as NonNullable<StoredTask['archived']> })
+  f.add('manual')
+  f.merged.add('merged')
+  f.manual.set('p', ['manual'])
+  expect(unfinishedChildren(f.store, 'p')).toBe(false)
+  f.add('open', { parentId: 'p' })
+  expect(unfinishedChildren(f.store, 'p')).toBe(true)
 })

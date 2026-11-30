@@ -410,7 +410,11 @@ import {
 import { createGitHubSync } from './github-sync.ts'
 import { createPullRequestWatch } from './github-watch.ts'
 import { createHeldRequests } from './held-requests.ts'
-import { createHierarchy, unmergedBlockers as unmergedOf } from './hierarchy.ts'
+import {
+  unfinishedChildren as childrenUnfinished,
+  createHierarchy,
+  unmergedBlockers as unmergedOf,
+} from './hierarchy.ts'
 import { hierarchyText } from './hierarchy-text.ts'
 import { createIdleNudge, type LeadOwed } from './idle-nudge.ts'
 import { createInFlight } from './in-flight.ts'
@@ -8461,7 +8465,7 @@ export function createTasks(options: {
     const ids = [task.id, ...children]
     taskTree.requireIdle(ids)
     const parent = task.parentId ? find(task.parentId) : undefined
-    const change = taskTree.changing(parent, !store.isMerged(task.id))
+    const change = taskTree.changing(parent, parent !== undefined && !store.isMerged(task.id))
     return {
       task,
       ids: detach ? [task.id] : ids,
@@ -8759,10 +8763,11 @@ export function createTasks(options: {
         )
     }
     const parent = task.parentId ? find(task.parentId) : undefined
-    const change = taskTree.changing(parent, true)
+    if (parent) taskTree.requireSafeParent(parent)
     const ids = input.children === 'delete' ? [task.id, ...children] : [task.id]
     const affected = [...new Set([...ids, ...children, ...(parent ? [parent.id] : [])])]
     taskTree.requireIdle(affected)
+    const change = taskTree.changing(parent, false)
     const hierarchyDone = inFlight.mark(affected, 'hierarchy')
     try {
       if (parent) store.setTaskParent(task.id, null)
@@ -10096,9 +10101,7 @@ export function createTasks(options: {
   }
 
   function unfinishedChildren(taskId: string): boolean {
-    return store
-      .blockers(taskId)
-      .some((link) => link.kind === 'child' && !link.merged && !link.satisfied)
+    return childrenUnfinished(store, taskId)
   }
 
   function unmergedBlockers(taskId: string) {

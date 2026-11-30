@@ -67,6 +67,12 @@ export function unmergedBlockers(store: Pick<TedStore, 'blockers'>, taskId: stri
   return store.blockers(taskId).filter((b) => !b.merged && !b.satisfied)
 }
 
+export function unfinishedChildren(store: Pick<TedStore, 'blockers'>, taskId: string): boolean {
+  return store
+    .blockers(taskId)
+    .some((link) => link.kind === 'child' && !link.merged && !link.satisfied)
+}
+
 export function createHierarchy(options: HierarchyOptions): Hierarchy {
   const { store, find, inFlight } = options
   const blockersLeft = (taskId: string) => unmergedBlockers(store, taskId).length
