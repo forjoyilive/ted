@@ -28,7 +28,7 @@ export interface Backups {
   find(name: string): Promise<Backup | undefined>
   takePreUpdate(dataFrom: string | undefined): Promise<Backup>
   saveBeforeRestore(dataFrom: string | undefined): Promise<Backup>
-  takeDaily(exportEventlog: () => EventlogCopy): Promise<Backup | undefined>
+  takeDaily(exportEventlog: () => Promise<EventlogCopy>): Promise<Backup | undefined>
   restore(name: string, beforeSwap: () => Promise<void>): Promise<void>
   newestPreUpdate(readableBy: string): Promise<Backup | undefined>
 }
@@ -215,7 +215,7 @@ export function createBackups(options: {
           const today = `daily-${day(now())}`
           if ((await list()).some((b) => b.name === today)) return undefined
           return take('daily', options.version, async (target) => {
-            const eventlog = exportEventlog()
+            const eventlog = await exportEventlog()
             const folder = path.join(target, 'store', storeFolder)
             await mkdir(folder, { recursive: true, mode: 0o700 })
             await writeFile(path.join(folder, path.basename(eventlog.fileName)), eventlog.data, {

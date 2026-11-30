@@ -1,0 +1,13 @@
+diff --git a/dist/client-session/adapter.js b/dist/client-session/adapter.js
+index c1394ca2df4f0533352c2d97de54f65f87b32c5c..92c9c84a3f692dc8503a5713659b122d62188a69 100644
+--- a/dist/client-session/adapter.js
++++ b/dist/client-session/adapter.js
+@@ -288,7 +288,7 @@ const makeWorkerLeaderThread = ({ shutdown, storeId, clientId, sessionId, worker
+             storageMode: 'persisted',
+         },
+         export: runInWorker('Export', worker.Export({})).pipe(Effect.timeoutOrDie(10_000), Effect.withSpan('@livestore/adapter-node:client-session:export')),
+-        getEventlogData: Effect.die('Not implemented'),
++        getEventlogData: runInWorker('ExportEventlog', worker.ExportEventlog({})),
+         syncState: Subscribable.make({
+             get: runInWorker('GetLeaderSyncState', worker.GetLeaderSyncState({})).pipe(Effect.withSpan('@livestore/adapter-node:client-session:getLeaderSyncState')),
+             changes: runInWorkerStream('SyncStateStream', worker.SyncStateStream({})).pipe(Stream.orDie),

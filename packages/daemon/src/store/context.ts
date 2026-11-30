@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { makeAdapter } from '@livestore/adapter-node'
+import { makeWorkerAdapter } from '@livestore/adapter-node'
 import { createStorePromise, queryDb, StoreInternalsSymbol } from '@livestore/livestore'
 import {
   type Activity,
@@ -104,7 +104,6 @@ import { type MoveAsk, readMoveAsk } from '@ted/protocol/task-move'
 import { Effect } from 'effect'
 import { totalMemory } from '../busy.ts'
 import { isDiskFullError } from '../disk.ts'
-import { redactSecrets } from '../redact.ts'
 import { queueOrder } from '../tasks/queue.ts'
 import {
   commentBox,
@@ -129,9 +128,9 @@ import {
   type StoredCoordinator,
 } from './coordinators.ts'
 import { createFailureStore } from './failures.ts'
-import { eventCount, eventlogFile, storeId } from './files.ts'
+import { eventlogFile, storeId } from './files.ts'
 import { intervalBoundaries } from './interval-schema.ts'
-import { countMaterialized } from './progress.ts'
+import { receiveOpenProgress } from './progress.ts'
 import { legacyPurpose, structuralPurpose } from './request-purpose.ts'
 import {
   agentPauses,
@@ -184,7 +183,6 @@ import {
   taskSources,
   tasks,
 } from './schema.ts'
-import { markEventsSynced } from './sync-head.ts'
 import { createTaskHistory } from './task-history.ts'
 import { taskTokens } from './task-tokens.ts'
 import { createTestInvocationStore } from './test-invocations.ts'
@@ -375,27 +373,27 @@ export async function openContext({
   directory: string
   onProgress?: (progress: OpenProgress) => void
 }) {
-  const total = onProgress ? await eventCount(directory) : 0
-  let done = 0
-  const marked = await markEventsSynced(directory)
-  if (marked.kind === 'failed') {
-    console.error(
-      redactSecrets(
-        `marking the event log as synced failed, so LiveStore keeps every event in memory: ${marked.reason}`,
-      ),
-    )
-  }
-  countMaterialized(onProgress && (() => onProgress({ done: Math.min(++done, total), total })))
+  const progressChannel = `ted-store-progress-${randomUUID()}`
+  const stopProgress = receiveOpenProgress(progressChannel, onProgress)
   const store = await createStorePromise({
     schema,
     storeId,
-    adapter: makeAdapter({ storage: { type: 'fs', baseDirectory: directory } }),
+    adapter: makeWorkerAdapter({
+      storage: { type: 'fs', baseDirectory: directory },
+      workerUrl: new URL('./leader-worker.ts', import.meta.url),
+      workerExtraArgs: { directory, progressChannel, countEvents: onProgress !== undefined },
+    }),
     disableDevtools: true,
-  })
-    .catch((error: unknown) => {
+  }).then(
+    (opened) => {
+      stopProgress(true)
+      return opened
+    },
+    (error: unknown) => {
+      stopProgress(false)
       throw new Error(describeOpenError(error), { cause: error })
-    })
-    .finally(() => countMaterialized(undefined))
+    },
+  )
   const eventlogName = path.basename((await eventlogFile(directory)) ?? 'eventlog.db')
 
   const writeListeners = new Set<(error?: unknown) => void>()
@@ -460,7 +458,8 @@ export async function openContext({
     let deadline = Date.now() + persistTimeoutMs
     let last: typeof committed | undefined
     for (;;) {
-      const written = Effect.runSync(internals.clientSession.leaderThread.syncState.get).localHead
+      const written = (await Effect.runPromise(internals.clientSession.leaderThread.syncState.get))
+        .localHead
       if (
         written.global > committed.global ||
         (written.global === committed.global && written.client >= committed.client)
