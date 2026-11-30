@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AgentKind,
@@ -37,7 +37,6 @@ import type {
   ClarifyDepth,
   Comment,
   CommentAnswer,
-  CommentGate,
   CommitChanges,
   CreatedTask,
   DaemonEvent,
@@ -88,7 +87,6 @@ import type {
   RunMessage,
   RunSlots,
   SandboxAccess,
-  SandboxAccessChange,
   SaveSettingsResult,
   SendBack,
   SendBackCause,
@@ -287,7 +285,6 @@ import type {
   TedStore,
 } from '../store/index.ts'
 import { messageOf } from '../text.ts'
-import { workflowAccessChanges } from '../workflow/access.ts'
 import { resolveAgentChoices } from '../workflow/agent-choices.ts'
 import {
   type AgentChoice,
@@ -303,7 +300,6 @@ import {
   boardStages,
   type OvernightGuard,
   onDefaultBranch,
-  overnightGuardTexts,
   type ResolvedWorkflow,
   setupWorkflow,
   withForcedGates,
@@ -336,7 +332,7 @@ import {
   planAsanaImport,
 } from './asana-import.ts'
 import { asanaTracker, createAsanaSync } from './asana-sync.ts'
-import { ordinaryAutopilotRequest, taskAutopilot, unvettedReason } from './autopilot.ts'
+import { ordinaryAutopilotRequest, taskAutopilot } from './autopilot.ts'
 import {
   type BaseConflict,
   baseCheckTimeoutMs,
@@ -365,7 +361,6 @@ import {
   readOutput,
   summary,
   tedSettingsCheck,
-  touchesSettings,
 } from './checks.ts'
 import {
   acceptedCiCase,
@@ -553,6 +548,7 @@ import {
 import { createSendBackHold, reviewReturn } from './send-back-hold.ts'
 import { approvedApps, approvedChecks, setupWorktreeDifferences } from './setup-access.ts'
 import { setupAgentDifferences } from './setup-agents.ts'
+import { accessDetails, createSignOffs } from './sign-offs.ts'
 import { clashMessage, sourceClash, sourceKey } from './sources.ts'
 import {
   afterPlanningWhy,
@@ -587,7 +583,7 @@ import {
   failureCaseReference,
 } from './validation-report.ts'
 import { type CommandResult, outputTail } from './worktree.ts'
-import { readChanges, type WorktreeReads, worktreeReads } from './worktree-reads.ts'
+import { type WorktreeReads, worktreeReads } from './worktree-reads.ts'
 
 export type Caller =
   | { kind: 'app' }
@@ -1100,7 +1096,15 @@ export function createTasks(options: {
   })
   const stallAfterMs = options.stallAfterMs ?? 30 * 60_000
   const overnightSeen = new Map<string, boolean>()
-  const mergeGuards = new Map<string, { key: string; guard: OvernightGuard | undefined }>()
+  const signOffs = createSignOffs({
+    store,
+    find: (id) => find(id),
+    taskWorkflow: (task, options) => taskWorkflow(task, options),
+    primaryRepo: (task, workflow) => primaryRepo(task, workflow),
+    pullRequestTargets: (task) => pullRequestTargets(task),
+    visitStart: (task) => visitStart(task),
+    openGateRequest: (task) => openGateRequest(task),
+  })
   let overnightChangedAt = new Date().toISOString()
   const background = new Set<Promise<void>>()
   const stopping = new AbortController()
@@ -1659,276 +1663,6 @@ export function createTasks(options: {
       (r) => !r.removed && (repoEntry(entries, r)?.name ?? r.name) === (entries[0]?.name ?? ''),
     )
     return { repo, baseBranch: repo && repoEntry(entries, repo)?.baseBranch, repos: entries.length }
-  }
-
-  async function signOffAccess(
-    task: StoredTask,
-    workflow: ResolvedWorkflow,
-  ): Promise<SandboxAccessChange[] | undefined> {
-    const { repo, baseBranch } = primaryRepo(task, workflow)
-    if (!repo) return undefined
-    const file = '.ted/workflow.yaml'
-    try {
-      const base = `origin/${baseBranch ?? (await git.defaultBranch(repo.worktree))}`
-      const from = await git.mergeBase(repo.worktree, base, 'HEAD')
-      const read = async (commit: string) =>
-        (await git.blobIds(repo.worktree, commit, [file]))[file] === undefined
-          ? undefined
-          : await git.showFile(repo.worktree, commit, file)
-      return workflowAccessChanges(await read(from), await read('HEAD'))
-    } catch (error) {
-      console.error(
-        `couldn’t compare sandbox access for ${task.displayId}:`,
-        redactSecrets(textOf(error)),
-      )
-      return undefined
-    }
-  }
-
-  function accessGate(
-    access: SandboxAccessChange[] | undefined,
-  ): Pick<CommentGate, 'sandboxAccess' | 'sandboxAccessUnknown'> {
-    if (access === undefined) return { sandboxAccessUnknown: true as const }
-    return access.length > 0 ? { sandboxAccess: access } : {}
-  }
-
-  async function settingsFingerprint(worktree: string): Promise<string> {
-    const seen: string[] = []
-    const walk = async (file: string): Promise<void> => {
-      const info = await lstat(file).catch(() => undefined)
-      if (!info) return
-      seen.push(`${file}:${info.size}:${info.mtimeMs}:${info.ino}`)
-      if (!info.isDirectory()) return
-      for (const name of (await readdir(file)).sort()) await walk(path.join(file, name))
-    }
-    await walk(path.join(worktree, '.ted'))
-    return createHash('sha256').update(seen.join('\n')).digest('hex')
-  }
-
-  async function settingsGuard(
-    task: StoredTask,
-    workflow: ResolvedWorkflow,
-    reads?: WorktreeReads,
-  ): Promise<OvernightGuard | undefined> {
-    if (!task.repos.some((r) => !r.removed)) {
-      return task.stage === 'backlog' ? undefined : 'unreadable'
-    }
-    const { repo, baseBranch, repos } = primaryRepo(task, workflow)
-    if (!repo) return repos > 1 ? undefined : 'unreadable'
-    try {
-      const atMerge = mergesHere(task.stage)
-      const signed = atMerge ? repo.pullRequest?.signedOff : undefined
-      const head = atMerge ? await git.headCommit(repo.worktree) : ''
-      const edits = atMerge ? await settingsFingerprint(repo.worktree) : ''
-      const key = `${visitStart(task)}:${head}:${signed ?? ''}:${edits}`
-      const cached = atMerge ? mergeGuards.get(task.id) : undefined
-      if (cached?.key === key) return cached.guard
-      const base = `origin/${baseBranch ?? (await git.defaultBranch(repo.worktree))}`
-      let touched = touchesSettings(
-        (await readChanges(reads, repo.worktree, base)).files.map((f) => f.path),
-      )
-      if (!touched && signed !== undefined && signed !== head) {
-        const from = await git.mergeBase(repo.worktree, base, signed)
-        const merging = await git.changesBetween(repo.worktree, { from, to: signed })
-        touched = touchesSettings(merging.map((f) => f.path))
-      }
-      const guard = touched ? ('settings' as const) : undefined
-      if (atMerge) mergeGuards.set(task.id, { key, guard })
-      return guard
-    } catch {
-      return 'unreadable'
-    }
-  }
-
-  function unvettedGuard(task: StoredTask): OvernightGuard | undefined {
-    return unvettedReason(
-      { fromAutomation: store.createdByAutomation(task.id), source: task.source },
-      store.settings(),
-    )
-  }
-
-  async function overnightGuard(
-    task: StoredTask,
-    workflow: ResolvedWorkflow,
-    reads?: WorktreeReads,
-  ): Promise<OvernightGuard | undefined> {
-    return unvettedGuard(task) ?? (await settingsGuard(task, workflow, reads))
-  }
-
-  async function gateWorkflow(
-    task: StoredTask,
-    options?: { fetch?: boolean; reads?: WorktreeReads },
-  ): Promise<WorkflowResolution> {
-    const plain = await taskWorkflow(task, options)
-    if (!taskAutopilot(task)) return plain
-    const guard = await overnightGuard(task, plain.workflow, options?.reads)
-    if (guard === undefined) return plain
-    const kept = await taskWorkflow(task, { fetch: false, keepGates: guard })
-    const { workflow } = kept
-    if (!mergesHere(task.stage) || !workflow.overnightKept) return kept
-    const unseen = !(await approvalBound(task, workflow))
-    return {
-      ...kept,
-      workflow: { ...workflow, overnightKept: { ...workflow.overnightKept, unseen } },
-    }
-  }
-
-  async function approvalBound(task: StoredTask, workflow: ResolvedWorkflow): Promise<boolean> {
-    const { repo } = primaryRepo(task, workflow)
-    const signed = repo?.pullRequest?.signedOff
-    if (!repo || signed === undefined) return false
-    const since = store.listStageEntries(task.id).findLast((e) => !bindsApproval(e.stage))?.at ?? ''
-    const bound = new Set(store.approvalsBoundToCommit(task.id, signed))
-    const approved = store
-      .listComments(task.id)
-      .filter(
-        (c) => c.gate && c.answer?.kind === 'approved' && c.answer.at >= since && bound.has(c.id),
-      )
-    if (approved.some((c) => mergesHere(c.stage ?? ''))) return true
-    if (!approved.some((c) => signsOffCode(c.stage ?? ''))) return false
-    return git.headCommit(repo.worktree).then(
-      (head) => head === signed,
-      () => false,
-    )
-  }
-
-  async function requestCommits(
-    task: StoredTask,
-    workflow: ResolvedWorkflow,
-  ): Promise<{ name: string; commit: string }[]> {
-    const { repo: primary } = primaryRepo(task, workflow)
-    const live = task.repos.filter((r) => !r.removed)
-    const ordered = primary ? [primary, ...live.filter((r) => r.name !== primary.name)] : live
-    const heads = await Promise.all(
-      ordered.map((repo) =>
-        git.headCommit(repo.worktree).then(
-          (commit) => [{ name: repo.name, commit }],
-          () => [],
-        ),
-      ),
-    )
-    return heads.flat()
-  }
-
-  async function approvedCommit(
-    task: StoredTask,
-    comment: Comment,
-    repo: TaskRepo,
-    base: string,
-  ): Promise<string | undefined> {
-    const requested = store.gateRequestCommit(task.id, comment.id, repo.name)
-    if (requested === undefined) return undefined
-    const changes = await git.workingChanges(repo.worktree, `origin/${base}`)
-    const same = changes.head === requested && !changes.files.some((f) => f.uncommitted)
-    return same ? changes.head : undefined
-  }
-
-  async function bindApproval(
-    task: StoredTask,
-    comment: Comment,
-    workflow: ResolvedWorkflow,
-  ): Promise<void> {
-    const stage = comment.stage ?? ''
-    const toMerge = entersMerge(stage, workflow.next(stage), workflow.stages)
-    if (!bindsApproval(stage) && !toMerge) return
-    const { repo: primary } = primaryRepo(task, workflow)
-    if (!signsOffCode(stage) && !toMerge) {
-      const commit = primary?.pullRequest?.signedOff
-      if (primary && commit !== undefined)
-        store.gateApprovalBound(task.id, comment.id, primary.name, commit)
-      return
-    }
-    const targets = await pullRequestTargets(task)
-    for (const target of targets) {
-      const repo = task.repos.find((r) => r.name === target.name)
-      if (!repo) continue
-      const commit = await approvedCommit(task, comment, repo, target.base).catch(() => undefined)
-      if (commit !== undefined) store.gateApprovalBound(task.id, comment.id, repo.name, commit)
-    }
-  }
-
-  function gateKept(task: Task): boolean {
-    return store.overnightGateHistory(task.id, task.stage, visitStart(task)).kept
-  }
-
-  function gateRequested(task: Task): boolean {
-    const since = visitStart(task)
-    return store
-      .listComments(task.id)
-      .some((c) => c.gate && c.stage === task.stage && c.createdAt >= since)
-  }
-
-  function gateOn(task: Task, workflow: ResolvedWorkflow, stage: AgentStageId): boolean {
-    if (workflow.settings.stages[stage]?.gate === true) return true
-    if (stage === task.stage && openGateRequest(task)) return true
-    return (
-      workflow.overnightGates?.includes(stage) === true &&
-      stage === task.stage &&
-      gateRequested(task)
-    )
-  }
-
-  function gateSkipped(task: Task): boolean {
-    return store.overnightGateHistory(task.id, task.stage, visitStart(task)).skipped
-  }
-
-  async function gatesFor(taskId: string): Promise<TaskGates> {
-    const plain = await taskWorkflow(find(taskId), { fetch: false, inheritedGates: true })
-    const task = find(taskId)
-    const finished = task.archived || task.stage === 'done'
-    const overnightMode = taskAutopilot(task)
-    const guard =
-      overnightMode && !finished ? await overnightGuard(task, plain.workflow) : undefined
-    const { workflow } =
-      guard === undefined
-        ? plain
-        : await taskWorkflow(task, { fetch: false, inheritedGates: true, keepGates: guard })
-    const overrides = task.gateOverrides ?? {}
-    const position = workflow.order.indexOf(task.stage as AgentStageId)
-    const rows = workflow.order
-      .filter((stage) => workflow.stages.includes(stage))
-      .map((stage) => {
-        const required = task.forcedGates.includes(stage)
-          ? 'Required by Ted for this Task'
-          : task.setup && setupGateStage(stage)
-            ? 'Required for Factory setup'
-            : signsOffCode(stage) && guard !== undefined
-              ? `Required while Autopilot is on: ${overnightGuardTexts[guard]}`
-              : undefined
-        const posted = stage === task.stage && gateRequested(task)
-        const locked = finished
-          ? 'This Task has finished'
-          : (required ??
-            (mergesHere(stage) && mergesHere(task.stage)
-              ? 'Merge has started'
-              : workflow.order.indexOf(stage) < position
-                ? 'Stage already passed'
-                : posted
-                  ? 'Sign-off has been requested; answer it in the thread'
-                  : undefined))
-        const inherited = required !== undefined || workflow.settings.stages[stage]?.gate === true
-        const chosen = required !== undefined || (overrides[stage] ?? inherited)
-        const atMerge = mergesHere(stage) && mergesHere(task.stage)
-        const overnight =
-          chosen &&
-          required === undefined &&
-          guard === undefined &&
-          !finished &&
-          !posted &&
-          (atMerge && gateSkipped(task)
-            ? true
-            : overnightMode && workflow.order.indexOf(stage) >= position)
-        return {
-          stage,
-          inherited,
-          effective: chosen && !overnight,
-          required: required !== undefined,
-          ...(overrides[stage] !== undefined && { override: overrides[stage] }),
-          ...(overnight && { overnight: true as const }),
-          ...(locked && { locked }),
-        }
-      })
-    return { overrides, rows, revision: JSON.stringify({ stage: task.stage, overrides, rows }) }
   }
 
   async function capOf(factoryId: string): Promise<number | undefined> {
@@ -2800,7 +2534,7 @@ export function createTasks(options: {
     try {
       const task = find(taskId)
       const reads = worktreeReads()
-      const resolution = await gateWorkflow(task, { fetch: false, reads })
+      const resolution = await signOffs.workflowFor(task, { fetch: false, reads })
       const problem = runsInBypass(resolution) ? undefined : await sandboxProblem(task.factoryId)
       if (problem !== undefined) throw new RequestError(409, problem)
       const started = await validation.begin(
@@ -3442,11 +3176,11 @@ export function createTasks(options: {
     }
     await execution.local(task.id)
     const reads = worktreeReads()
-    const resolution = await gateWorkflow(task, { reads })
+    const resolution = await signOffs.workflowFor(task, { reads })
     const { workflow } = resolution
     if (
       !validates(workflow.next(stageWith('handOff'))) ||
-      (!accepting && gateOn(task, workflow, stageWith('handOff')))
+      (!accepting && signOffs.on(task, workflow, stageWith('handOff')))
     ) {
       throw new RequestError(
         409,
@@ -3464,13 +3198,7 @@ export function createTasks(options: {
     }
     refuseHalted(find(task.id))
     return (message, carried) => {
-      if (
-        !accepting &&
-        workflow.overnightGates?.includes(stageWith('handOff')) &&
-        !gateSkipped(task)
-      ) {
-        store.gateSkippedOvernight(task.id, stageWith('handOff'))
-      }
+      if (!accepting) signOffs.markSkipped(task, workflow, stageWith('handOff'))
       return move(
         task,
         resolution,
@@ -4075,7 +3803,7 @@ export function createTasks(options: {
     read: PullRequestRead,
   ): Promise<FailureCase | undefined> {
     const task = find(taskId)
-    const resolution = await gateWorkflow(task, { fetch: false })
+    const resolution = await signOffs.workflowFor(task, { fetch: false })
     const mode = mergeMode(task, resolution.workflow)
     const merging = mergesHere(task.stage) && !task.archived
     const recording =
@@ -4214,7 +3942,7 @@ export function createTasks(options: {
       held: holdsMerge,
       untilFree,
       holding,
-      resolve: (task) => gateWorkflow(task, { fetch: false }),
+      resolve: (task) => signOffs.workflowFor(task, { fetch: false }),
       targets: mergeTargets,
       checks: mergeChecks,
       sendBack: mergeSendBack,
@@ -4568,7 +4296,10 @@ export function createTasks(options: {
     }))
     const noCi = ready.flatMap(({ target }) => (target.hasCi ? [] : [target.name]))
     const changes = await signOffChanges(task)
-    const access = await signOffAccess(task, (await taskWorkflow(task, { fetch: false })).workflow)
+    const access = await signOffs.access(
+      task,
+      (await taskWorkflow(task, { fetch: false })).workflow,
+    )
     await requireObligations(find(task.id))
     const count = rows.length
     store.postComment({
@@ -4585,7 +4316,7 @@ export function createTasks(options: {
         pullRequests: rows,
         ...(changes && { changes }),
         ...(noCi.length > 0 && { noCi }),
-        ...accessGate(access),
+        ...accessDetails(access),
       },
     })
   }
@@ -4594,7 +4325,7 @@ export function createTasks(options: {
     if (skip) {
       throw new RequestError(409, 'only Clarify and Design can skip themselves; Merge can’t')
     }
-    const { workflow } = await gateWorkflow(find(taskId), { fetch: false })
+    const { workflow } = await signOffs.workflowFor(find(taskId), { fetch: false })
     const task = find(taskId)
     if (!mergesHere(task.stage)) {
       throw new RequestError(
@@ -6975,11 +6706,10 @@ export function createTasks(options: {
         resumeByHand,
         drafts,
         deliverAnswer,
-        gateWorkflow,
+        signOffs,
         requireObligations: (task, target, reads) =>
           requireObligations(task, undefined, target, false, reads),
         checksThen: (taskId, action) => checksThen(taskId, action),
-        bindApproval,
         requireSetupAgents,
         liveLead,
         startMerging,
@@ -7118,8 +6848,10 @@ export function createTasks(options: {
       )
         throw new RequestError(403, 'this sign-off needs the user')
       const plain = await taskWorkflow(task, { fetch: false, inheritedGates: true })
-      if (unvettedGuard(task)) throw new RequestError(403, 'this sign-off needs the user')
-      if (await settingsGuard(task, plain.workflow))
+      const guard = await signOffs.guard(task, plain.workflow)
+      if (guard === 'automation' || guard === 'outsider')
+        throw new RequestError(403, 'this sign-off needs the user')
+      if (guard !== undefined)
         throw new RequestError(403, 'Workflow changes need the user’s sign-off')
     }
     if (
@@ -7693,7 +7425,7 @@ export function createTasks(options: {
       if (!told && baseNote !== undefined) baseNotes.set(task.id, baseNote)
     } else if (baseNote !== undefined) baseNotes.set(task.id, baseNote)
     if (mergesHere(next)) {
-      const { workflow } = await gateWorkflow(find(task.id), { fetch: false })
+      const { workflow } = await signOffs.workflowFor(find(task.id), { fetch: false })
       if (tedMerges(moved, workflow)) startMerging(moved, workflow)
       watchMerge(task.id)
     }
@@ -8985,7 +8717,7 @@ export function createTasks(options: {
     for (const key of runUploads) if (key.startsWith(`${taskId}:`)) runUploads.delete(key)
     for (const key of baseTips.keys()) if (key.startsWith(`${taskId}\n`)) baseTips.delete(key)
     baseNotes.delete(taskId)
-    mergeGuards.delete(taskId)
+    signOffs.forget(taskId)
     mergeUrgent.delete(taskId)
     parentsChecked.delete(taskId)
     repairHandOffs.delete(taskId)
@@ -10445,7 +10177,7 @@ export function createTasks(options: {
         if (task.archived || task.stopped || task.stage === 'done' || liveLead(task)) return
         if (unmergedBlockers(id).length > 0) return
         const reads = worktreeReads()
-        const resolution = await gateWorkflow(task, { reads })
+        const resolution = await signOffs.workflowFor(task, { reads })
         await requireObligations(task, undefined, 'done', false, reads)
         store.parentFinishedWithChildren(id)
         if (task.startRequested) store.setStartRequested(id, false)
@@ -12801,7 +12533,7 @@ export function createTasks(options: {
     },
 
     async taskGates(ref) {
-      return gatesFor(find(ref).id)
+      return signOffs.rows(find(ref).id)
     },
 
     async setTaskGates(ref, caller, request) {
@@ -12810,7 +12542,7 @@ export function createTasks(options: {
       const id = find(ref).id
       await untilFree(id)
       return holding(find(id), async () => {
-        const before = await gatesFor(id)
+        const before = await signOffs.rows(id)
         if (before.revision !== request.revision) {
           throw new RequestError(
             409,
@@ -12834,7 +12566,7 @@ export function createTasks(options: {
         for (const [stage, gate] of Object.entries(request.overrides))
           if (gate !== undefined) overrides[stage] = gate
         store.setTaskGates(id, overrides)
-        return gatesFor(id)
+        return signOffs.rows(id)
       })
     },
 
@@ -13067,7 +12799,7 @@ export function createTasks(options: {
           const reads = worktreeReads()
           const resolution =
             outcome.outcome === 'advance'
-              ? await gateWorkflow(current, { reads })
+              ? await signOffs.workflowFor(current, { reads })
               : await taskWorkflow(current)
           const { workflow } = resolution
           if (outcome.outcome === 'advance')
@@ -13191,20 +12923,14 @@ export function createTasks(options: {
             store.postComment({
               taskId: task.id,
               body: `The Task Lead skipped ${workflow.name(stage)}: it had nothing to do.${
-                gateOn(current, workflow, stage) ? ' Its sign-off was skipped too.' : ''
+                signOffs.on(current, workflow, stage) ? ' Its sign-off was skipped too.' : ''
               }`,
               author: { kind: 'ted' },
             })
           }
-          const gate = gateOn(current, workflow, stage) && outcome.skip !== true
+          const gate = signOffs.on(current, workflow, stage) && outcome.skip !== true
           if (!gate) {
-            if (
-              outcome.skip !== true &&
-              workflow.overnightGates?.includes(stage) &&
-              !gateSkipped(current)
-            ) {
-              store.gateSkippedOvernight(task.id, stage)
-            }
+            if (outcome.skip !== true) signOffs.markSkipped(current, workflow, stage)
             if (outcome.design) {
               store.postComment({
                 taskId: task.id,
@@ -13256,20 +12982,17 @@ export function createTasks(options: {
             leadsToMerge &&
             workflow.stages.includes(stageWith('merges')) &&
             workflow.settings.stages.merge?.gate !== true
-          const access = leadsToMerge ? await signOffAccess(current, workflow) : []
+          const access = leadsToMerge ? await signOffs.access(current, workflow) : []
           const design = outcome.design
           const requestedFor =
             signsOffCode(stage) || entersMerge(stage, workflow.next(stage), workflow.stages)
-              ? await requestCommits(current, workflow)
+              ? await signOffs.commitsToCover(current, workflow)
               : []
           const mergeDetails = mergesOnApproval
             ? await mergeApprovalDetails(find(task.id), resolution, requestedFor)
             : undefined
           const noCi = mergeDetails?.noCi ?? []
-          const kept = workflow.overnightKept
-          if (kept?.stages.includes(stage) && !gateKept(current)) {
-            store.gateKeptOvernight(task.id, stage, kept.reason)
-          }
+          signOffs.markKept(current, workflow, stage)
           const request = store.postComment({
             taskId: task.id,
             kind: postsDesignReview(stage) ? 'review' : 'signoff',
@@ -13280,14 +13003,12 @@ export function createTasks(options: {
               ...gateButtons(workflow, stage, mergeDetails?.nothingToMerge === true),
               ...(changes && { changes }),
               ...(noCi.length > 0 && { noCi }),
-              ...accessGate(access),
+              ...accessDetails(access),
             },
             ...(design && { attachments: designFiles(design) }),
             ...(design && hasDesign(storedDesign(design)) && { design: storedDesign(design) }),
           })
-          for (const requested of requestedFor) {
-            store.gateRequestedFor(task.id, request.id, requested.name, requested.commit)
-          }
+          signOffs.requested(task.id, request.id, requestedFor)
           return {
             task: publicTask(task.id),
             message: `Waiting for the human at the ${name}. Ted sends you their answer.`,
@@ -13660,7 +13381,7 @@ export function createTasks(options: {
       setChecking(task.id, true)
       try {
         const reads = worktreeReads()
-        const resolution = await gateWorkflow(find(task.id), { fetch: false, reads })
+        const resolution = await signOffs.workflowFor(find(task.id), { fetch: false, reads })
         const problem = runsInBypass(resolution) ? undefined : await sandboxProblem(task.factoryId)
         if (problem !== undefined) throw new RequestError(409, problem)
         const listed = task.setup

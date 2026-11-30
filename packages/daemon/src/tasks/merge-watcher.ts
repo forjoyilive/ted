@@ -26,6 +26,7 @@ import {
   rebasePullRequest,
   relevantChecks,
 } from './merge.ts'
+import { recordKept, recordSkipped, skippedSince } from './sign-offs.ts'
 
 export type MergeCycle = 'done' | 'wait' | 'busy'
 export type MergeMode = 'off' | 'lead' | 'gate' | 'merge' | 'canceled'
@@ -650,8 +651,7 @@ export function createMergeWatcher(options: MergeWatcherOptions) {
     if (mode === 'gate') {
       for (const { target } of ready) setWait(taskId, target.name, undefined)
       const kept = resolution.workflow.overnightKept
-      if (kept && !store.overnightGateHistory(taskId, 'merge', visitStart(find(taskId))).kept)
-        store.gateKeptOvernight(taskId, 'merge', kept.reason)
+      if (kept) recordKept(store, taskId, 'merge', kept.reason, visitStart(find(taskId)))
       await holding(find(taskId), () => postMergeGate(find(taskId), ready))
       return 'wait'
     }
@@ -808,8 +808,7 @@ export function mergeMode(
     )
   )
     return 'merge'
-  if (kept === undefined && store.overnightGateHistory(task.id, task.stage, since).skipped)
-    return 'merge'
+  if (kept === undefined && skippedSince(store, task.id, task.stage, since)) return 'merge'
   const approved = store
     .listComments(task.id)
     .some(
@@ -825,7 +824,7 @@ export function mergeMode(
 export function startMerging(store: TedStore, task: Task, workflow: ResolvedWorkflow): void {
   if (store.mergeHistory(task.id).started) return
   if (workflow.overnightGates?.some(mergesHere) && !mergeGateRequested(store, task)) {
-    store.gateSkippedOvernight(task.id, 'merge')
+    recordSkipped(store, task.id, 'merge')
   }
   store.mergeStarted(task.id)
 }
