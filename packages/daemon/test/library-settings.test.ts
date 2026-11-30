@@ -69,6 +69,22 @@ async function editOutside(file: string, text: string) {
   await rename(pending, path.join(libraryDir(), file))
 }
 
+function announced(events: DaemonEvent[]): (string | undefined)[] {
+  return events.flatMap((e) => (e.type === 'library-changed' ? [e.version] : []))
+}
+
+async function announcedOnceThenEdited(events: DaemonEvent[], saved: string, note: string) {
+  await editOutside('notes.md', note)
+  await waitUntil(
+    async () => announced(events).some((version) => version !== saved) || undefined,
+    'the outside edit after the save',
+  )
+  const versions = announced(events)
+  expect(versions).toHaveLength(2)
+  expect(versions[0]).toBe(saved)
+  return versions[1]
+}
+
 function blobHash(text: string): string {
   return createHash('sha1')
     .update(`blob ${Buffer.byteLength(text)}\0`)
@@ -408,10 +424,7 @@ describe('Library settings', () => {
       expect(await libraryFile('workflow.yaml')).toBe(
         'version: 1\nstages:\n  merge:\n    enabled: true\n',
       )
-      await new Promise((resolve) => setTimeout(resolve, 500))
-      expect(events.filter((e) => e.type === 'library-changed')).toEqual([
-        { type: 'library-changed', version: fixed.version },
-      ])
+      await announcedOnceThenEdited(events, fixed.version, 'Edited after the save\n')
     } finally {
       subscription.close()
     }
@@ -438,13 +451,12 @@ describe('Library settings', () => {
       ])
 
       let version = view.version
-      for (const gate of [false, true, false]) {
+      for (const [round, gate] of [false, true, false].entries()) {
         events.length = 0
-        version = (await client.save({ stages: { design: { gate } } }, version)).version
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        expect(events.filter((e) => e.type === 'library-changed')).toEqual([
-          { type: 'library-changed', version },
-        ])
+        const saved = (await client.save({ stages: { design: { gate } } }, version)).version
+        const edited = await announcedOnceThenEdited(events, saved, `Edited after save ${round}\n`)
+        if (!edited) throw new Error('no version for the outside edit')
+        version = edited
       }
     } finally {
       subscription.close()
