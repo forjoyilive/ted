@@ -239,14 +239,35 @@ export async function stopDaemonWithin(
   }
 }
 
-export async function cleanUpAll(steps: (() => Promise<void>)[]): Promise<void> {
+export const cleanupBudgetMs = 27_000
+
+export type CleanupStep = [name: string, run: () => Promise<void>]
+
+// Stays under hookTimeout (30 s) so a slow step fails with its name, not Vitest's bare
+// hook timeout. A step that runs out of time keeps going in the background.
+export async function cleanUpAll(steps: CleanupStep[], budgetMs = cleanupBudgetMs): Promise<void> {
   const errors: unknown[] = []
-  for (const step of steps) {
-    try {
-      await step()
-    } catch (error) {
-      errors.push(error)
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<'late'>((resolve) => {
+    timer = setTimeout(() => resolve('late'), budgetMs)
+  })
+  try {
+    for (const [name, run] of steps) {
+      const running = run().then(
+        () => undefined,
+        (error) => {
+          errors.push(error)
+        },
+      )
+      if ((await Promise.race([running, late])) === 'late') {
+        errors.push(
+          new Error(`cleanup did not finish within ${budgetMs / 1000} s; it was at “${name}”`),
+        )
+        break
+      }
     }
+  } finally {
+    clearTimeout(timer)
   }
   if (errors.length === 1) throw errors[0]
   if (errors.length > 1) throw new AggregateError(errors, 'more than one cleanup step failed')

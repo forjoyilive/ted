@@ -139,13 +139,16 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const each of phones) each.close()
   await cleanUpAll([
-    () => stopDaemonWithin(daemon),
-    async () => {
-      await relay?.close()
-    },
-    () => killRunHosts(home),
-    cleanup,
-    () => rm(scratch, { recursive: true, force: true }),
+    ['stopping the daemon', () => stopDaemonWithin(daemon)],
+    [
+      'closing the relay',
+      async () => {
+        await relay?.close()
+      },
+    ],
+    ['killing Run hosts', () => killRunHosts(home)],
+    ['removing the home', cleanup],
+    ['removing the scratch folder', () => rm(scratch, { recursive: true, force: true })],
   ])
 })
 

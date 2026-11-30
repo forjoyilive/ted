@@ -68,12 +68,13 @@ beforeEach(async () => {
 })
 afterEach(async () => {
   const stopping = daemon
+  const [testHome, removeTestHome, testScratch] = [home, cleanup, scratch]
   daemon = undefined
   await cleanUpAll([
-    () => stopDaemonWithin(stopping),
-    () => killRunHosts(home),
-    cleanup,
-    () => rm(scratch, { recursive: true, force: true }),
+    ['stopping the daemon', () => stopDaemonWithin(stopping)],
+    ['killing Run hosts', () => killRunHosts(testHome)],
+    ['removing the home', removeTestHome],
+    ['removing the scratch folder', () => rm(testScratch, { recursive: true, force: true })],
   ])
 })
 async function setup(
