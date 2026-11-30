@@ -130,8 +130,9 @@
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   min-height: 26px;
 }
 
@@ -141,10 +142,14 @@
   font-size: var(--text-14);
   font-weight: var(--weight-semibold);
   line-height: 1.45;
+  white-space: nowrap;
 }
 
-.spacer {
-  flex: 1;
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
 }
 
 .readyIcon {

@@ -458,19 +458,22 @@ function AgentCard({
               onChange={onToggle}
             />
           </span>
-          <span className={styles.spacer} />
-          {enabled && health.fix && (
-            <Button onClick={() => ted.copyText(health.fix?.command ?? '')}>Copy command</Button>
-          )}
           {enabled && (
-            <Button onClick={onCheck} disabled={checking}>
-              {checking ? <Loading compact label="Checking…" /> : 'Check again'}
-            </Button>
-          )}
-          {enabled && health.fix && (
-            <Button primary onClick={onFix}>
-              {health.fix.label}
-            </Button>
+            <div className={styles.actions}>
+              {health.fix && (
+                <Button onClick={() => ted.copyText(health.fix?.command ?? '')}>
+                  Copy command
+                </Button>
+              )}
+              <Button onClick={onCheck} disabled={checking}>
+                {checking ? <Loading compact label="Checking…" /> : 'Check again'}
+              </Button>
+              {health.fix && (
+                <Button primary onClick={onFix}>
+                  {health.fix.label}
+                </Button>
+              )}
+            </div>
           )}
         </div>
         {!enabled && (
