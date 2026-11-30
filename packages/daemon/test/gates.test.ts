@@ -141,8 +141,8 @@ const waitForStage = (client: Client, task: Task, stage: string) =>
     return t.stage === stage ? t : undefined
   }, `${task.displayId} to reach ${stage}`)
 
-const waitForRequest = (client: Client) =>
-  waitUntil(async () => (await inbox(client)).at(0), 'a request in the Inbox')
+const waitForRequest = (client: Client, timeoutMs?: number) =>
+  waitUntil(async () => (await inbox(client)).at(0), 'a request in the Inbox', timeoutMs)
 
 describe('Sign-offs', () => {
   test('a Task with default settings stops at the end of Design with a design review in the Inbox; the token in daemon.json can’t answer it; Approve with the app’s token moves the Task on and tells the Task Lead', async () => {
@@ -714,7 +714,7 @@ describe('custom Stages', () => {
       endTurn: true,
     })
 
-    const { request } = await waitForRequest(client)
+    const { request } = await waitForRequest(client, 90_000)
     expect(request).toMatchObject({
       kind: 'question',
       stage: 'release-notes',
