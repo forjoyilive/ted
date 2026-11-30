@@ -511,6 +511,7 @@ export function FirstLaunch({
   const [watchingSince, setWatchingSince] = useState<number>()
   const [notes, setNotes] = useState<Record<string, string>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const [checking, setChecking] = useState(false)
   const ready = canContinue(agents, integrations?.git)
 
   useEffect(() => {
@@ -531,6 +532,12 @@ export function FirstLaunch({
   }, [watchingSince])
 
   const watch = () => setWatchingSince(Date.now())
+  const checkAgain = () => {
+    setChecking(true)
+    void Promise.allSettled([ted.checkAgentHealth(), ted.checkIntegrations()]).finally(() =>
+      setChecking(false),
+    )
+  }
   const rowActions: RowActions = {
     copy: (text) => ted.copyText(text),
     watch,
@@ -623,6 +630,11 @@ export function FirstLaunch({
           onFix={(fix) => runFix('git', fix)}
           actions={rowActions}
         />
+      </div>
+      <div className={styles.recheck}>
+        <Button onClick={checkAgain} disabled={checking}>
+          Check again
+        </Button>
       </div>
       <SampleDataOffer />
       <label className={styles.login}>

@@ -157,6 +157,11 @@
   min-width: 0;
 }
 
+.recheck {
+  display: flex;
+  margin-top: 12px;
+}
+
 .login {
   display: flex;
   align-items: center;
