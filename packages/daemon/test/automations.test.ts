@@ -30,11 +30,13 @@ import { startStubLinear } from './fixtures/stub-linear.ts'
 import {
   api,
   assistantTexts,
+  cleanUpAll,
   commitToOrigin,
   devRunToken,
   killRunHosts,
   makeOriginRepo,
   makeTempHome,
+  stopDaemonWithin,
   stubClaudePath,
   stubCodexPath,
   tokenFor,
@@ -64,11 +66,14 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  await daemon?.stop()
+  const stopping = daemon
   daemon = undefined
-  await killRunHosts(home)
-  await cleanup()
-  await rm(scratch, { recursive: true, force: true })
+  await cleanUpAll([
+    () => stopDaemonWithin(stopping),
+    () => killRunHosts(home),
+    cleanup,
+    () => rm(scratch, { recursive: true, force: true }),
+  ])
 })
 
 let free = 500e9

@@ -19,6 +19,7 @@ import {
   tedPaths,
 } from '@ted/protocol'
 import { stringify } from 'yaml'
+import type { RunningDaemon } from '../src/daemon.ts'
 import { isLockHeld } from '../src/lock.ts'
 import { loadRunTokens } from '../src/run-token.ts'
 import { runFiles } from '../src/runs/host-files.ts'
@@ -207,6 +208,48 @@ export async function waitForExit(pid: number, timeoutMs = 10_000): Promise<void
     if (Date.now() > deadline) throw new Error(`pid ${pid} still running`)
     await sleep(50)
   }
+}
+
+export const daemonStopBudgetMs = 20_000
+
+// Cleanup hooks get 30 s (hookTimeout). The daemon gets most of it, so a slow stop fails
+// with the step it was on instead of Vitest's bare hook timeout.
+export async function stopDaemonWithin(
+  daemon: RunningDaemon | undefined,
+  budgetMs = daemonStopBudgetMs,
+): Promise<void> {
+  if (!daemon) return
+  let step = 'starting'
+  const stopping = daemon.stop((next) => {
+    step = next
+  })
+  stopping.catch(() => undefined)
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<'late'>((resolve) => {
+    timer = setTimeout(() => resolve('late'), budgetMs)
+  })
+  try {
+    if ((await Promise.race([stopping, late])) === 'late') {
+      throw new Error(
+        `the daemon did not stop within ${budgetMs / 1000} s; it was at its “${step}” step`,
+      )
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function cleanUpAll(steps: (() => Promise<void>)[]): Promise<void> {
+  const errors: unknown[] = []
+  for (const step of steps) {
+    try {
+      await step()
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, 'more than one cleanup step failed')
 }
 
 export async function removeHome(home: string): Promise<void> {

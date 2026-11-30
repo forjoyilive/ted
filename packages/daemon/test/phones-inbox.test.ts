@@ -48,10 +48,12 @@ import type { NewComment, TedStore } from '../src/store/index.ts'
 import {
   api,
   appClient,
+  cleanUpAll,
   commitToOrigin,
   killRunHosts,
   makeOriginRepo,
   makeTempHome,
+  stopDaemonWithin,
   stubClaudePath,
   waitUntil,
 } from './helpers.ts'
@@ -136,11 +138,15 @@ beforeAll(async () => {
 
 afterAll(async () => {
   for (const each of phones) each.close()
-  await daemon?.stop()
-  await relay?.close()
-  await killRunHosts(home)
-  await cleanup()
-  await rm(scratch, { recursive: true, force: true })
+  await cleanUpAll([
+    () => stopDaemonWithin(daemon),
+    async () => {
+      await relay?.close()
+    },
+    () => killRunHosts(home),
+    cleanup,
+    () => rm(scratch, { recursive: true, force: true }),
+  ])
 })
 
 async function pairedPhone(name: string): Promise<TestPhone> {

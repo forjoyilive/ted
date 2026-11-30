@@ -41,12 +41,14 @@ import type { StoredCoordinator } from '../src/store/coordinators.ts'
 import { openStore, type TedStore } from '../src/store/index.ts'
 import {
   api,
+  cleanUpAll,
   commitToOrigin,
   editEventlog,
   killRunHosts,
   makeOriginRepo,
   makeTempHome,
   pretendStateSchemaChanged,
+  stopDaemonWithin,
   stubClaudePath,
   stubCodexPath,
   waitUntil,
@@ -65,11 +67,14 @@ beforeEach(async () => {
   origin = await makeOriginRepo(scratch)
 })
 afterEach(async () => {
-  await daemon?.stop()
+  const stopping = daemon
   daemon = undefined
-  await killRunHosts(home)
-  await cleanup()
-  await rm(scratch, { recursive: true, force: true })
+  await cleanUpAll([
+    () => stopDaemonWithin(stopping),
+    () => killRunHosts(home),
+    cleanup,
+    () => rm(scratch, { recursive: true, force: true }),
+  ])
 })
 async function setup(
   disk?: { freeBytes: () => Promise<number>; checkEveryMs: number },
