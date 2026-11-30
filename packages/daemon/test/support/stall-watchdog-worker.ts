@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { rmSync, writeSync } from 'node:fs'
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { Session } from 'node:inspector/promises'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -42,7 +42,6 @@ async function nativeStack(): Promise<string> {
   if (!sampleDir) return ''
   const file = join(sampleDir, 'sample.txt')
   try {
-    await mkdir(sampleDir, { recursive: true, mode: 0o700 })
     await promisify(execFile)('/usr/bin/sample', [String(pid), '2', '-mayDie', '-file', file], {
       timeout: 20_000,
     })
@@ -54,8 +53,6 @@ async function nativeStack(): Promise<string> {
     return `\n    Native stack of the test thread (/usr/bin/sample):\n${main.join('\n')}`
   } catch (error) {
     return `\n    (no native stack: ${error instanceof Error ? error.message : String(error)})`
-  } finally {
-    await rm(sampleDir, { recursive: true, force: true })
   }
 }
 
@@ -121,12 +118,17 @@ setInterval(async () => {
   const blocked = performance.now() - changedAt
   if (blocked < warnMs || (warned && blocked < killMs)) return
   busy = true
+  const stalledBeat = beat
   const seconds = Math.round(blocked / 1000)
   const stack = await mainThreadStack()
   if (blocked >= killMs) {
-    for (let waited = 0; waited < recoverMs && Atomics.load(beats, 0) === seen; waited += 250)
+    for (
+      let waited = 0;
+      waited < recoverMs && Atomics.load(beats, 0) === stalledBeat;
+      waited += 250
+    )
       await sleep(250)
-    if (Atomics.load(beats, 0) !== seen) {
+    if (Atomics.load(beats, 0) !== stalledBeat) {
       say(
         `TED_TEST_STALL: the test thread of ${file} was blocked for ${seconds} s while ${doing}, then recovered, so its process keeps running. It was running:\n${stack}`,
       )

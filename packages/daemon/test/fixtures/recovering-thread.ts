@@ -17,7 +17,7 @@ process.on('SIGTERM', async () => {
 setTimeout(() => {
   execFileSync('/bin/sh', [
     '-c',
-    'until ls -d "$TMPDIR"/ted-stall-* >/dev/null 2>&1; do sleep 0.05; done',
+    'until ls "$TMPDIR"/ted-stall-*/sample.txt >/dev/null 2>&1; do sleep 0.05; done',
   ])
 }, 300)
 setInterval(() => {}, 1_000)
