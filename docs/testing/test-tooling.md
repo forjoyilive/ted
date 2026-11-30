@@ -68,6 +68,11 @@ How a rerun skips files that passed:
 - Nearly every daemon test starts the whole daemon, so a change to `packages/daemon` or `packages/protocol` always needs them all.
 - `pnpm check` writes per-file times to `node_modules/.cache/ted-test-times.json` and prints the 10 slowest.
 
+## Stalled test threads
+
+- Most daemon tests start the daemon inside the Vitest worker, so synchronous work in the daemon runs on the thread that Vitest’s test and hook timeouts need. While that thread is blocked, no timeout fires.
+- `packages/daemon/test/support/setup.ts` starts a watchdog thread (`support/stall-watchdog.ts`) in every test file. When the test thread has not run for 15 s, it prints a `TED_TEST_STALL` line with the file, the test and the thread’s JavaScript stack. At 60 s it prints it again and kills the test file’s process, which Vitest reports as “Worker exited unexpectedly with signal SIGKILL”, and the run goes on with the next file. A thread stuck in a synchronous system call gets no stack, only a note saying so.
+
 ## Retries in the `electron` project
 
 - The `electron` project retries a failed test once, because app tests time out at random when the whole suite runs. A test that fails twice fails the run.
