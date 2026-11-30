@@ -83,17 +83,19 @@ beforeEach(async () => {
     deliverAnswer: async () => {
       effects.push('delivered')
     },
-    gateWorkflow: async () => ({
-      workflow: { ...resolveWorkflow([]), next: () => 'done' },
-      layers: [],
-    }),
+    signOffs: {
+      workflowFor: async () => ({
+        workflow: { ...resolveWorkflow([]), next: () => 'done' },
+        layers: [],
+      }),
+      approved: async () => {
+        effects.push('approval')
+      },
+    },
     requireObligations: async () => {
       effects.push('obligations')
     },
     checksThen: unexpected,
-    bindApproval: async () => {
-      effects.push('approval')
-    },
     requireSetupAgents: async () => {},
     liveLead: () => undefined,
     startMerging: () => {
@@ -1134,7 +1136,7 @@ test.each([
   ['Move to Review anyway', 'review'],
 ] as const)('send-back %s records the real decision and moves to %s', async (choice, next) => {
   stage('validate')
-  port.gateWorkflow = async () => ({ workflow: loopWorkflow(), layers: [] })
+  port.signOffs.workflowFor = async () => ({ workflow: loopWorkflow(), layers: [] })
   port.move = async (task, _resolution, to) => {
     effects.push(`move:${to}`)
     return store.changeStage(task.id, to, {
@@ -1158,7 +1160,7 @@ test.each([
 
 test('the limit question’s Keep going returns the Task to Work counted as round 1, and Stop the Task records that return and stops the Task in Work', async () => {
   stage('validate')
-  port.gateWorkflow = async () => ({ workflow: loopWorkflow(), layers: [] })
+  port.signOffs.workflowFor = async () => ({ workflow: loopWorkflow(), layers: [] })
   port.move = async (task, _resolution, to) => {
     effects.push(`move:${to}`)
     return store.changeStage(task.id, to, {
@@ -1292,7 +1294,7 @@ test('Diagnose in Validate on the failing-Checks question answers only after the
 
 test('Diagnose in Validate on an open limit question from before checks became the first step of Validate keeps the Task in Validate and runs the checks with diagnosis', async () => {
   stage('validate')
-  port.gateWorkflow = async () => ({ workflow: loopWorkflow(), layers: [] })
+  port.signOffs.workflowFor = async () => ({ workflow: loopWorkflow(), layers: [] })
   const run = store.startChecks({
     taskId,
     trigger: 'hand-off',
@@ -1455,8 +1457,8 @@ test('a simulator App that stopped cannot consume its pending approval', async (
 
 test('Sign-off obligations receive the next Stage so a repair may return through validation', async () => {
   const comment = post({ kind: 'gate' }, { kind: 'signoff', gate: { approveLabel: 'Approve' } })
-  const resolution = await port.gateWorkflow(port.find(taskId))
-  port.gateWorkflow = async () => ({
+  const resolution = await port.signOffs.workflowFor(port.find(taskId))
+  port.signOffs.workflowFor = async () => ({
     ...resolution,
     workflow: { ...loopWorkflow(), next: () => 'work' },
   })
@@ -1491,7 +1493,7 @@ test('a preparation Sign-off validates its Workflow before recording approval', 
   store.queueTask(taskId, 'design', { prepare: true })
   expect(store.getTask(taskId)?.preparation).toBe('preparing')
   const comment = post({ kind: 'gate' }, { kind: 'review', gate: { approveLabel: 'Approve' } })
-  port.gateWorkflow = async () => ({
+  port.signOffs.workflowFor = async () => ({
     workflow: {
       ...loopWorkflow(),
       next: () => 'review',
@@ -1506,7 +1508,7 @@ test('a preparation Sign-off validates its Workflow before recording approval', 
   expect(store.getComment(comment.id)?.answer).toBeUndefined()
   expect(effects).toEqual([])
 
-  port.gateWorkflow = async () => ({ workflow: loopWorkflow(), layers: [] })
+  port.signOffs.workflowFor = async () => ({ workflow: loopWorkflow(), layers: [] })
   await answer(comment, { action: 'approve' })
   expect(store.getComment(comment.id)?.answer?.kind).toBe('approved')
   expect(effects).toEqual(['obligations', 'approval', 'moved'])

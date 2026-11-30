@@ -52,6 +52,7 @@ import { checkPreparationWorkflow } from './preparation.ts'
 import { approvedShape, createProposalTasks } from './proposal-tasks.ts'
 import { roundAnswerMessage, roundAnswers } from './rounds.ts'
 import { diagnoseChoice, keepGoingChoice, stopTaskChoice } from './send-back-hold.ts'
+import type { SignOffs } from './sign-offs.ts'
 import {
   grillAnywayMessage,
   planInChatMessage,
@@ -102,14 +103,13 @@ export interface RequestAnswerPort {
   resumeByHand(id: string, options: { comment: string; sendDrafts: boolean }): Promise<Task>
   drafts(id: string): string[]
   deliverAnswer(task: Task, comment: Comment, text: string): Promise<void>
-  gateWorkflow(task: StoredTask, options?: { reads?: WorktreeReads }): Promise<WorkflowResolution>
+  signOffs: Pick<SignOffs, 'workflowFor' | 'approved'>
   requireObligations(
     task: StoredTask,
     target?: AgentStageId | 'done',
     reads?: WorktreeReads,
   ): Promise<void>
   checksThen(taskId: string, action: () => Promise<unknown>): Promise<void>
-  bindApproval(task: StoredTask, comment: Comment, workflow: ResolvedWorkflow): Promise<void>
   requireSetupAgents(task: StoredTask): Promise<void>
   liveLead(task: Task): Run | undefined
   startMerging(task: StoredTask, workflow: ResolvedWorkflow): void
@@ -211,10 +211,9 @@ export function createRequestAnswers(
     resumeByHand,
     drafts,
     deliverAnswer,
-    gateWorkflow,
+    signOffs,
     requireObligations,
     checksThen,
-    bindApproval,
     requireSetupAgents,
     liveLead,
     startMerging,
@@ -545,7 +544,7 @@ export function createRequestAnswers(
     const current = find(task.id)
     if (!validates(current.stage)) return undefined
     const reads = worktreeReads()
-    const resolution = await gateWorkflow(current, { reads })
+    const resolution = await signOffs.workflowFor(current, { reads })
     const { workflow } = resolution
     const next = workflow.next(stageWith('validates')) as AgentStageId | 'done'
     if (choice === diagnoseChoice) {
@@ -1107,7 +1106,7 @@ export function createRequestAnswers(
         const removedAgents = removedSetupAgents(comment, request.removeAgents)
         if (now.setup && signsOffCode(now.stage)) await requireSetupAgents(now)
         const reads = worktreeReads()
-        const resolution = await gateWorkflow(now, { reads })
+        const resolution = await signOffs.workflowFor(now, { reads })
         const next = resolution.workflow.next(now.stage) as AgentStageId | 'done'
         if (now.preparation === 'preparing') checkPreparationWorkflow(resolution.workflow)
         const stale = await requireObligations(now, next, reads).then(
@@ -1160,7 +1159,7 @@ export function createRequestAnswers(
             hold(task, async () => {
               const later = find(task.id)
               if (later.stage !== stage) return
-              const using = await gateWorkflow(later)
+              const using = await signOffs.workflowFor(later)
               await requireObligations(later, using.workflow.next(stage) as AgentStageId | 'done')
               await carryOut(later, using)
             }),
@@ -1172,7 +1171,7 @@ export function createRequestAnswers(
           ...(text !== '' && { text }),
           ...(removedAgents.length > 0 && { removedAgents }),
         })
-        await bindApproval(now, comment, resolution.workflow)
+        await signOffs.approved(now, comment, resolution.workflow)
         if (!liveLead(now)) store.holdAnswer(comment.id)
         if (!stale) await carryOut(now, resolution, reads)
         return answered
