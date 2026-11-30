@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import { EventEmitter } from 'node:events'
 import {
   mkdir,
   mkdtemp,
@@ -418,13 +417,8 @@ describe('Library settings', () => {
     }
   })
 
-  test('an outside edit the watcher never reports is still picked up', async () => {
-    const client = await start({
-      libraryWatch: {
-        watchDirectory: () => ({ on: () => undefined, close: () => undefined }),
-        recheckMs: 20,
-      },
-    })
+  test('an outside edit is picked up by the re-read, and each save is announced once', async () => {
+    const client = await start({ libraryWatch: { pollMs: 20 } })
     await client.view()
     const info = await readDaemonInfo(home)
     if (!info) throw new Error('no daemon.json')
@@ -457,20 +451,8 @@ describe('Library settings', () => {
     }
   })
 
-  test('external edits refresh an inherited Workflow after the Library watcher fails', async () => {
-    const watcher = new EventEmitter()
-    let watcherClosed = false
-    const client = await start({
-      libraryWatch: {
-        watchDirectory: () => ({
-          on: (event, listener) => watcher.on(event, listener),
-          close: () => {
-            watcherClosed = true
-          },
-        }),
-        pollMs: 20,
-      },
-    })
+  test('external edits refresh an inherited Workflow', async () => {
+    const client = await start({ libraryWatch: { pollMs: 20 } })
     const factory = await client.ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'LW' })
     const route = `/factories/${factory.id}/settings`
     await waitUntil(async () => (await client.call('GET', route)).status === 200, 'the clone')
@@ -482,11 +464,6 @@ describe('Library settings', () => {
     const events: DaemonEvent[] = []
     const subscription = await appClient(info, daemon?.appToken).subscribe((e) => events.push(e))
     try {
-      watcher.emit(
-        'error',
-        Object.assign(new Error('too many open files, watch'), { code: 'EMFILE' }),
-      )
-      expect(watcherClosed).toBe(true)
       await mkdir(path.join(libraryDir(), 'stages'), { recursive: true })
       const stage = path.join(libraryDir(), 'stages', 'design.md')
       for (const text of ['# First external edit\n', '# Second external edit\n']) {
