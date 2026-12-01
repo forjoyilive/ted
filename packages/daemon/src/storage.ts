@@ -242,7 +242,10 @@ export function createStorage(options: {
     ms = freeSpaceTimeoutMs,
   ): Promise<StorageSummary> {
     const reading = await withDeadline(() => disk.check(), ms)
-    return { ...kept, freeBytes: reading?.freeBytes ?? kept.freeBytes }
+    if (!reading) return kept
+    const updated = { ...kept, freeBytes: reading.freeBytes }
+    if (saved === kept) saved = updated
+    return updated
   }
 
   return {

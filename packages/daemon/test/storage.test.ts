@@ -414,6 +414,33 @@ describe('Settings → Storage', () => {
     }
   })
 
+  test('keeps the latest free-space reading when a later reading stalls', async () => {
+    let reading: Promise<{ freeBytes: number; held: boolean }> = Promise.resolve({
+      freeBytes: 50e9,
+      held: false,
+    })
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: { check: () => reading },
+      data: { summary: async () => ({ backups: [], activeRuns: 0 }) },
+      volumeName: async () => 'Macintosh HD',
+    })
+    await storage.summary()
+    reading = Promise.resolve({ freeBytes: 40e9, held: false })
+    expect(await storage.status()).toMatchObject({ summary: { freeBytes: 40e9 } })
+    reading = new Promise(() => undefined)
+
+    vi.useFakeTimers()
+    try {
+      const answer = storage.status()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(await answer).toMatchObject({ measuring: false, summary: { freeBytes: 40e9 } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   test('reports a failed measurement once and measures again on the next open', async () => {
     const backups = vi
       .fn<() => Promise<{ backups: never[]; activeRuns: number }>>()

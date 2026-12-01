@@ -6,6 +6,7 @@ import { diskFullHold, diskLimits, formatBytes } from '@ted/protocol'
 import type { Banners } from './banners.ts'
 
 const run = promisify(execFile)
+const volumeCommandTimeoutMs = 20_000
 
 export interface DiskReading {
   freeBytes: number
@@ -178,12 +179,14 @@ export function isDiskFullError(error: unknown): boolean {
 }
 
 export async function volumeName(dir: string, platform = process.platform): Promise<string> {
-  const { stdout } = await run('df', ['-P', dir])
+  const { stdout } = await run('df', ['-P', dir], { timeout: volumeCommandTimeoutMs })
   const line = stdout.trim().split('\n').at(-1) ?? ''
   const mount = /\d+%\s+(\/.*)$/.exec(line)?.[1] ?? '/'
   if (platform !== 'darwin') return mount
   const target = mount === '/System/Volumes/Data' ? '/' : mount
-  const info = await run('diskutil', ['info', '-plist', target]).catch(() => undefined)
+  const info = await run('diskutil', ['info', '-plist', target], {
+    timeout: volumeCommandTimeoutMs,
+  }).catch(() => undefined)
   const name = info && /<key>VolumeName<\/key>\s*<string>([^<]*)<\/string>/.exec(info.stdout)?.[1]
   return name ? name : mount
 }
