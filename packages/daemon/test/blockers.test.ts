@@ -1411,6 +1411,12 @@ test('a queued parent is held before launch; Coordinator edits share app safety 
     operation: 'stale-reparent',
   })
   expect(stale.status).toBe(409)
+  await waitFor(
+    client,
+    parent,
+    (t) => t.leadRunId !== undefined && t.runs[0]?.state === 'idle',
+    'to carry on once its only child moves and settle before the next hierarchy read',
+  )
   const otherDirectory = path.join(scratch, 'outside-factory')
   await mkdir(otherDirectory)
   const otherOrigin = await makeOriginRepo(otherDirectory)
@@ -1433,36 +1439,34 @@ test('a queued parent is held before launch; Coordinator edits share app safety 
   const beforeUnlink = await read()
   const output: string[] = []
   const errors: string[] = []
-  expect(
-    await runCli(
-      [
-        'coordinator',
-        'parent',
-        child.displayId,
-        'none',
-        '--operation',
-        'unlink-child',
-        '--version',
-        beforeUnlink.version,
-        '--hierarchy-revision',
-        beforeUnlink.hierarchy.revision,
-      ],
-      {
-        home,
-        env: { ...process.env },
-        stdout: (text) => output.push(text),
-        stderr: (text) => errors.push(text),
-        stdin: async () => {
-          throw new Error('Coordinator hierarchy commands must not read stdin')
-        },
-        connect: async (_home, work) => work(new DaemonClient(info, tokens.issue(chat.runId))),
+  const unlinked = await runCli(
+    [
+      'coordinator',
+      'parent',
+      child.displayId,
+      'none',
+      '--operation',
+      'unlink-child',
+      '--version',
+      beforeUnlink.version,
+      '--hierarchy-revision',
+      beforeUnlink.hierarchy.revision,
+    ],
+    {
+      home,
+      env: { ...process.env },
+      stdout: (text) => output.push(text),
+      stderr: (text) => errors.push(text),
+      stdin: async () => {
+        throw new Error('Coordinator hierarchy commands must not read stdin')
       },
-    ),
-  ).toBe(0)
+      connect: async (_home, work) => work(new DaemonClient(info, tokens.issue(chat.runId))),
+    },
+  )
   expect(errors).toEqual([])
+  expect(unlinked).toBe(0)
   expect(JSON.parse(output.join(''))).toMatchObject({ operation: 'parent', taskId: child.id })
   expect((await app.taskHierarchy(child.id)).parentId).toBeNull()
-  await waitFor(client, parent, (t) => t.leadRunId !== undefined, 'to carry on once unlinked')
   await client.ok('POST', `/tasks/${parent.id}/stop`)
   await waitFor(
     client,
