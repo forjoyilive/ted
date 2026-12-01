@@ -20,3 +20,19 @@ index c1394ca2df4f0533352c2d97de54f65f87b32c5c..2684458ba2dc8f1fa83e62ab1a697284
          syncState: Subscribable.make({
              get: runInWorker('GetLeaderSyncState', worker.GetLeaderSyncState({})).pipe(Effect.withSpan('@livestore/adapter-node:client-session:getLeaderSyncState')),
              changes: runInWorkerStream('SyncStateStream', worker.SyncStateStream({})).pipe(Stream.orDie),
+diff --git a/dist/leader-thread-shared.js b/dist/leader-thread-shared.js
+index 3747584f3470f7da8da2656f00e1395116b6ac65..974604736ee038e53fb7751523384549e163953a 100644
+--- a/dist/leader-thread-shared.js
++++ b/dist/leader-thread-shared.js
+@@ -30,7 +30,10 @@ export const makeLeaderThread = ({ storeId, clientId, syncOptions, makeSqliteDb,
+                     ? `${getStateDbBaseName(schema)}@${liveStoreStorageFormatVersion}.db`
+                     : `eventlog@${liveStoreStorageFormatVersion}.db`,
+                 // TODO enable WAL for nodejs
+-                configureDb: (db) => configureConnection(db, { foreignKeys: true }).pipe(Effect.runSyncWith(services)),
++                configureDb: (db) => {
++                    configureConnection(db, { foreignKeys: true, lockingMode: 'EXCLUSIVE' }).pipe(Effect.runSyncWith(services));
++                    db.execute('PRAGMA journal_size_limit=4194304');
++                },
+             }), (db) => Effect.sync(() => db.close()));
+     };
+     // Might involve some async work, so we're running them concurrently
