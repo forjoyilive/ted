@@ -43,6 +43,7 @@ async function start(
   permissions = 'auto',
   checks = false,
   consent = permissions === 'bypass',
+  beforeStart?: () => Promise<void>,
 ) {
   await commitToOrigin(home, {
     '.gitignore': 'stub-*\n',
@@ -86,6 +87,7 @@ async function start(
       steps: [...(checks ? [{ run: ['ted', 'checks'] }] : []), { endTurn: true }],
     }),
   })
+  await beforeStart?.()
   await client.ok('POST', `/tasks/${task.id}/start`)
   const current = await waitUntil(async () => {
     const tasks = await client.ok<Task[]>('GET', '/tasks')
@@ -248,14 +250,23 @@ test('missing sandbox fails setup with a report, still starts the Task Lead and 
 test.each([false, true])(
   'temp preparation failure reports failed setup and starts the Task Lead (unwritable log: %s)',
   async (unwritableLog) => {
-    await mkdir(path.join(home, 'sandbox'), { recursive: true })
-    await writeFile(path.join(home, 'sandbox', 'NB-1'), 'not a directory')
     if (unwritableLog) {
       await mkdir(path.join(home, 'logs', 'worktrees', 'NB-1-widgets-setup.log'), {
         recursive: true,
       })
     }
-    const { client, task, worktree } = await start('touch stub-setup', 'touch stub-teardown')
+    const { client, task, worktree } = await start(
+      'touch stub-setup',
+      'touch stub-teardown',
+      'auto',
+      false,
+      false,
+      // The daemon's start-up sweep removes sandbox/NB-1 while no Task NB-1 exists.
+      async () => {
+        await mkdir(path.join(home, 'sandbox'), { recursive: true })
+        await writeFile(path.join(home, 'sandbox', 'NB-1'), 'not a directory')
+      },
+    )
     expect(task.repos[0]?.setup?.state).toBe('failed')
     await expect(readFile(path.join(worktree, 'stub-setup'))).rejects.toThrow()
     const conversation = await waitUntil(async () => {
