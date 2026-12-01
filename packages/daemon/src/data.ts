@@ -35,6 +35,7 @@ import type { Shells } from './shells.ts'
 import type { SideChats } from './side-chats/side-chats.ts'
 import type { Storage } from './storage.ts'
 import { blankReplacedText, replacedTextCount } from './store/blank-replaced.ts'
+import { checkStoreInWorker, trimChangesetsInWorker } from './store/closed-store.ts'
 import { type CompactOptions, compactOutputEvents, hasOutputToCompact } from './store/compact.ts'
 import {
   type DropOptions,
@@ -42,7 +43,6 @@ import {
   supersededOutputCount,
 } from './store/drop-output.ts'
 import {
-  checkStore,
   eventCount,
   markOutputCompaction,
   markOutputDrop,
@@ -56,7 +56,7 @@ import {
   writeStoreMeta,
 } from './store/files.ts'
 import { openStore, type TedStore } from './store/index.ts'
-import { type TrimOptions, trimChangesets, trimChangesetsAtBytes } from './store/trim-changesets.ts'
+import { type TrimOptions, trimChangesetsAtBytes } from './store/trim-changesets.ts'
 import type { ArchiveCleanup } from './tasks/archive-expiry.ts'
 import type { Tasks } from './tasks/tasks.ts'
 import { plural } from './text.ts'
@@ -195,7 +195,7 @@ export function createData(options: DataOptions): Data {
 
   async function openData({ backUp }: { backUp: boolean }): Promise<void> {
     const meta = await readStoreMeta(paths.store)
-    const check = await checkStore(paths.store)
+    const check = await checkStoreInWorker(paths.store)
     if (check.kind === 'newer') {
       const restore = await backups.newestPreUpdate(version).catch(() => undefined)
       setStatus({
@@ -353,7 +353,7 @@ export function createData(options: DataOptions): Data {
   }
 
   async function trimStateChangesets(): Promise<void> {
-    const trim = await trimChangesets(paths.store, options.changesetTrim)
+    const trim = await trimChangesetsInWorker(paths.store, options.changesetTrim)
     if (trim.kind === 'failed') {
       console.error(
         redactSecrets(
