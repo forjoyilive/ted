@@ -6,15 +6,21 @@ import { trimChangesets } from './trim-changesets.ts'
 const read = reader()
 const job = read.object(workerData, 'workerData')
 const directory = read.string(job, 'directory')
+
+async function run() {
+  const name = read.string(job, 'job')
+  if (name === 'check') return checkStore(directory)
+  if (name === 'trim') {
+    return trimChangesets(
+      directory,
+      job.atLeastBytes === undefined ? {} : { atLeastBytes: read.number(job, 'atLeastBytes') },
+    )
+  }
+  throw new Error(`the store worker has no job named ${name}`)
+}
+
 try {
-  const result =
-    read.string(job, 'job') === 'check'
-      ? await checkStore(directory)
-      : await trimChangesets(
-          directory,
-          job.atLeastBytes === undefined ? {} : { atLeastBytes: read.number(job, 'atLeastBytes') },
-        )
-  parentPort?.postMessage({ result })
+  parentPort?.postMessage({ result: await run() })
 } catch (error) {
   parentPort?.postMessage({ error: error instanceof Error ? error.message : String(error) })
 }
