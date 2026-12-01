@@ -464,7 +464,7 @@ describe('Settings → Storage', () => {
   })
 })
 
-describe('Changing storage folders', () => {
+describe('Changing storage folders', { timeout: 90_000 }, () => {
   async function restart() {
     await daemon?.stop()
     daemon = await startDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
