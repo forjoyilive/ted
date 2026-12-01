@@ -19,6 +19,7 @@ import {
 import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'vitest'
 import { runCli } from '../../cli/src/cli.ts'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
+import { clearQuit, markQuit } from '../src/launch.ts'
 import { loadRunTokens } from '../src/run-token.ts'
 import { openStore, type TedStore } from '../src/store/index.ts'
 import type { TaskTreeArea } from '../src/store/task-tree.ts'
@@ -565,10 +566,12 @@ describe('starting when the blocker merges', () => {
       'to wait for its blocker',
     )
     // A `ted` command from a Run that finds the daemon stopped starts a new daemon, which
-    // would hold the lock openTed needs, so NB-3's fresh Run stops first.
+    // would hold the lock openTed needs. Stopping NB-3's fresh Run doesn't end a command it
+    // already started, so the quit mark keeps that command from starting a daemon.
     await client.call('POST', `/tasks/${task.id}/stop`)
     await waitFor(client, task, (t) => t.runs.length === 0, 'to stop before the restart')
     await hostsStarted(home)
+    await markQuit(home)
     await daemon?.stop()
     daemon = undefined
     const store = await openStore({ directory: tedPaths(home).store })
@@ -583,6 +586,7 @@ describe('starting when the blocker merges', () => {
     } finally {
       await store.close()
     }
+    await clearQuit(home)
     client = await openTed(slowHosts)
     expect((await getTask(client, failing.id)).status?.kind).toBe('failed')
     await client.ok('DELETE', `/tasks/${failing.id}/blockers`)
