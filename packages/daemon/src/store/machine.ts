@@ -61,6 +61,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
     writeListeners,
     commit,
     persisted,
+    stopWatchingLeader,
     allTasks,
     taskRuns,
     queue,
@@ -320,6 +321,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
       } finally {
         storeState.shutDown = true
         testInvocationStore.close()
+        await stopWatchingLeader()
         await store.shutdownPromise()
       }
     },

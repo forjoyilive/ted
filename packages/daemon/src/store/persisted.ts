@@ -12,6 +12,13 @@ export const waitLimits: WaitLimits = { stalledMs: 10_000, unansweredMs: 120_000
 
 const notSaved = 'the event log did not save in time'
 
+export function reached(written: EventHead, committed: EventHead): boolean {
+  return (
+    written.global > committed.global ||
+    (written.global === committed.global && written.client >= committed.client)
+  )
+}
+
 // The leader runs in a worker whose SQLite calls block it, so a reply can take as long
 // as one write. Only time the worker spends answering without progress counts as stalled.
 export async function waitForLeader(
@@ -24,12 +31,7 @@ export async function waitForLeader(
   for (;;) {
     const written = await answerWithin(readWritten(), limits.unansweredMs)
     const answered = Date.now()
-    if (
-      written.global > committed.global ||
-      (written.global === committed.global && written.client >= committed.client)
-    ) {
-      return
-    }
+    if (reached(written, committed)) return
     const moved = last && (written.global !== last.global || written.client !== last.client)
     last = written
     if (moved) stalled = 0

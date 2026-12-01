@@ -108,7 +108,7 @@ import {
   validates,
 } from '@ted/protocol/stage'
 import { type MoveAsk, readMoveAsk } from '@ted/protocol/task-move'
-import { Effect } from 'effect'
+import { Effect, Fiber, Stream } from 'effect'
 import { totalMemory } from '../busy.ts'
 import { isDiskFullError } from '../disk.ts'
 import { queueOrder } from '../tasks/queue.ts'
@@ -137,7 +137,7 @@ import {
 import { createFailureStore } from './failures.ts'
 import { eventlogFile, storeId } from './files.ts'
 import { intervalBoundaries } from './interval-schema.ts'
-import { waitForLeader } from './persisted.ts'
+import { type EventHead, reached, waitForLeader } from './persisted.ts'
 import { receiveOpenProgress } from './progress.ts'
 import { legacyPurpose, structuralPurpose } from './request-purpose.ts'
 import {
@@ -458,12 +458,24 @@ export async function openContext({
   }) as typeof store.commit
 
   const internals = store[StoreInternalsSymbol]
-  const persisted = () =>
-    waitForLeader(
-      Effect.runSync(internals.syncProcessor.syncState.get).localHead,
-      async () =>
-        (await Effect.runPromise(internals.clientSession.leaderThread.syncState.get)).localHead,
-    )
+  let written: EventHead | undefined
+  const watchingLeader = Effect.runFork(
+    Stream.runForEach(internals.clientSession.leaderThread.syncState.changes, (state) =>
+      Effect.sync(() => {
+        written = state.localHead
+      }),
+    ),
+  )
+  const stopWatchingLeader = () => Effect.runPromise(Fiber.interrupt(watchingLeader))
+  const persisted = (): Promise<void> => {
+    const committed = Effect.runSync(internals.syncProcessor.syncState.get).localHead
+    if (written && reached(written, committed)) return Promise.resolve()
+    return waitForLeader(committed, async () => {
+      const state = await Effect.runPromise(internals.clientSession.leaderThread.syncState.get)
+      written = state.localHead
+      return state.localHead
+    })
+  }
 
   const allFactories = queryDb(factories.orderBy('createdAt', 'asc'))
   const allTasks = queryDb(tasks.orderBy('number', 'asc'))
@@ -2792,6 +2804,7 @@ export async function openContext({
     stoppingTasks,
     commit,
     persisted,
+    stopWatchingLeader,
     allFactories,
     allTasks,
     liveRuns,
