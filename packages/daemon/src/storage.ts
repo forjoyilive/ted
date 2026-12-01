@@ -35,6 +35,7 @@ const safeSegment = /^[A-Za-z0-9_.-]+$/
 const walkers = 32
 const freeSpaceTimeoutMs = 30_000
 const answerWithinMs = 3_000
+const volumeTimeoutMs = 10_000
 const partialClone = /\.partial-[0-9a-f]+$/
 
 export function createStorage(options: {
@@ -123,9 +124,9 @@ export function createStorage(options: {
       storeFileSizes(paths.store),
       childDirs(paths.worktrees),
       unusedClones(),
-      volume ?? options.volumeName().catch(() => ''),
+      volume ?? lookUpVolume(),
     ])
-    volume = volumeName
+    if (volumeName !== undefined) volume = volumeName
 
     const totals = new Map<string, UsageTotal>()
     const scanPath = (dir: string) => path.resolve(home, path.relative(paths.home, dir))
@@ -182,7 +183,7 @@ export function createStorage(options: {
       home: `${displayPath(paths.home)}${path.sep}`,
       usedBytes: used.bytes,
       freeBytes: reading?.freeBytes ?? 0,
-      volume: volumeName,
+      volume: volumeName ?? '',
       categories: categories
         .map(({ id, label, total }) => ({ id, label, bytes: total.bytes }))
         .sort((a, b) => b.bytes - a.bytes),
@@ -231,8 +232,16 @@ export function createStorage(options: {
     return refresh || stale || saved === undefined
   }
 
-  async function withFreeSpace(kept: StorageSummary): Promise<StorageSummary> {
-    const reading = await withDeadline(() => disk.check(), freeSpaceTimeoutMs)
+  async function lookUpVolume(): Promise<string | undefined> {
+    const lookup = options.volumeName().catch(() => '')
+    return withDeadline(() => lookup, volumeTimeoutMs).catch(() => undefined)
+  }
+
+  async function withFreeSpace(
+    kept: StorageSummary,
+    ms = freeSpaceTimeoutMs,
+  ): Promise<StorageSummary> {
+    const reading = await withDeadline(() => disk.check(), ms)
     return { ...kept, freeBytes: reading?.freeBytes ?? kept.freeBytes }
   }
 
@@ -253,7 +262,10 @@ export function createStorage(options: {
         return { ...(saved && { summary: saved }), measuring: true }
       }
       if (measuring) return { ...(saved && { summary: saved }), measuring: true }
-      const kept = saved && { summary: await withFreeSpace(saved) }
+      const last = saved
+      const kept = last && {
+        summary: await withFreeSpace(last, answerWithinMs).catch(() => last),
+      }
       if (failure === undefined) return { ...kept, measuring: false }
       const message = failure
       failure = undefined

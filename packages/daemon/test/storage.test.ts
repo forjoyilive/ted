@@ -290,14 +290,17 @@ describe('Settings → Storage', () => {
   )
 
   test('keeps measuring past 30 seconds, answers at once while it runs and saves the result', async () => {
-    const slow = Promise.withResolvers<string>()
-    const volumeName = vi.fn<() => Promise<string>>().mockReturnValueOnce(slow.promise)
+    const slow = Promise.withResolvers<void>()
+    const backups = vi.fn(async () => {
+      await slow.promise
+      return { backups: [], activeRuns: 0 }
+    })
     const storage = createStorage({
       home,
       store: { listTasks: () => [], listFactories: () => [] },
       disk: { check: async () => undefined },
-      data: { summary: async () => ({ backups: [], activeRuns: 0 }) },
-      volumeName,
+      data: { summary: backups },
+      volumeName: async () => 'Macintosh HD',
     })
 
     vi.useFakeTimers()
@@ -308,16 +311,16 @@ describe('Settings → Storage', () => {
       const again = storage.status({ refresh: true })
       await vi.advanceTimersByTimeAsync(60_000)
       expect(await again).toEqual({ measuring: true })
-      expect(volumeName).toHaveBeenCalledTimes(1)
+      expect(backups).toHaveBeenCalledTimes(1)
     } finally {
       vi.useRealTimers()
     }
 
-    slow.resolve('Macintosh HD')
+    slow.resolve()
     await storage.summary()
     const done = await storage.status()
     expect(done).toMatchObject({ measuring: false, summary: { volume: 'Macintosh HD' } })
-    expect(volumeName).toHaveBeenCalledTimes(1)
+    expect(backups).toHaveBeenCalledTimes(1)
   })
 
   test('shows the saved result at once while a stale one is measured again', async () => {
@@ -358,6 +361,57 @@ describe('Settings → Storage', () => {
     const fresh = await storage.status()
     expect(fresh.measuring).toBe(false)
     expect(fresh.summary?.measuredAt).not.toBe(first.summary?.measuredAt)
+  })
+
+  test('measures without the volume name when its lookup stalls, and looks it up again next time', async () => {
+    const volumeName = vi
+      .fn<() => Promise<string>>()
+      .mockReturnValueOnce(new Promise<string>(() => undefined))
+      .mockResolvedValue('Macintosh HD')
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: { check: async () => undefined },
+      data: { summary: async () => ({ backups: [], activeRuns: 0 }) },
+      volumeName,
+    })
+
+    vi.useFakeTimers()
+    let first: Promise<StorageSummary>
+    try {
+      first = storage.summary()
+      await vi.advanceTimersByTimeAsync(10_000)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(await first).toMatchObject({ volume: '', categories: expect.any(Array) })
+    expect(await storage.summary({ refresh: true })).toMatchObject({ volume: 'Macintosh HD' })
+    expect(volumeName).toHaveBeenCalledTimes(2)
+  })
+
+  test('answers with the saved summary when the free-space reading stalls', async () => {
+    let stalled = false
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: {
+        check: () =>
+          stalled ? new Promise(() => undefined) : Promise.resolve({ freeBytes: 5e9, held: false }),
+      },
+      data: { summary: async () => ({ backups: [], activeRuns: 0 }) },
+      volumeName: async () => 'Macintosh HD',
+    })
+    await storage.summary()
+    stalled = true
+
+    vi.useFakeTimers()
+    try {
+      const answer = storage.status()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(await answer).toMatchObject({ measuring: false, summary: { freeBytes: 5e9 } })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   test('reports a failed measurement once and measures again on the next open', async () => {
