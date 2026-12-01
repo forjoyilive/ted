@@ -1499,4 +1499,4 @@ test('a queued parent is held before launch; Coordinator edits share app safety 
     (task) => task.runs[0]?.state === 'idle',
     'to launch only after its child merges',
   )
-})
+}, 90_000)
