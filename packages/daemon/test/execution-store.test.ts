@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, expectTypeOf, test } from 'vitest'
 import { eventlogFile } from '../src/store/files.ts'
 import { openStore, type TedStore } from '../src/store/index.ts'
 import type { MachineArea } from '../src/store/machine.ts'
+import { readOpenStoreFile } from './helpers.ts'
 
 expectTypeOf<TedStore>().toExtend<MachineArea>()
 
@@ -92,18 +93,15 @@ test('old v1/v2 Task events replay as local without editing their history', asyn
   await clearState()
   store = await openStore({ directory: dir })
   expect(store.execution.localMachineId).toBe(machine)
-  const read = new DatabaseSync(file, { readOnly: true })
-  try {
-    expect(
+  expect(
+    readOpenStoreFile(file, (read) =>
       read
         .prepare(
           "SELECT name, argsJson FROM eventlog WHERE name IN ('v1.TaskCreated', 'v2.TaskCreated') ORDER BY seqNumGlobal",
         )
         .all(),
-    ).toEqual(history)
-  } finally {
-    read.close()
-  }
+    ),
+  ).toEqual(history)
 })
 
 test('unassigned Tasks resolve locally without manufacturing an assignment', async () => {

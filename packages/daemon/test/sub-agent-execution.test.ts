@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { executionIds } from '@ted/protocol'
 import { afterEach, beforeEach, expect, expectTypeOf, test, vi } from 'vitest'
 import { createAgents } from '../src/agents/index.ts'
@@ -12,7 +11,7 @@ import { openStore, type TedStore } from '../src/store/index.ts'
 import type { RunsArea } from '../src/store/runs.ts'
 import { createTaskExecution } from '../src/tasks/execution.ts'
 import { createSubAgents, type SubAgentDeps, type SubAgents } from '../src/tasks/sub-agents.ts'
-import { makeOriginRepo } from './helpers.ts'
+import { makeOriginRepo, readOpenStoreFile } from './helpers.ts'
 
 expectTypeOf<TedStore>().toExtend<RunsArea>()
 
@@ -60,18 +59,16 @@ test.each([false, true])(
     const file = await eventlogFile(path.join(dir, 'store'))
     if (!file) throw new Error('missing event log')
     const assertPersisted = () => {
-      const log = new DatabaseSync(file, { readOnly: true })
-      try {
-        expect(
+      const assigned = readOpenStoreFile(
+        file,
+        (log) =>
           log
             .prepare(
               "SELECT COUNT(*) AS n FROM eventlog WHERE name = 'v1.TaskExecutionAssigned' AND json_extract(argsJson, '$.taskId') = ?",
             )
             .get(task.id)?.n,
-        ).toBe(1)
-      } finally {
-        log.close()
-      }
+      )
+      expect(assigned).toBe(1)
     }
     const execution = createTaskExecution(store)
     const start = vi.fn<SubAgentDeps['runs']['start']>(async (input) => {

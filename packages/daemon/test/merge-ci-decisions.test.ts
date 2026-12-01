@@ -97,7 +97,12 @@ async function assess(client: Client, task: Task, failure: FailureCase, assessme
 
 async function ask(client: Client, task: Task, failure: FailureCase) {
   const agent = await assess(client, task, failure)
-  const response = await agent.call('POST', `/tasks/${task.id}/failures/${failure.id}/decision`)
+  const response = await waitUntil(async () => {
+    const answer = await agent.call('POST', `/tasks/${task.id}/failures/${failure.id}/decision`)
+    const moving =
+      answer.status === 409 && JSON.stringify(answer.body).includes('is already moving; try again')
+    return moving ? undefined : answer
+  }, 'the Task to finish moving')
   expect(response.status, JSON.stringify(response.body)).toBe(201)
   return (response.body as FailureCase).decisions.at(-1)?.commentId ?? ''
 }

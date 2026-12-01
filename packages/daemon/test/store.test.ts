@@ -10,6 +10,7 @@ import { eventlogFile } from '../src/store/files.ts'
 import type { NewTreeTask, TedStore } from '../src/store/index.ts'
 import { openStore } from '../src/store/open.ts'
 import { events } from '../src/store/schema.ts'
+import { readOpenStoreFile } from './helpers.ts'
 
 expectTypeOf<TedStore>().toExtend<FactoriesArea>()
 expectTypeOf<StoreContext>().toHaveProperty('store')
@@ -65,15 +66,12 @@ describe('TedStore', () => {
     const store = await openStore({ directory: dir })
     try {
       const file = (await eventlogFile(dir)) as string
-      const savedEvents = () => {
-        const db = new DatabaseSync(file, { readOnly: true })
-        try {
-          return (db.prepare('SELECT COUNT(*) AS count FROM eventlog').get() as { count: number })
-            .count
-        } finally {
-          db.close()
-        }
-      }
+      const savedEvents = () =>
+        readOpenStoreFile(
+          file,
+          (db) =>
+            (db.prepare('SELECT COUNT(*) AS count FROM eventlog').get() as { count: number }).count,
+        )
       const before = savedEvents()
 
       await store.createTask({ title: 'Fix login' })

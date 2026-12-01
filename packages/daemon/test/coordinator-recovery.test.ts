@@ -594,7 +594,7 @@ test('boundary delivery survives settlement, and a Task starts while the Coordin
   expect((await s.call<RunSlots>('GET', '/slots')).working).toBe(1)
   gate.release()
   await boundary
-  expect(pauses.dispatchPhase).toBe('working')
+  expect(await waitUntil(() => pauses.dispatchPhase, 'the follow-up dispatch')).toBe('working')
   await writeFile(path.join(scratch, 'followup-end'), '')
   await waitUntil(async () => (await s.chat()).status === 'ready', 'follow-up settlement')
   await writeFile(path.join(scratch, 'other-end'), '')

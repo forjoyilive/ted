@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { makeAdapter } from '@livestore/adapter-node'
+import { makeWorkerAdapter } from '@livestore/adapter-node'
 import { createStorePromise, queryDb, StoreInternalsSymbol } from '@livestore/livestore'
 import {
   type Activity,
@@ -91,7 +91,14 @@ import {
   type WaitingRequest,
   type WorktreeCommandOutcome,
 } from '@ted/protocol'
-import { isInteger, isObject, isOneOf, parseJson, type Untyped } from '@ted/protocol/parse'
+import {
+  isInteger,
+  isObject,
+  isOneOf,
+  isString,
+  parseJson,
+  type Untyped,
+} from '@ted/protocol/parse'
 import { planTitle as titleFromMessage } from '@ted/protocol/plan'
 import {
   compareStages,
@@ -101,10 +108,9 @@ import {
   validates,
 } from '@ted/protocol/stage'
 import { type MoveAsk, readMoveAsk } from '@ted/protocol/task-move'
-import { Effect } from 'effect'
+import { Effect, Fiber, Stream } from 'effect'
 import { totalMemory } from '../busy.ts'
 import { isDiskFullError } from '../disk.ts'
-import { redactSecrets } from '../redact.ts'
 import { queueOrder } from '../tasks/queue.ts'
 import {
   commentBox,
@@ -129,9 +135,10 @@ import {
   type StoredCoordinator,
 } from './coordinators.ts'
 import { createFailureStore } from './failures.ts'
-import { eventCount, eventlogFile, storeId } from './files.ts'
+import { eventlogFile, storeId } from './files.ts'
 import { intervalBoundaries } from './interval-schema.ts'
-import { countMaterialized } from './progress.ts'
+import { type EventHead, reached, waitForLeader } from './persisted.ts'
+import { receiveOpenProgress } from './progress.ts'
 import { legacyPurpose, structuralPurpose } from './request-purpose.ts'
 import {
   agentPauses,
@@ -184,7 +191,6 @@ import {
   taskSources,
   tasks,
 } from './schema.ts'
-import { markEventsSynced } from './sync-head.ts'
 import { createTaskHistory } from './task-history.ts'
 import { taskTokens } from './task-tokens.ts'
 import { createTestInvocationStore } from './test-invocations.ts'
@@ -223,8 +229,6 @@ export const linearSteps = ['started', 'review', 'done'] as const
 function pick(values: Record<string, unknown>, names: string[]): Record<string, unknown> {
   return Object.fromEntries(Object.entries(values).filter(([name]) => names.includes(name)))
 }
-
-const persistTimeoutMs = 10_000
 
 const runFields = [
   'id',
@@ -273,10 +277,9 @@ function describeOpenError(error: unknown): string {
   for (let at: unknown = error; at !== undefined && at !== null; ) {
     const current = at as { message?: unknown; note?: unknown; cause?: unknown }
     const note = typeof current.note === 'string' ? current.note : ''
-    event ??= /event definition "([^"]+)"/.exec(note)?.[1]
-    if (typeof current.message === 'string' && current.message.trim() !== '') {
-      message = current.message
-    }
+    const text = isString(current.message) ? current.message : ''
+    event ??= /event definition "([^"]+)"/.exec(`${note} ${text}`)?.[1]
+    if (text.trim() !== '') message = text
     at = current.cause
   }
   const text = message.replace(/\s+/g, ' ').trim() || 'unknown error'
@@ -375,27 +378,27 @@ export async function openContext({
   directory: string
   onProgress?: (progress: OpenProgress) => void
 }) {
-  const total = onProgress ? await eventCount(directory) : 0
-  let done = 0
-  const marked = await markEventsSynced(directory)
-  if (marked.kind === 'failed') {
-    console.error(
-      redactSecrets(
-        `marking the event log as synced failed, so LiveStore keeps every event in memory: ${marked.reason}`,
-      ),
-    )
-  }
-  countMaterialized(onProgress && (() => onProgress({ done: Math.min(++done, total), total })))
+  const progressChannel = `ted-store-progress-${randomUUID()}`
+  const stopProgress = receiveOpenProgress(progressChannel, onProgress)
   const store = await createStorePromise({
     schema,
     storeId,
-    adapter: makeAdapter({ storage: { type: 'fs', baseDirectory: directory } }),
+    adapter: makeWorkerAdapter({
+      storage: { type: 'fs', baseDirectory: directory },
+      workerUrl: new URL('./leader-worker.ts', import.meta.url),
+      workerExtraArgs: { directory, progressChannel, countEvents: onProgress !== undefined },
+    }),
     disableDevtools: true,
-  })
-    .catch((error: unknown) => {
+  }).then(
+    async (opened) => {
+      await stopProgress(true)
+      return opened
+    },
+    async (error: unknown) => {
+      await stopProgress(false)
       throw new Error(describeOpenError(error), { cause: error })
-    })
-    .finally(() => countMaterialized(undefined))
+    },
+  )
   const eventlogName = path.basename((await eventlogFile(directory)) ?? 'eventlog.db')
 
   const writeListeners = new Set<(error?: unknown) => void>()
@@ -455,25 +458,23 @@ export async function openContext({
   }) as typeof store.commit
 
   const internals = store[StoreInternalsSymbol]
-  const persisted = async () => {
+  let written: EventHead | undefined
+  const watchingLeader = Effect.runFork(
+    Stream.runForEach(internals.clientSession.leaderThread.syncState.changes, (state) =>
+      Effect.sync(() => {
+        written = state.localHead
+      }),
+    ),
+  )
+  const stopWatchingLeader = () => Effect.runPromise(Fiber.interrupt(watchingLeader))
+  const persisted = (): Promise<void> => {
     const committed = Effect.runSync(internals.syncProcessor.syncState.get).localHead
-    let deadline = Date.now() + persistTimeoutMs
-    let last: typeof committed | undefined
-    for (;;) {
-      const written = Effect.runSync(internals.clientSession.leaderThread.syncState.get).localHead
-      if (
-        written.global > committed.global ||
-        (written.global === committed.global && written.client >= committed.client)
-      ) {
-        return
-      }
-      if (last && (written.global !== last.global || written.client !== last.client)) {
-        deadline = Date.now() + persistTimeoutMs
-      }
-      last = written
-      if (Date.now() > deadline) throw new Error('the event log did not save in time')
-      await new Promise((resolve) => setTimeout(resolve, 1))
-    }
+    if (written && reached(written, committed)) return Promise.resolve()
+    return waitForLeader(committed, async () => {
+      const state = await Effect.runPromise(internals.clientSession.leaderThread.syncState.get)
+      written = state.localHead
+      return state.localHead
+    })
   }
 
   const allFactories = queryDb(factories.orderBy('createdAt', 'asc'))
@@ -2803,6 +2804,7 @@ export async function openContext({
     stoppingTasks,
     commit,
     persisted,
+    stopWatchingLeader,
     allFactories,
     allTasks,
     liveRuns,

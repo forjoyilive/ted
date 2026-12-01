@@ -41,7 +41,7 @@ export interface MachineArea {
   clearBanner(id: string): void
   getBanner(id: string): Banner | undefined
   listBanners(): Banner[]
-  exportEventlog(): { fileName: string; data: Uint8Array }
+  exportEventlog(): Promise<{ fileName: string; data: Uint8Array }>
   persisted(): Promise<void>
   holdNewWork(reason: string | undefined): void
   newWorkHold(): string | undefined
@@ -61,6 +61,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
     writeListeners,
     commit,
     persisted,
+    stopWatchingLeader,
     allTasks,
     taskRuns,
     queue,
@@ -274,9 +275,11 @@ export function machineArea(ctx: StoreContext): MachineArea {
     },
     getBanner,
     listBanners: () => store.query(queryDb(banners)).map(toBanner).sort(bannerOrder),
-    exportEventlog: () => ({
+    exportEventlog: async () => ({
       fileName: eventlogName,
-      data: Effect.runSync(store[StoreInternalsSymbol].clientSession.leaderThread.getEventlogData),
+      data: await Effect.runPromise(
+        store[StoreInternalsSymbol].clientSession.leaderThread.getEventlogData,
+      ),
     }),
     persisted,
     holdNewWork(reason) {
@@ -318,6 +321,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
       } finally {
         storeState.shutDown = true
         testInvocationStore.close()
+        await stopWatchingLeader()
         await store.shutdownPromise()
       }
     },

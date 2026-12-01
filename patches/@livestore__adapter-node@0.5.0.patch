@@ -1,0 +1,22 @@
+diff --git a/dist/client-session/adapter.js b/dist/client-session/adapter.js
+index c1394ca2df4f0533352c2d97de54f65f87b32c5c..2684458ba2dc8f1fa83e62ab1a697284741301df 100644
+--- a/dist/client-session/adapter.js
++++ b/dist/client-session/adapter.js
+@@ -273,7 +273,7 @@ const makeWorkerLeaderThread = ({ shutdown, storeId, clientId, sessionId, worker
+     const bootStatusFiber = yield* runInWorkerStream('BootStatusStream', worker.BootStatusStream({})).pipe(Stream.tap((bootStatus) => Queue.offer(bootStatusQueue, bootStatus)), Stream.runDrain, Effect.tapCause((cause) => Cause.hasInterruptsOnly(cause) === true ? Effect.void : shutdown(Exit.failCause(cause))), Effect.interruptible, Effect.tapCauseLogPretty, Effect.forkScoped);
+     yield* Queue.await(bootStatusQueue).pipe(Effect.andThen(Fiber.interrupt(bootStatusFiber)), Effect.tapCauseLogPretty, Effect.forkScoped);
+     const initialLeaderHead = yield* runInWorker('GetLeaderHead', worker.GetLeaderHead({}));
+-    const bootResult = yield* runInWorker('GetRecreateSnapshot', worker.GetRecreateSnapshot({})).pipe(Effect.timeoutOrDie(10_000), Effect.withSpan('@livestore/adapter-node:client-session:export'));
++    const bootResult = yield* runInWorker('GetRecreateSnapshot', worker.GetRecreateSnapshot({})).pipe(Effect.withSpan('@livestore/adapter-node:client-session:export'));
+     const leaderThread = ClientSessionLeaderThreadProxy.of({
+         events: {
+             pull: ({ cursor }) => runInWorkerStream('PullStream', worker.PullStream({ cursor })).pipe(Stream.orDie),
+@@ -288,7 +288,7 @@ const makeWorkerLeaderThread = ({ shutdown, storeId, clientId, sessionId, worker
+             storageMode: 'persisted',
+         },
+         export: runInWorker('Export', worker.Export({})).pipe(Effect.timeoutOrDie(10_000), Effect.withSpan('@livestore/adapter-node:client-session:export')),
+-        getEventlogData: Effect.die('Not implemented'),
++        getEventlogData: runInWorker('ExportEventlog', worker.ExportEventlog({})),
+         syncState: Subscribable.make({
+             get: runInWorker('GetLeaderSyncState', worker.GetLeaderSyncState({})).pipe(Effect.withSpan('@livestore/adapter-node:client-session:getLeaderSyncState')),
+             changes: runInWorkerStream('SyncStateStream', worker.SyncStateStream({})).pipe(Stream.orDie),

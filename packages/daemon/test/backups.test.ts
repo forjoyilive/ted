@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 let exports = 0
-const eventlog = (text: string) => () => {
+const eventlog = (text: string) => async () => {
   exports++
   return { fileName: 'eventlog@6.db', data: new TextEncoder().encode(text) }
 }
