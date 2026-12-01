@@ -3,6 +3,7 @@ import path from 'node:path'
 import {
   type RemoveClonesResult,
   type StorageCategoryId,
+  type StorageStatus,
   type StorageSummary,
   storageCategories,
   storageKeptForMs,
@@ -20,6 +21,7 @@ import { storeFileSizes } from './store/files.ts'
 import type { TedStore } from './store/index.ts'
 
 export interface Storage {
+  status(options?: { refresh?: boolean }): Promise<StorageStatus>
   summary(options?: { refresh?: boolean }): Promise<StorageSummary>
   viewed(): void
   folders(): Promise<StorageFolderLocation[]>
@@ -31,7 +33,9 @@ export interface Storage {
 const largestShown = 10
 const safeSegment = /^[A-Za-z0-9_.-]+$/
 const walkers = 32
-const measurementTimeoutMs = 30_000
+const freeSpaceTimeoutMs = 30_000
+const answerWithinMs = 3_000
+const volumeTimeoutMs = 10_000
 const partialClone = /\.partial-[0-9a-f]+$/
 
 export function createStorage(options: {
@@ -51,6 +55,7 @@ export function createStorage(options: {
   let volume: string | undefined
   let saved: StorageSummary | undefined
   let measuring: Promise<StorageSummary> | undefined
+  let failure: string | undefined
   let viewedAt = 0
   let generation = 0
 
@@ -96,7 +101,7 @@ export function createStorage(options: {
     )
   }
 
-  async function measure(signal: AbortSignal): Promise<StorageSummary> {
+  async function measure(): Promise<StorageSummary> {
     const measuredAt = new Date(now()).toISOString()
     const backupLocation = options.locations?.status('backups')
     const [
@@ -119,10 +124,9 @@ export function createStorage(options: {
       storeFileSizes(paths.store),
       childDirs(paths.worktrees),
       unusedClones(),
-      volume ?? options.volumeName().catch(() => ''),
+      volume ?? lookUpVolume(),
     ])
-    signal.throwIfAborted()
-    volume = volumeName
+    if (volumeName !== undefined) volume = volumeName
 
     const totals = new Map<string, UsageTotal>()
     const scanPath = (dir: string) => path.resolve(home, path.relative(paths.home, dir))
@@ -165,7 +169,7 @@ export function createStorage(options: {
       totals.set(path.join(backupScanDir, backup.name), total)
       return { backup, total }
     })
-    for (const root of roots) await scanUsage(root, totals, signal)
+    for (const root of roots) await scanUsage(root, totals)
 
     const largestWorktrees: WorktreeUse[] = worktrees.map(({ task, total }) => ({
       taskId: task.id,
@@ -179,7 +183,7 @@ export function createStorage(options: {
       home: `${displayPath(paths.home)}${path.sep}`,
       usedBytes: used.bytes,
       freeBytes: reading?.freeBytes ?? 0,
-      volume: volumeName,
+      volume: volumeName ?? '',
       categories: categories
         .map(({ id, label, total }) => ({ id, label, bytes: total.bytes }))
         .sort((a, b) => b.bytes - a.bytes),
@@ -202,16 +206,46 @@ export function createStorage(options: {
   function remeasure(): Promise<StorageSummary> {
     if (measuring) return measuring
     const started = generation
-    const run = withMeasurementDeadline(measure)
-      .then((summary) => {
-        if (started === generation) saved = summary
-        return summary
-      })
+    failure = undefined
+    const run = measure()
+      .then(
+        (summary) => {
+          if (started === generation) saved = summary
+          return summary
+        },
+        (error: Error) => {
+          if (started === generation) failure = error.message
+          throw error
+        },
+      )
       .finally(() => {
         if (measuring === run) measuring = undefined
       })
     measuring = run
+    run.catch(() => undefined)
     return run
+  }
+
+  function needsMeasuring(refresh: boolean): boolean {
+    const stale = now() - viewedAt > storageKeptForMs
+    viewedAt = now()
+    return refresh || stale || saved === undefined
+  }
+
+  async function lookUpVolume(): Promise<string | undefined> {
+    const lookup = options.volumeName().catch(() => '')
+    return withDeadline(() => lookup, volumeTimeoutMs).catch(() => undefined)
+  }
+
+  async function withFreeSpace(
+    kept: StorageSummary,
+    ms = freeSpaceTimeoutMs,
+  ): Promise<StorageSummary> {
+    const reading = await withDeadline(() => disk.check(), ms)
+    if (!reading) return kept
+    const updated = { ...kept, freeBytes: reading.freeBytes }
+    if (saved === kept) saved = updated
+    return updated
   }
 
   return {
@@ -224,16 +258,27 @@ export function createStorage(options: {
     async changeFolder(change) {
       await options.changeFolder?.(change)
     },
-    async summary(request = {}) {
-      const stale = now() - viewedAt > storageKeptForMs
-      viewedAt = now()
-      if (request.refresh === true || stale || saved === undefined) {
-        return remeasure()
+    async status(request = {}) {
+      if (needsMeasuring(request.refresh === true) && failure === undefined) void remeasure()
+      const running = measuring
+      if (running && !(await settlesWithin(running, answerWithinMs))) {
+        return { ...(saved && { summary: saved }), measuring: true }
       }
+      if (measuring) return { ...(saved && { summary: saved }), measuring: true }
+      const last = saved
+      const kept = last && {
+        summary: await withFreeSpace(last, answerWithinMs).catch(() => last),
+      }
+      if (failure === undefined) return { ...kept, measuring: false }
+      const message = failure
+      failure = undefined
+      return { ...kept, measuring: false, failure: message }
+    },
+    async summary(request = {}) {
+      const due = needsMeasuring(request.refresh === true)
+      if (due || saved === undefined) return remeasure()
       if (measuring) return measuring
-      const kept = saved
-      const reading = await withMeasurementDeadline(() => disk.check())
-      return { ...kept, freeBytes: reading?.freeBytes ?? kept.freeBytes }
+      return withFreeSpace(saved)
     },
     viewed() {
       viewedAt = now()
@@ -280,22 +325,33 @@ async function childDirs(dir: string): Promise<string[]> {
   return entries.filter((e) => e.isDirectory() && isSafeSegment(e.name)).map((e) => e.name)
 }
 
-async function withMeasurementDeadline<T>(
-  measure: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const controller = new AbortController()
-  const deadline = new Promise<never>((_, reject) => {
-    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {
-      once: true,
-    })
+async function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<false>((resolve) => {
+    timer = setTimeout(resolve, ms, false)
   })
-  const timer = setTimeout(() => {
-    controller.abort(
-      new RequestError(504, 'Storage measurement took too long. Open Storage again to retry.'),
-    )
-  }, measurementTimeoutMs)
   try {
-    return await Promise.race([measure(controller.signal), deadline])
+    return await Promise.race([
+      work.then(
+        () => true,
+        () => true,
+      ),
+      late,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function withDeadline<T>(work: () => Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new RequestError(504, 'Reading free disk space took too long. Try again.'))
+    }, ms)
+  })
+  try {
+    return await Promise.race([work(), deadline])
   } finally {
     clearTimeout(timer)
   }
@@ -313,12 +369,12 @@ export async function diskUsage(dir: string): Promise<number> {
   return total.bytes
 }
 
-async function scanUsage(dir: string, totals: Map<string, UsageTotal>, signal?: AbortSignal) {
+async function scanUsage(dir: string, totals: Map<string, UsageTotal>) {
   const pending: { file: string; parents: UsageTotal[] }[] = [{ file: dir, parents: [] }]
 
   async function visit({ file, parents }: (typeof pending)[number]) {
     const info = await lstat(file, { bigint: true }).catch(() => undefined)
-    if (!info || signal?.aborted) return
+    if (!info) return
     const total = totals.get(file)
     const scopes = total ? [...parents, total] : parents
     const directory = info.isDirectory()
@@ -335,12 +391,23 @@ async function scanUsage(dir: string, totals: Map<string, UsageTotal>, signal?: 
     for (const scope of counted) scope.bytes += bytes
     if (!directory || counted.length === 0) return
     const names = await readdir(file).catch(() => [])
-    if (signal?.aborted) return
     for (const name of names) pending.push({ file: path.join(file, name), parents: counted })
   }
 
-  while (pending.length > 0) {
-    signal?.throwIfAborted()
-    await Promise.all(pending.splice(-walkers).map(visit))
+  const done = Promise.withResolvers<void>()
+  let active = 0
+  const pump = () => {
+    while (active < walkers && pending.length > 0) {
+      const next = pending.pop()
+      if (!next) break
+      active++
+      void visit(next).finally(() => {
+        active--
+        pump()
+      })
+    }
+    if (active === 0 && pending.length === 0) done.resolve()
   }
+  pump()
+  await done.promise
 }

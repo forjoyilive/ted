@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   type Factory,
+  type StorageStatus,
   type StorageSummary,
   storageKeptForMs,
   type Task,
@@ -83,6 +84,26 @@ async function start() {
   return { ...client, ok }
 }
 
+async function measured(
+  client: Pick<ReturnType<typeof api>, 'call'>,
+  route: string,
+): Promise<StorageSummary> {
+  const read = async (from: string): Promise<StorageStatus> => {
+    const res = await client.call('GET', from)
+    expect(res.status).toBe(200)
+    return res.body
+  }
+  const first = await read(route)
+  const status = first.measuring
+    ? await waitUntil(async () => {
+        const next = await read('/storage')
+        return next.measuring ? undefined : next
+      }, 'the Storage measurement')
+    : first
+  expect(status).toMatchObject({ measuring: false, summary: expect.any(Object) })
+  return status.summary as StorageSummary
+}
+
 describe('Settings → Storage', () => {
   test('shows space used by category, the largest worktrees and the backups', async () => {
     const client = await start()
@@ -99,9 +120,9 @@ describe('Settings → Storage', () => {
 
     await mkdir(path.join(paths.seeds, 'factory', 'seed'), { recursive: true })
     await writeFile(path.join(paths.seeds, 'factory', 'seed', 'package'), 'x'.repeat(8192))
-    const storage = await client.ok<StorageSummary>('GET', '/storage')
-    expect((await client.ok<StorageSummary>('GET', '/storage')).measuredAt).toBe(storage.measuredAt)
-    await client.ok<StorageSummary>('GET', '/storage?refresh=1')
+    const storage = await measured(client, '/storage')
+    expect((await measured(client, '/storage')).measuredAt).toBe(storage.measuredAt)
+    await measured(client, '/storage?refresh=1')
 
     expect(storage.volume).toBe('Macintosh HD')
     expect(storage.freeBytes).toBe(8.2e9)
@@ -152,7 +173,7 @@ describe('Settings → Storage', () => {
     await mkdir(path.join(paths.repos, 'owner'), { recursive: true })
     await symlink(path.join(outside, 'repo'), path.join(paths.repos, 'owner', 'repo'))
 
-    const before = await client.ok<StorageSummary>('GET', '/storage')
+    const before = await measured(client, '/storage')
     expect(before.removableClones.count).toBe(1)
 
     const result = await client.ok<{ removed: string[] }>('POST', '/storage/remove-clones')
@@ -166,7 +187,7 @@ describe('Settings → Storage', () => {
     expect(await readdir(path.join(outside, 'repo'))).toEqual(['keep.txt'])
     const factory = (await client.ok<Factory[]>('GET', '/factories'))[0]
     expect(factory).toBeDefined()
-    const after = await client.ok<StorageSummary>('GET', '/storage')
+    const after = await measured(client, '/storage')
     expect(after.removableClones.count).toBe(0)
     expect(after.categories.find((c) => c.id === 'clones')?.bytes).toBeGreaterThan(0)
   })
@@ -268,11 +289,84 @@ describe('Settings → Storage', () => {
     },
   )
 
-  test('returns a clear error when a shared measurement stalls and measures again on retry', async () => {
-    const stalled = Promise.withResolvers<string>()
+  test('keeps measuring past 30 seconds, answers at once while it runs and saves the result', async () => {
+    const slow = Promise.withResolvers<void>()
+    const backups = vi.fn(async () => {
+      await slow.promise
+      return { backups: [], activeRuns: 0 }
+    })
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: { check: async () => undefined },
+      data: { summary: backups },
+      volumeName: async () => 'Macintosh HD',
+    })
+
+    vi.useFakeTimers()
+    try {
+      const opened = storage.status()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(await opened).toEqual({ measuring: true })
+      const again = storage.status({ refresh: true })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await again).toEqual({ measuring: true })
+      expect(backups).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    slow.resolve()
+    await storage.summary()
+    const done = await storage.status()
+    expect(done).toMatchObject({ measuring: false, summary: { volume: 'Macintosh HD' } })
+    expect(backups).toHaveBeenCalledTimes(1)
+  })
+
+  test('shows the saved result at once while a stale one is measured again', async () => {
+    let clock = Date.parse('2026-11-13T10:00:00.000Z')
+    const slow = Promise.withResolvers<void>()
+    let gate: Promise<void> | undefined
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: { check: async () => undefined },
+      data: {
+        summary: async () => {
+          await gate
+          return { backups: [], activeRuns: 0 }
+        },
+      },
+      volumeName: async () => 'Macintosh HD',
+      now: () => clock,
+    })
+    await storage.summary()
+    const first = await storage.status()
+    expect(first).toMatchObject({ measuring: false, summary: { measuredAt: expect.any(String) } })
+
+    clock += storageKeptForMs + 1
+    gate = slow.promise
+    vi.useFakeTimers()
+    try {
+      const stale = storage.status()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(await stale).toEqual({ measuring: true, summary: first.summary })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    clock += 60_000
+    slow.resolve()
+    await storage.summary()
+    const fresh = await storage.status()
+    expect(fresh.measuring).toBe(false)
+    expect(fresh.summary?.measuredAt).not.toBe(first.summary?.measuredAt)
+  })
+
+  test('measures without the volume name when its lookup stalls, and looks it up again next time', async () => {
     const volumeName = vi
       .fn<() => Promise<string>>()
-      .mockReturnValueOnce(stalled.promise)
+      .mockReturnValueOnce(new Promise<string>(() => undefined))
       .mockResolvedValue('Macintosh HD')
     const storage = createStorage({
       home,
@@ -283,23 +377,90 @@ describe('Settings → Storage', () => {
     })
 
     vi.useFakeTimers()
+    let first: Promise<StorageSummary>
     try {
-      const opened = storage.summary()
-      const refreshed = storage.summary({ refresh: true })
-      const outcomes = Promise.allSettled([opened, refreshed])
-      await vi.advanceTimersByTimeAsync(30_000)
-      expect(await outcomes).toMatchObject([
-        { status: 'rejected', reason: { status: 504, message: expect.stringContaining('retry') } },
-        { status: 'rejected', reason: { status: 504, message: expect.stringContaining('retry') } },
-      ])
-      expect(volumeName).toHaveBeenCalledTimes(1)
+      first = storage.summary()
+      await vi.advanceTimersByTimeAsync(10_000)
     } finally {
       vi.useRealTimers()
-      stalled.resolve('Old measurement')
     }
-
-    expect(await storage.summary()).toMatchObject({ volume: 'Macintosh HD' })
+    expect(await first).toMatchObject({ volume: '', categories: expect.any(Array) })
+    expect(await storage.summary({ refresh: true })).toMatchObject({ volume: 'Macintosh HD' })
     expect(volumeName).toHaveBeenCalledTimes(2)
+  })
+
+  test('answers with the saved summary when the free-space reading stalls', async () => {
+    let stalled = false
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: {
+        check: () =>
+          stalled ? new Promise(() => undefined) : Promise.resolve({ freeBytes: 5e9, held: false }),
+      },
+      data: { summary: async () => ({ backups: [], activeRuns: 0 }) },
+      volumeName: async () => 'Macintosh HD',
+    })
+    await storage.summary()
+    stalled = true
+
+    vi.useFakeTimers()
+    try {
+      const answer = storage.status()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(await answer).toMatchObject({ measuring: false, summary: { freeBytes: 5e9 } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('keeps the latest free-space reading when a later reading stalls', async () => {
+    let reading: Promise<{ freeBytes: number; held: boolean }> = Promise.resolve({
+      freeBytes: 50e9,
+      held: false,
+    })
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: { check: () => reading },
+      data: { summary: async () => ({ backups: [], activeRuns: 0 }) },
+      volumeName: async () => 'Macintosh HD',
+    })
+    await storage.summary()
+    reading = Promise.resolve({ freeBytes: 40e9, held: false })
+    expect(await storage.status()).toMatchObject({ summary: { freeBytes: 40e9 } })
+    reading = new Promise(() => undefined)
+
+    vi.useFakeTimers()
+    try {
+      const answer = storage.status()
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(await answer).toMatchObject({ measuring: false, summary: { freeBytes: 40e9 } })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('reports a failed measurement once and measures again on the next open', async () => {
+    const backups = vi
+      .fn<() => Promise<{ backups: never[]; activeRuns: number }>>()
+      .mockRejectedValueOnce(new Error('Backups unreadable'))
+      .mockResolvedValue({ backups: [], activeRuns: 0 })
+    const storage = createStorage({
+      home,
+      store: { listTasks: () => [], listFactories: () => [] },
+      disk: { check: async () => undefined },
+      data: { summary: backups },
+      volumeName: async () => 'Macintosh HD',
+    })
+    await expect(storage.summary()).rejects.toThrow('Backups unreadable')
+    expect(await storage.status()).toEqual({ measuring: false, failure: 'Backups unreadable' })
+    await storage.summary()
+    expect(await storage.status()).toMatchObject({
+      measuring: false,
+      summary: { volume: 'Macintosh HD' },
+    })
+    expect(backups).toHaveBeenCalledTimes(2)
   })
 
   test('worktrees, clones, devices, scratch worktrees and Automation checkouts are kept out of Time Machine', async () => {
@@ -330,7 +491,7 @@ describe('Settings → Storage', () => {
   })
 })
 
-describe('Changing storage folders', () => {
+describe('Changing storage folders', { timeout: 90_000 }, () => {
   async function restart() {
     await daemon?.stop()
     daemon = await startDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
@@ -374,9 +535,8 @@ describe('Changing storage folders', () => {
     const backupBytes = await diskUsage(path.join(backups, daily))
     const backupsBytes = await diskUsage(backups)
     expect(backupBytes).toBeGreaterThan(0)
-    const refreshed = await client.call('GET', '/storage?refresh=1')
-    expect(refreshed.status).toBe(200)
-    expect(refreshed.body).toMatchObject({
+    const refreshed = await measured(client, '/storage?refresh=1')
+    expect(refreshed).toMatchObject({
       backups: expect.arrayContaining([
         expect.objectContaining({ name: daily, bytes: backupBytes }),
       ]),
@@ -392,9 +552,8 @@ describe('Changing storage folders', () => {
       expect.objectContaining({ kind: 'backups', available: false }),
     )
     expect((await client.call('POST', '/backups/restore', { name: daily })).status).toBe(409)
-    const disconnected = await client.call('GET', '/storage?refresh=1')
-    expect(disconnected.status).toBe(200)
-    expect(disconnected.body).toMatchObject({
+    const disconnected = await measured(client, '/storage?refresh=1')
+    expect(disconnected).toMatchObject({
       backups: [],
       categories: expect.arrayContaining([expect.objectContaining({ id: 'backups', bytes: 0 })]),
       storeFiles: { backupsBytes: 0 },
@@ -479,13 +638,11 @@ describe('Changing storage folders', () => {
     expect(env.GRADLE_USER_HOME).toBe(path.join(external, 'tasks', 'NB-1', 'cache', 'gradle'))
     const gradle = path.join(external, 'tasks', 'NB-1', 'cache', 'gradle')
     expect((await lstat(gradle)).isDirectory()).toBe(true)
-    const initial = await client.call('GET', '/storage')
-    expect(initial.status).toBe(200)
+    await measured(client, '/storage')
     await writeFile(path.join(gradle, 'package'), Buffer.alloc(8192, 1))
     const bytes = await diskUsage(external)
-    const refreshed = await client.call('GET', '/storage?refresh=1')
-    expect(refreshed.status).toBe(200)
-    expect(refreshed.body).toMatchObject({
+    const refreshed = await measured(client, '/storage?refresh=1')
+    expect(refreshed).toMatchObject({
       categories: expect.arrayContaining([
         expect.objectContaining({ id: 'sandbox-caches', bytes }),
       ]),
@@ -497,9 +654,8 @@ describe('Changing storage folders', () => {
     expect((await client.call('GET', '/storage/folders')).body).toContainEqual(
       expect.objectContaining({ kind: 'sandbox-caches', available: false }),
     )
-    const disconnected = await client.call('GET', '/storage?refresh=1')
-    expect(disconnected.status).toBe(200)
-    expect(disconnected.body).toMatchObject({
+    const disconnected = await measured(client, '/storage?refresh=1')
+    expect(disconnected).toMatchObject({
       categories: expect.arrayContaining([
         expect.objectContaining({ id: 'sandbox-caches', bytes: 0 }),
       ]),

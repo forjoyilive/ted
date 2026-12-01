@@ -240,7 +240,7 @@ import type {
   RemoveClonesResult,
   StorageFolderChange,
   StorageFolderLocation,
-  StorageSummary,
+  StorageStatus,
 } from './storage.ts'
 import type {
   AgentStageId,
@@ -2160,7 +2160,7 @@ export class DaemonClient {
     return this.#request('GET', '/data-status')
   }
 
-  getStorage(options: { refresh?: boolean } = {}): Promise<StorageSummary> {
+  getStorage(options: { refresh?: boolean } = {}): Promise<StorageStatus> {
     return this.#request('GET', options.refresh === true ? '/storage?refresh=1' : '/storage')
   }
 

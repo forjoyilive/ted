@@ -60,6 +60,12 @@ export interface StorageSummary {
   measuredAt: string
 }
 
+export interface StorageStatus {
+  summary?: StorageSummary
+  measuring: boolean
+  failure?: string
+}
+
 export interface RemoveClonesResult {
   removed: string[]
   bytes: number

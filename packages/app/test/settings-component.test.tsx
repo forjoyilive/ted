@@ -170,18 +170,21 @@ test('Storage sets when chats and archived tasks are deleted and measures again 
       { kind: 'sandbox-caches', path: '/ted/sandbox', custom: false, available: true },
     ],
     getStorage: () => ({
-      home: '~/.ted/',
-      usedBytes: 2e9,
-      freeBytes: 80e9,
-      volume: 'Macintosh HD',
-      categories: [{ id: 'conversations-and-logs', label: 'Conversations and logs', bytes: 1e9 }],
-      largestWorktrees: [],
-      removableClones: { count: 0, bytes: 0 },
-      simulators: { count: 0, bytes: 0 },
-      backups: [],
-      backupsDir: '~/.ted/backups/',
-      storeFiles: { eventLogBytes: 150e6, stateBytes: 270e6, backupsBytes: 2.4e9 },
-      measuredAt: new Date(Date.now() - 3.5 * 60_000).toISOString(),
+      measuring: false,
+      summary: {
+        home: '~/.ted/',
+        usedBytes: 2e9,
+        freeBytes: 80e9,
+        volume: 'Macintosh HD',
+        categories: [{ id: 'conversations-and-logs', label: 'Conversations and logs', bytes: 1e9 }],
+        largestWorktrees: [],
+        removableClones: { count: 0, bytes: 0 },
+        simulators: { count: 0, bytes: 0 },
+        backups: [],
+        backupsDir: '~/.ted/backups/',
+        storeFiles: { eventLogBytes: 150e6, stateBytes: 270e6, backupsBytes: 2.4e9 },
+        measuredAt: new Date(Date.now() - 3.5 * 60_000).toISOString(),
+      },
     }),
     updateSettings: update,
     archiveExpiry: (days) =>
@@ -293,12 +296,58 @@ test('Storage sets when chats and archived tasks are deleted and measures again 
   const leftAt = Date.now()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(leftAt + 11 * 60_000)
   const stale = render(<StoragePage settings={defaultMachineSettings} dispatch={vi.fn()} />)
-  expect(screen.getByText('Measuring…')).toBeTruthy()
+  expect(screen.getByText(measuringText)).toBeTruthy()
   expect(screen.queryByText('Conversations and logs')).toBeNull()
   later.resolve(summary)
   await screen.findByText('Conversations and logs')
   stale.unmount()
   clock.mockRestore()
+})
+
+const measuringText = 'Measuring… Large folders can take a few minutes.'
+
+test('Storage keeps polling while a slow measurement runs, then shows the result', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const summary = {
+      home: '~/.ted/',
+      usedBytes: 2e9,
+      freeBytes: 80e9,
+      volume: 'Macintosh HD',
+      categories: [{ id: 'worktrees', label: 'Worktrees', bytes: 1e9 }],
+      largestWorktrees: [],
+      removableClones: { count: 0, bytes: 0 },
+      simulators: { count: 0, bytes: 0 },
+      backups: [],
+      backupsDir: '~/.ted/backups/',
+      storeFiles: { eventLogBytes: 0, stateBytes: 0, backupsBytes: 0 },
+      measuredAt: new Date().toISOString(),
+    }
+    const answers = [{ measuring: true }, { measuring: true }, { measuring: false, summary }]
+    const getStorage = vi.fn(() => answers.shift() ?? { measuring: false, summary })
+    bridge({
+      listFactories: () => [],
+      storageViewed: () => undefined,
+      storageFolders: () => [],
+      getStorage,
+      archiveExpiry: () => ({ due: 0, kept: 0 }),
+    })
+    const view = render(<StoragePage settings={defaultMachineSettings} dispatch={vi.fn()} />)
+    await act(async () => vi.advanceTimersByTimeAsync(0))
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull()
+    expect(screen.queryByText(/took too long/)).toBeNull()
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(screen.queryByText('Worktrees')).toBeNull()
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(screen.getByText('Worktrees')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy()
+    expect(getStorage).toHaveBeenCalledTimes(3)
+    await act(async () => vi.advanceTimersByTimeAsync(10_000))
+    expect(getStorage).toHaveBeenCalledTimes(3)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 test('login approval opens the fixed system-settings bridge action', async () => {

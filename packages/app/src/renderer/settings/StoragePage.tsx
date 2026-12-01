@@ -232,6 +232,8 @@ function backupTitle(backup: StoredBackup): string {
   }
 }
 
+const measuringPollMs = 2000
+
 let lastShown: { storage: StorageSummary; leftAt: number } | undefined
 
 function shownAgain(): StorageSummary | undefined {
@@ -367,16 +369,22 @@ export function StoragePage({ settings, dispatch }: SettingsPageProps) {
   const [folders, setFolders] = useState<StorageFolderLocation[]>([])
   const [removing, setRemoving] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [measuring, setMeasuring] = useState(false)
   const now = useNow()
 
   const load = useCallback(async (refresh = false) => {
     try {
       const locations = ted.storageFolders().then(setFolders, () => undefined)
-      setStorage(await ted.getStorage({ refresh }))
+      const status = await ted.getStorage({ refresh })
+      if (status.summary) setStorage(status.summary)
+      setMeasuring(status.measuring)
       await locations
-      setError(undefined)
+      setError(status.failure)
+      return status.measuring
     } catch (failure) {
+      setMeasuring(false)
       setError(failure instanceof Error ? failure.message : String(failure))
+      return false
     }
   }, [])
 
@@ -384,6 +392,21 @@ export function StoragePage({ settings, dispatch }: SettingsPageProps) {
     void epoch
     void load()
   }, [epoch, load])
+
+  useEffect(() => {
+    if (!measuring) return
+    let stopped = false
+    const poll = async () => {
+      while (!stopped) {
+        await new Promise((resolve) => setTimeout(resolve, measuringPollMs))
+        if (stopped || !(await load())) return
+      }
+    }
+    void poll()
+    return () => {
+      stopped = true
+    }
+  }, [measuring, load])
 
   useEffect(() => {
     const update = () => void ted.storageFolders().then(setFolders, () => undefined)
@@ -427,7 +450,7 @@ export function StoragePage({ settings, dispatch }: SettingsPageProps) {
     ? `${formatBytes(storage.usedBytes)} used under ${storage.home} · ${formatBytes(storage.freeBytes)} free${storage.volume === '' ? '' : ` on ${storage.volume}`} · Measured ${ago(storage.measuredAt, now)}`
     : error
       ? undefined
-      : 'Measuring…'
+      : 'Measuring… Large folders can take a few minutes.'
   const shown = storage?.categories.filter((c) => c.bytes > 0) ?? []
   const largest = Math.max(1, ...shown.map((c) => c.bytes))
 
@@ -437,8 +460,8 @@ export function StoragePage({ settings, dispatch }: SettingsPageProps) {
       subtitle={subtitle}
       actions={
         storage && (
-          <Button onClick={() => refresh()} disabled={refreshing}>
-            {refreshing ? 'Measuring…' : 'Refresh'}
+          <Button onClick={() => refresh()} disabled={refreshing || measuring}>
+            {refreshing || measuring ? 'Measuring…' : 'Refresh'}
           </Button>
         )
       }
@@ -469,7 +492,7 @@ export function StoragePage({ settings, dispatch }: SettingsPageProps) {
             ))}
           </SettingsGroup>
 
-          <FolderLocations folders={folders} load={load} />
+          <FolderLocations folders={folders} load={async () => void (await load())} />
 
           <SettingsGroup setting="app.storage.store">
             <SettingRow setting="app.storage.store.event-log">
