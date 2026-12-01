@@ -5,7 +5,6 @@ import {
   closeSync,
   constants,
   fstatSync,
-  fsyncSync,
   ftruncateSync,
   openSync,
   readFileSync,
@@ -1052,7 +1051,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     await rename(tmp, file)
     if (promptInput?.ids.length) {
       const files = runFiles(runDir)
-      writePromptInput(runDir, {
+      await writePromptInput(runDir, {
         forGeneration: (await startRecordCount(runDir)) + 1,
         deliveryIds: promptInput.ids,
         text: promptInput.text,
@@ -1119,7 +1118,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
         ).length >= required
     )
   }
-  function writePromptInput(runDir: string, record: QueuedInput): void {
+  async function writePromptInput(runDir: string, record: QueuedInput): Promise<void> {
     const file = runFiles(runDir).promptInputs
     const earlier = readInput(file)
     const fd = openSync(file, 'a', 0o600)
@@ -1129,10 +1128,30 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       const buffer = Buffer.from(`${JSON.stringify(record)}\n`)
       for (let offset = 0; offset < buffer.length; )
         offset += writeSync(fd, buffer, offset, buffer.length - offset)
-      fsyncSync(fd)
     } finally {
       closeSync(fd)
     }
+    await flushToDisk([file])
+  }
+
+  // On macOS libuv's fsync is F_FULLFSYNC, which blocks for tens of ms or more under disk load,
+  // so flush in the thread pool. Writes stay synchronous so concurrent dispatches can't interleave.
+  // A host may consume or a stop may revoke a permit before its flush, so a missing file is fine.
+  async function flushToDisk(files: readonly string[]): Promise<void> {
+    await Promise.all(
+      files.map(async (file) => {
+        const handle = await open(file, 'r').catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return undefined
+          throw error
+        })
+        if (!handle) return
+        try {
+          await handle.sync()
+        } finally {
+          await handle.close()
+        }
+      }),
+    )
   }
 
   let starts: Promise<unknown> = Promise.resolve()
@@ -1202,9 +1221,10 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     )
     if (missing.length > 0) {
       const outputFrom = statSync(files.log).size
+      const permitFiles: string[] = []
       const additions = missing.map((message) => {
         const permit = randomUUID()
-        grantInput(runDir, permit)
+        permitFiles.push(grantInput(runDir, permit))
         return {
           forGeneration: generation,
           permit,
@@ -1223,12 +1243,12 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
         if (input !== '' && !input.endsWith('\n')) ftruncateSync(fd, inputBytes.lastIndexOf(10) + 1)
         for (let offset = 0; offset < buffer.length; )
           offset += writeSync(fd, buffer, offset, buffer.length - offset)
-        fsyncSync(fd)
       } finally {
         closeSync(fd)
       }
       records.push(...additions)
       usable.push(...additions)
+      await flushToDisk([...permitFiles, files.input])
     }
     const relevant = usable.filter((record) =>
       record.deliveryIds.some((id) => messages.some((message) => message.id === id)),

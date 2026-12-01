@@ -1,7 +1,6 @@
 import {
   closeSync,
   existsSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -32,15 +31,11 @@ function permitFile(runDir: string, id: string, state: 'pending' | 'consumed'): 
   return path.join(directory, `${id}.${state}`)
 }
 
-export function grantInput(runDir: string, id: string): void {
+export function grantInput(runDir: string, id: string): string {
   const file = permitFile(runDir, id, 'pending')
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-  const fd = openSync(permitFile(runDir, id, 'pending'), 'wx', 0o600)
-  try {
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
-  }
+  closeSync(openSync(permitFile(runDir, id, 'pending'), 'wx', 0o600))
+  return file
 }
 
 export function revokeInput(runDir: string, id: string): void {

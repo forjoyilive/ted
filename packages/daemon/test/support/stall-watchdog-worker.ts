@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process'
-import { writeSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { rmSync, writeSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { Session } from 'node:inspector/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
@@ -14,6 +13,8 @@ interface WatchdogData {
   warnMs: number
   killMs: number
   pid: number
+  pauseMs: number
+  sampleDir: string | undefined
 }
 
 interface CallFrame {
@@ -22,8 +23,8 @@ interface CallFrame {
   location: { scriptId: string; lineNumber: number }
 }
 
-const { beats, file, warnMs, killMs, pid } = workerData as WatchdogData
-const pauseMs = 5_000
+const { beats, file, warnMs, killMs, pid, pauseMs, sampleDir } = workerData as WatchdogData
+const recoverMs = 2_000
 let doing = 'loading the test file or running beforeAll'
 parentPort?.on('message', (label: string) => {
   doing = label
@@ -38,10 +39,9 @@ function frameLine(frame: CallFrame, scripts: Map<string, string>): string {
 const nativeLines = 120
 
 async function nativeStack(): Promise<string> {
-  if (process.platform !== 'darwin') return ''
-  const dir = await mkdtemp(join(tmpdir(), 'ted-stall-'))
+  if (!sampleDir) return ''
+  const file = join(sampleDir, 'sample.txt')
   try {
-    const file = join(dir, 'sample.txt')
     await promisify(execFile)('/usr/bin/sample', [String(pid), '2', '-mayDie', '-file', file], {
       timeout: 20_000,
     })
@@ -53,12 +53,17 @@ async function nativeStack(): Promise<string> {
     return `\n    Native stack of the test thread (/usr/bin/sample):\n${main.join('\n')}`
   } catch (error) {
     return `\n    (no native stack: ${error instanceof Error ? error.message : String(error)})`
-  } finally {
-    await rm(dir, { recursive: true, force: true })
   }
 }
 
 async function mainThreadStack(): Promise<string> {
+  return (
+    (await javaScriptStack()) ??
+    `    (stuck outside JavaScript, in a native or synchronous system call)${await nativeStack()}`
+  )
+}
+
+async function javaScriptStack(): Promise<string | undefined> {
   const session = new Session()
   try {
     session.connectToMainThread()
@@ -77,9 +82,7 @@ async function mainThreadStack(): Promise<string> {
       })(),
       sleep(pauseMs).then(() => undefined),
     ])
-    if (!frames) {
-      return `    (stuck outside JavaScript, in a native or synchronous system call)${await nativeStack()}`
-    }
+    if (!frames) return undefined
     await session.post('Debugger.resume').catch(() => undefined)
     return frames
       .slice(0, 20)
@@ -115,12 +118,27 @@ setInterval(async () => {
   const blocked = performance.now() - changedAt
   if (blocked < warnMs || (warned && blocked < killMs)) return
   busy = true
+  const stalledBeat = beat
   const seconds = Math.round(blocked / 1000)
   const stack = await mainThreadStack()
   if (blocked >= killMs) {
+    for (
+      let waited = 0;
+      waited < recoverMs && Atomics.load(beats, 0) === stalledBeat;
+      waited += 250
+    )
+      await sleep(250)
+    if (Atomics.load(beats, 0) !== stalledBeat) {
+      say(
+        `TED_TEST_STALL: the test thread of ${file} was blocked for ${seconds} s while ${doing}, then recovered, so its process keeps running. It was running:\n${stack}`,
+      )
+      busy = false
+      return
+    }
     say(
       `TED_TEST_STALL: the test thread of ${file} was blocked for ${seconds} s while ${doing}, so Vitest’s timeouts could not fire. Stopping this test file’s process. It was running:\n${stack}`,
     )
+    if (sampleDir) rmSync(sampleDir, { recursive: true, force: true })
     process.kill(pid, 'SIGKILL')
     return
   }
