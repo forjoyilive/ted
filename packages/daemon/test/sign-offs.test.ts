@@ -131,6 +131,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  await store.close()
   await rm(dir, { recursive: true, force: true })
 })
 
