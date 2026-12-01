@@ -1098,6 +1098,7 @@ export {
   type RemoveClonesResult,
   type StorageCategory,
   type StorageCategoryId,
+  type StorageStatus,
   type StorageSummary,
   type StoredBackup,
   storageCategories,

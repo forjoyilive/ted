@@ -144,7 +144,7 @@ export const machineRoutes: Route[] = [
     path: /^\/storage(?:\?.*)?$/,
     handle: async ({ req }, { storage }) => {
       const refresh = new URL(req.url ?? '/', 'http://localhost').searchParams.get('refresh')
-      return [200, await storage.summary({ refresh: refresh === '1' })]
+      return [200, await storage.status({ refresh: refresh === '1' })]
     },
   },
   {
