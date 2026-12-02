@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { type ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -37,31 +37,38 @@ test('the lock is released when the daemon process is killed', async () => {
     env: { ...process.env, TED_HOME: home },
     stdio: 'ignore',
   })
-  await waitUntil(() => readDaemonInfo(home), 'the daemon to start')
-  await expect(startDaemon({ home, version: '9.9.9' })).rejects.toBeInstanceOf(
-    DaemonAlreadyRunningError,
-  )
+  try {
+    await waitUntil(() => readDaemonInfo(home), 'the daemon to start')
+    await expect(startDaemon({ home, version: '9.9.9' })).rejects.toBeInstanceOf(
+      DaemonAlreadyRunningError,
+    )
 
-  child.kill('SIGKILL')
-  await once(child, 'exit')
-  daemon = await startDaemon({ home, version: '9.9.9' })
+    await killAndWait(child)
+    daemon = await startDaemon({ home, version: '9.9.9' })
 
-  expect(daemon.port).toBeGreaterThan(0)
+    expect(daemon.port).toBeGreaterThan(0)
+  } finally {
+    await killAndWait(child)
+  }
 })
 
-test('only one of several daemons starting at once wins', async () => {
-  for (let trial = 0; trial < 25; trial++) {
-    const results = await Promise.allSettled(
-      Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9', lockWaitMs: 0 })),
-    )
-    const winners = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
-    const losers = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []))
-    await Promise.all(winners.map((d) => d.stop()))
+test.each([1, 2, 3, 4, 5, 6])(
+  'only one of several daemons starting at once wins (batch %i of 6)',
+  async (batch) => {
+    for (let trial = 0; trial < 25; trial++) {
+      const results = await Promise.allSettled(
+        Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9', lockWaitMs: 0 })),
+      )
+      const winners = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+      const losers = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []))
+      await Promise.all(winners.map((d) => d.stop()))
 
-    expect(winners, `trial ${trial}`).toHaveLength(1)
-    for (const reason of losers) expect(reason).toBeInstanceOf(DaemonAlreadyRunningError)
-  }
-}, 90_000)
+      expect(winners, `batch ${batch}, trial ${trial}`).toHaveLength(1)
+      for (const reason of losers) expect(reason).toBeInstanceOf(DaemonAlreadyRunningError)
+    }
+  },
+  90_000,
+)
 
 test('a starting daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
   const file = tedPaths(home).daemonLock
@@ -99,8 +106,13 @@ test('holdsLock is true only for the process holding the lock', async () => {
     expect(await holdsLock(lock, 1)).toBe(false)
     expect(await holdsLock(path.join(home, 'missing.db'), Number(daemonProcess.pid))).toBe(false)
   } finally {
-    daemonProcess.kill('SIGKILL')
-    other.kill('SIGKILL')
-    await once(daemonProcess, 'exit')
+    await Promise.all([killAndWait(daemonProcess), killAndWait(other)])
   }
 })
+
+async function killAndWait(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exited = once(child, 'exit')
+  child.kill('SIGKILL')
+  await exited
+}
