@@ -2365,13 +2365,13 @@
   },
   "packages/daemon/src/store/files.ts": {
     "anti-slop/no-runtime-typeof": {
-      "count": 4
+      "count": 3
     },
     "anti-slop/no-unsafe-dictionary-type": {
-      "count": 4
+      "count": 3
     },
     "anti-slop/require-safety-comment-for-type-assertion": {
-      "count": 6
+      "count": 4
     }
   },
   "packages/daemon/src/store/interval-schema.ts": {

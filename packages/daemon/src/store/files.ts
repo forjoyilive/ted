@@ -1,6 +1,14 @@
 import { lstat, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  isNumber,
+  isObject,
+  isOneOf,
+  isString,
+  type JsonObject,
+  type Untyped,
+} from '@ted/protocol/parse'
 import { events, schema } from './schema.ts'
 
 export const storeId = 'ted'
@@ -184,14 +192,42 @@ async function writeMetaFile(directory: string, meta: Record<string, unknown>): 
   await rename(tmp, file)
 }
 
-function markIn<K extends MarkKey>(
-  meta: Record<string, unknown>,
-  key: K,
-): StoreMarks[K] | undefined {
-  const mark = meta[key] as Partial<StoreMarks[MarkKey]> | undefined
-  return (mark?.state === 'done' || mark?.state === 'failed') && typeof mark.by === 'string'
-    ? (mark as StoreMarks[K])
-    : undefined
+type MarkBase = Pick<StoreMarks[MarkKey], 'state' | 'by' | 'at' | 'reason'>
+
+type MarkParsers = { [K in MarkKey]: (mark: JsonObject, base: MarkBase) => StoreMarks[K] }
+
+const markParsers: MarkParsers = {
+  outputCompaction: (mark, base) => ({
+    ...base,
+    ...(isNumber(mark.rewritten) && { rewritten: mark.rewritten }),
+    ...(isNumber(mark.bytesBefore) && { bytesBefore: mark.bytesBefore }),
+    ...(isNumber(mark.bytesAfter) && { bytesAfter: mark.bytesAfter }),
+  }),
+  outputDrop: (mark, base) => ({
+    ...base,
+    ...(isNumber(mark.dropped) && { dropped: mark.dropped }),
+  }),
+  replacedText: (mark, base) => ({
+    ...base,
+    ...(isNumber(mark.blanked) && { blanked: mark.blanked }),
+    ...(isNumber(mark.bytesBefore) && { bytesBefore: mark.bytesBefore }),
+    ...(isNumber(mark.bytesAfter) && { bytesAfter: mark.bytesAfter }),
+  }),
+}
+
+function markIn<K extends MarkKey>(meta: Untyped, key: K): StoreMarks[K] | undefined {
+  if (!isObject(meta)) return undefined
+  const mark = meta[key]
+  if (!isObject(mark) || !isOneOf(mark.state, ['done', 'failed']) || !isString(mark.by)) {
+    return undefined
+  }
+  const parse: (mark: JsonObject, base: MarkBase) => StoreMarks[K] = markParsers[key]
+  return parse(mark, {
+    state: mark.state,
+    by: mark.by,
+    at: isString(mark.at) ? mark.at : '',
+    ...(isString(mark.reason) && { reason: mark.reason }),
+  })
 }
 
 export async function readStoreMeta(directory: string): Promise<StoreMeta | undefined> {

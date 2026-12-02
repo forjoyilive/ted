@@ -81,15 +81,20 @@ test('when nothing is owed, every marker is done with zero and no backup is take
 
 test('work owed in more than one rewrite takes one backup', async () => {
   await addOldRunOutput()
+  await addOldRunOutput()
   const prepared = await prepareStore(dir, options({ outputDrop: { atLeast: 0 } }))
   expect(prepared).toMatchObject({ kind: 'ready', check: 'current', rebuilds: true })
   expect(backups).toBe(1)
   expect(await readMark(dir, 'outputCompaction')).toMatchObject({
     state: 'done',
     by: version,
-    rewritten: 1,
+    rewritten: 2,
   })
-  expect(await readMark(dir, 'outputDrop')).toMatchObject({ state: 'done', by: version })
+  expect(await readMark(dir, 'outputDrop')).toMatchObject({
+    state: 'done',
+    by: version,
+    dropped: 1,
+  })
 })
 
 test('a failed backup leaves the event log and the rewrite’s marker as they were', async () => {
