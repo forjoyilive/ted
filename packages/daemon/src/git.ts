@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -720,7 +720,7 @@ async function together<T extends readonly unknown[]>(
 
 export type WorkingTree = Pick<WorkingChanges, 'head' | 'base' | 'tree' | 'mergeBase'>
 
-type ScratchRun = (args: string[], work?: string) => Promise<string>
+type ScratchRun = (args: string[], work?: string, input?: string) => Promise<string>
 
 export function workingTree(worktree: string, base: string): Promise<WorkingTree> {
   return inWorkingScratch(worktree, base, async (tested) => tested)
@@ -729,9 +729,9 @@ export function workingTree(worktree: string, base: string): Promise<WorkingTree
 export function workingChanges(
   worktree: string,
   base: string,
-  options: { diffs?: readonly string[] | 'all' } = {},
+  options: { diffs?: readonly string[] | 'all'; untracked?: boolean } = {},
 ): Promise<WorkingChanges> {
-  return inWorkingScratch(worktree, base, async ({ head, base: baseTip, tree, mergeBase }, run) => {
+  const read = async ({ head, base: baseTip, tree, mergeBase }: WorkingTree, run: ScratchRun) => {
     const numstat = async (to: string) =>
       new Map(
         parseNumstat(await run(['diff', ...diffFlags, '--numstat', '-z', mergeBase, to, '--'])).map(
@@ -784,13 +784,46 @@ export function workingChanges(
       })
     }
     return { head, base: baseTip, tree, mergeBase, files, diffs }
-  })
+  }
+  return inWorkingScratch(worktree, base, read, { untracked: options.untracked ?? true })
+}
+
+interface RawDiffEntry {
+  mode: string
+  blob: string
+  status: string
+  path: string
+}
+
+function parseRawDiff(out: string): RawDiffEntry[] {
+  const parts = out.split('\0')
+  const entries: RawDiffEntry[] = []
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const [, , mode = '', , blob = '', status = ''] = (parts[i] ?? '').split(/[: ]/)
+    const file = parts[i + 1] ?? ''
+    if (file !== '') entries.push({ mode, blob, status, path: file })
+  }
+  return entries
+}
+
+async function copyWorktreeIndex(worktree: string, to: string): Promise<void> {
+  const index = await git(
+    worktree,
+    ...noHooks,
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'index',
+  )
+  if (!(await lstat(index)).isFile()) throw new GitError(`${index} isn’t a regular file`)
+  await copyFile(index, to)
 }
 
 async function inWorkingScratch<T>(
   worktree: string,
   base: string,
   read: (tested: WorkingTree, run: ScratchRun) => Promise<T>,
+  options: { untracked: boolean } = { untracked: true },
 ): Promise<T> {
   const [head, baseTip, common] = await together([
     headCommit(worktree),
@@ -809,13 +842,15 @@ async function inWorkingScratch<T>(
       GIT_INDEX_FILE: path.join(scratch, 'index'),
     },
   )
-  const run = async (args: string[], work?: string): Promise<string> => {
+  const run = async (args: string[], work?: string, input?: string): Promise<string> => {
     try {
-      const { stdout } = await execFileAsync('git', [...readOnly, ...args], {
+      const pending = execFileAsync('git', [...readOnly, ...args], {
         cwd: work ?? scratch,
         env: work === undefined ? env : { ...env, GIT_WORK_TREE: work },
         maxBuffer: 64 * 1024 * 1024,
       })
+      pending.child.stdin?.end(input ?? '')
+      const { stdout } = await pending
       return stdout
     } catch (error) {
       const stderr = (error as { stderr?: string }).stderr?.trim()
@@ -826,8 +861,23 @@ async function inWorkingScratch<T>(
     await run(['init', '--bare', '--quiet', gitDir])
     await writeFile(path.join(gitDir, 'objects', 'info', 'alternates'), `${objects}\n`)
     const writeTree = async () => {
-      await run(['read-tree', head])
-      await run(['-c', 'core.bare=false', 'add', '--all', '--', '.'], worktree)
+      if (options.untracked) {
+        await run(['read-tree', head])
+        await run(['-c', 'core.bare=false', 'add', '--all', '--', '.'], worktree)
+      } else {
+        await copyWorktreeIndex(worktree, path.join(scratch, 'index'))
+        const cached = ['diff-index', '--cached', '-z', '--no-renames', head]
+        const staged = parseRawDiff(await run(cached))
+        await run(['read-tree', head])
+        await run(['-c', 'core.bare=false', 'add', '--update', '--', '.'], worktree)
+        const working = new Set(parseRawDiff(await run(cached)).map((e) => e.path))
+        const info = staged
+          .filter((e) => !working.has(e.path))
+          .map((e) => `${e.status === 'D' ? '0' : e.mode} ${e.blob}\t${e.path}\0`)
+          .join('')
+        if (info !== '')
+          await run(['-c', 'core.bare=false', 'update-index', '-z', '--index-info'], worktree, info)
+      }
       return (await run(['write-tree'])).trim()
     }
     const [tree, mergeBase] = await together([
