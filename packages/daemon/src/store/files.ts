@@ -1,6 +1,14 @@
 import { lstat, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  isNumber,
+  isObject,
+  isOneOf,
+  isString,
+  type JsonObject,
+  type Untyped,
+} from '@ted/protocol/parse'
 import { events, schema } from './schema.ts'
 
 export const storeId = 'ted'
@@ -37,12 +45,17 @@ export interface ReplacedTextMark {
   reason?: string
 }
 
-export interface StoreMeta {
+export interface StoreMarks {
+  outputCompaction: OutputCompaction
+  outputDrop: OutputDropMark
+  replacedText: ReplacedTextMark
+}
+
+export type MarkKey = keyof StoreMarks
+
+export interface StoreMeta extends Partial<StoreMarks> {
   lastOpenedBy: string
   lastOpenedAt: string
-  outputCompaction?: OutputCompaction
-  outputDrop?: OutputDropMark
-  replacedText?: ReplacedTextMark
 }
 
 export type StoreCheck =
@@ -179,17 +192,48 @@ async function writeMetaFile(directory: string, meta: Record<string, unknown>): 
   await rename(tmp, file)
 }
 
-function compactionIn(meta: Record<string, unknown>): OutputCompaction | undefined {
-  const marker = meta.outputCompaction as Partial<OutputCompaction> | undefined
-  return (marker?.state === 'done' || marker?.state === 'failed') && typeof marker.by === 'string'
-    ? (marker as OutputCompaction)
-    : undefined
+type MarkBase = Pick<StoreMarks[MarkKey], 'state' | 'by' | 'at' | 'reason'>
+
+type MarkParsers = { [K in MarkKey]: (mark: JsonObject, base: MarkBase) => StoreMarks[K] }
+
+const markParsers: MarkParsers = {
+  outputCompaction: (mark, base) => ({
+    ...base,
+    ...(isNumber(mark.rewritten) && { rewritten: mark.rewritten }),
+    ...(isNumber(mark.bytesBefore) && { bytesBefore: mark.bytesBefore }),
+    ...(isNumber(mark.bytesAfter) && { bytesAfter: mark.bytesAfter }),
+  }),
+  outputDrop: (mark, base) => ({
+    ...base,
+    ...(isNumber(mark.dropped) && { dropped: mark.dropped }),
+  }),
+  replacedText: (mark, base) => ({
+    ...base,
+    ...(isNumber(mark.blanked) && { blanked: mark.blanked }),
+    ...(isNumber(mark.bytesBefore) && { bytesBefore: mark.bytesBefore }),
+    ...(isNumber(mark.bytesAfter) && { bytesAfter: mark.bytesAfter }),
+  }),
+}
+
+function markIn<K extends MarkKey>(meta: Untyped, key: K): StoreMarks[K] | undefined {
+  if (!isObject(meta)) return undefined
+  const mark = meta[key]
+  if (!isObject(mark) || !isOneOf(mark.state, ['done', 'failed']) || !isString(mark.by)) {
+    return undefined
+  }
+  const parse: (mark: JsonObject, base: MarkBase) => StoreMarks[K] = markParsers[key]
+  return parse(mark, {
+    state: mark.state,
+    by: mark.by,
+    at: isString(mark.at) ? mark.at : '',
+    ...(isString(mark.reason) && { reason: mark.reason }),
+  })
 }
 
 export async function readStoreMeta(directory: string): Promise<StoreMeta | undefined> {
   const meta = await readMetaFile(directory)
   if (typeof meta.lastOpenedBy !== 'string') return undefined
-  const outputCompaction = compactionIn(meta)
+  const outputCompaction = markIn(meta, 'outputCompaction')
   return {
     lastOpenedBy: meta.lastOpenedBy,
     lastOpenedAt: typeof meta.lastOpenedAt === 'string' ? meta.lastOpenedAt : '',
@@ -201,40 +245,17 @@ export async function writeStoreMeta(directory: string, meta: StoreMeta): Promis
   await writeMetaFile(directory, { ...(await readMetaFile(directory)), ...meta })
 }
 
-export async function readOutputCompaction(
+export async function readMark<K extends MarkKey>(
   directory: string,
-): Promise<OutputCompaction | undefined> {
-  return compactionIn(await readMetaFile(directory))
+  key: K,
+): Promise<StoreMarks[K] | undefined> {
+  return markIn(await readMetaFile(directory), key)
 }
 
-export async function readOutputDrop(directory: string): Promise<OutputDropMark | undefined> {
-  const mark = (await readMetaFile(directory)).outputDrop as Partial<OutputDropMark> | undefined
-  return (mark?.state === 'done' || mark?.state === 'failed') && typeof mark.by === 'string'
-    ? (mark as OutputDropMark)
-    : undefined
-}
-
-export async function markOutputDrop(directory: string, outputDrop: OutputDropMark): Promise<void> {
-  await writeMetaFile(directory, { ...(await readMetaFile(directory)), outputDrop })
-}
-
-export async function readReplacedText(directory: string): Promise<ReplacedTextMark | undefined> {
-  const mark = (await readMetaFile(directory)).replacedText as Partial<ReplacedTextMark> | undefined
-  return (mark?.state === 'done' || mark?.state === 'failed') && typeof mark.by === 'string'
-    ? (mark as ReplacedTextMark)
-    : undefined
-}
-
-export async function markReplacedText(
+export async function writeMark<K extends MarkKey>(
   directory: string,
-  replacedText: ReplacedTextMark,
+  key: K,
+  mark: StoreMarks[K],
 ): Promise<void> {
-  await writeMetaFile(directory, { ...(await readMetaFile(directory)), replacedText })
-}
-
-export async function markOutputCompaction(
-  directory: string,
-  outputCompaction: OutputCompaction,
-): Promise<void> {
-  await writeMetaFile(directory, { ...(await readMetaFile(directory)), outputCompaction })
+  await writeMetaFile(directory, { ...(await readMetaFile(directory)), [key]: mark })
 }

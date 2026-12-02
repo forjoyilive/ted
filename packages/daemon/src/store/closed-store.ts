@@ -108,7 +108,7 @@ function runInWorker(job: JsonObject, hooks: Hooks = {}): Promise<JsonObject> {
   })
 }
 
-export async function checkStoreInWorker(directory: string): Promise<StoreCheck> {
+async function checkStoreInWorker(directory: string): Promise<StoreCheck> {
   const result = await runInWorker({ job: 'check', directory })
   const kind = read.string(result, 'kind')
   if (kind === 'empty' || kind === 'current') return { kind }
@@ -119,7 +119,7 @@ export async function checkStoreInWorker(directory: string): Promise<StoreCheck>
   throw new Error(`the store worker sent an unknown check result: ${kind}`)
 }
 
-export async function trimChangesetsInWorker(
+async function trimChangesetsInWorker(
   directory: string,
   options: TrimOptions = {},
 ): Promise<ChangesetTrim> {
@@ -151,13 +151,12 @@ export async function trimChangesetsInWorker(
 const countIn = async (job: string, directory: string) =>
   read.integer(await runInWorker({ job, directory }), 'count')
 
-export const eventCountInWorker = (directory: string) => countIn('count-events', directory)
-export const replacedTextCountInWorker = (directory: string) =>
-  countIn('replaced-text-count', directory)
-export const supersededOutputCountInWorker = (directory: string) =>
+const eventCountInWorker = (directory: string) => countIn('count-events', directory)
+const replacedTextCountInWorker = (directory: string) => countIn('replaced-text-count', directory)
+const supersededOutputCountInWorker = (directory: string) =>
   countIn('superseded-output-count', directory)
 
-export async function hasOutputToCompactInWorker(directory: string): Promise<boolean> {
+async function hasOutputToCompactInWorker(directory: string): Promise<boolean> {
   return read.boolean(await runInWorker({ job: 'has-output-to-compact', directory }), 'found')
 }
 
@@ -171,7 +170,7 @@ function rewriteResult(
   return failed(`the store worker sent an unknown result: ${kind}`)
 }
 
-export async function compactOutputEventsInWorker(
+async function compactOutputEventsInWorker(
   directory: string,
   options: CompactOptions = {},
 ): Promise<Compaction> {
@@ -190,7 +189,7 @@ export async function compactOutputEventsInWorker(
   }
 }
 
-export async function blankReplacedTextInWorker(
+async function blankReplacedTextInWorker(
   directory: string,
   options: BlankOptions = {},
 ): Promise<Blanking> {
@@ -209,7 +208,7 @@ export async function blankReplacedTextInWorker(
   }
 }
 
-export async function dropSupersededOutputInWorker(
+async function dropSupersededOutputInWorker(
   directory: string,
   options: DropOptions = {},
 ): Promise<OutputDrop> {
@@ -235,4 +234,47 @@ export async function dropSupersededOutputInWorker(
   } catch (error) {
     return failed(error instanceof Error ? error : String(error))
   }
+}
+
+interface Jobs {
+  check: { options: undefined; result: StoreCheck }
+  trim: { options: TrimOptions; result: ChangesetTrim }
+  'count-events': { options: undefined; result: number }
+  'replaced-text-count': { options: undefined; result: number }
+  'superseded-output-count': { options: undefined; result: number }
+  'has-output-to-compact': { options: undefined; result: boolean }
+  compact: { options: CompactOptions; result: Compaction }
+  blank: { options: BlankOptions; result: Blanking }
+  drop: { options: DropOptions; result: OutputDrop }
+}
+
+export type ClosedStoreJob = keyof Jobs
+
+type JobRunners = {
+  [J in ClosedStoreJob]: (
+    directory: string,
+    options?: Jobs[J]['options'],
+  ) => Promise<Jobs[J]['result']>
+}
+
+const jobs: JobRunners = {
+  check: checkStoreInWorker,
+  trim: trimChangesetsInWorker,
+  'count-events': eventCountInWorker,
+  'replaced-text-count': replacedTextCountInWorker,
+  'superseded-output-count': supersededOutputCountInWorker,
+  'has-output-to-compact': hasOutputToCompactInWorker,
+  compact: compactOutputEventsInWorker,
+  blank: blankReplacedTextInWorker,
+  drop: dropSupersededOutputInWorker,
+}
+
+export function runClosedStoreJob<J extends ClosedStoreJob>(
+  directory: string,
+  job: J,
+  options?: Jobs[J]['options'],
+): Promise<Jobs[J]['result']> {
+  const run: (directory: string, options?: Jobs[J]['options']) => Promise<Jobs[J]['result']> =
+    jobs[job]
+  return run(directory, options)
 }

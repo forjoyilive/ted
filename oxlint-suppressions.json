@@ -1688,7 +1688,7 @@
   },
   "packages/daemon/src/data.ts": {
     "anti-slop/no-unknown-parameters": {
-      "count": 3
+      "count": 1
     }
   },
   "packages/daemon/src/dev/home.ts": {
@@ -2365,13 +2365,13 @@
   },
   "packages/daemon/src/store/files.ts": {
     "anti-slop/no-runtime-typeof": {
-      "count": 6
+      "count": 3
     },
     "anti-slop/no-unsafe-dictionary-type": {
-      "count": 4
+      "count": 3
     },
     "anti-slop/require-safety-comment-for-type-assertion": {
-      "count": 10
+      "count": 4
     }
   },
   "packages/daemon/src/store/interval-schema.ts": {
