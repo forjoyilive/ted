@@ -122,7 +122,7 @@ describe('the Automations page', () => {
     expect(nowChip(undefined)).toBeUndefined()
     expect(nowChip({ kind: 'working' })).toEqual({ text: 'Working', tone: 'working' })
     expect(nowChip({ kind: 'waiting' })).toEqual({ text: 'Waiting on you', tone: 'waiting' })
-    expect(nowChip({ kind: 'queued', place: 1 })).toEqual({ text: 'Queued · 1st', tone: 'working' })
+    expect(nowChip({ kind: 'queued', place: 1 })).toEqual({ text: 'Queued · 1st', tone: 'queued' })
     expect(nowChip({ kind: 'queued', place: 2 })?.text).toBe('Queued · 2nd')
     expect(nowChip({ kind: 'paused', reason: 'Codex usage limit' })).toEqual({
       text: 'Paused · Codex usage limit',
