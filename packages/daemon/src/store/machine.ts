@@ -62,6 +62,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
     commit,
     persisted,
     stopWatchingLeader,
+    leaderThread,
     allTasks,
     taskRuns,
     queue,
@@ -323,6 +324,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
         testInvocationStore.close()
         await stopWatchingLeader()
         await store.shutdownPromise()
+        await leaderThread.exited()
       }
     },
   }

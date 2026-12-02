@@ -2,6 +2,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { Worker } from 'node:worker_threads'
 import { agentStageIds, type DaemonEvent, type Task } from '@ted/protocol'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, test, vi } from 'vitest'
 import type { StoreContext } from '../src/store/context.ts'
@@ -83,10 +84,24 @@ describe('TedStore', () => {
     }
   })
 
-  test('keeps Tasks after the store is closed and reopened', async () => {
-    const first = await openStore({ directory: dir })
+  test('keeps Tasks after the store is closed and reopened, and close waits for the leader to let go of its files', async () => {
+    const running = new Set<Worker>()
+    const started = (worker: Worker) => {
+      running.add(worker)
+      worker.once('exit', () => running.delete(worker))
+    }
+    process.on('worker', started)
+    let first: TedStore
+    try {
+      first = await openStore({ directory: dir })
+    } finally {
+      process.off('worker', started)
+    }
     const created = await first.createTask({ title: 'Fix login' })
     await first.close()
+
+    expect(running.size).toBe(0)
+    expect((await readdir(path.join(dir, 'ted'))).filter((f) => f.endsWith('-journal'))).toEqual([])
 
     const second = await openStore({ directory: dir })
     try {

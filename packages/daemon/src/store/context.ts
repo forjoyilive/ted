@@ -137,6 +137,7 @@ import {
 import { createFailureStore } from './failures.ts'
 import { eventlogFile, storeId } from './files.ts'
 import { intervalBoundaries } from './interval-schema.ts'
+import { followLeaderThread } from './leader-thread.ts'
 import { type EventHead, reached, waitForLeader } from './persisted.ts'
 import { receiveOpenProgress } from './progress.ts'
 import { legacyPurpose, structuralPurpose } from './request-purpose.ts'
@@ -380,13 +381,20 @@ export async function openContext({
 }) {
   const progressChannel = `ted-store-progress-${randomUUID()}`
   const stopProgress = receiveOpenProgress(progressChannel, onProgress)
+  const leaderChannel = `ted-store-leader-${randomUUID()}`
+  const leaderThread = followLeaderThread(leaderChannel)
   const store = await createStorePromise({
     schema,
     storeId,
     adapter: makeWorkerAdapter({
       storage: { type: 'fs', baseDirectory: directory },
       workerUrl: new URL('./leader-worker.ts', import.meta.url),
-      workerExtraArgs: { directory, progressChannel, countEvents: onProgress !== undefined },
+      workerExtraArgs: {
+        directory,
+        progressChannel,
+        leaderChannel,
+        countEvents: onProgress !== undefined,
+      },
     }),
     disableDevtools: true,
   }).then(
@@ -396,6 +404,7 @@ export async function openContext({
     },
     async (error: unknown) => {
       await stopProgress(false)
+      leaderThread.stopFollowing()
       throw new Error(describeOpenError(error), { cause: error })
     },
   )
@@ -2805,6 +2814,7 @@ export async function openContext({
     commit,
     persisted,
     stopWatchingLeader,
+    leaderThread,
     allFactories,
     allTasks,
     liveRuns,
