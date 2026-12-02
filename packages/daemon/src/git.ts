@@ -849,6 +849,9 @@ async function inWorkingScratch<T>(
         env: work === undefined ? env : { ...env, GIT_WORK_TREE: work },
         maxBuffer: 64 * 1024 * 1024,
       })
+      // git can exit before reading stdin; the write then fails with EPIPE, which would
+      // crash the daemon. A git that needed the input still fails through its exit code.
+      pending.child.stdin?.on('error', () => {})
       pending.child.stdin?.end(input ?? '')
       const { stdout } = await pending
       return stdout
