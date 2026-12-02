@@ -38,7 +38,7 @@ afterEach(async () => {
 })
 
 async function start(
-  setup: string,
+  setup: string | { run: string; sandbox_access: string[] },
   teardown: string,
   permissions = 'auto',
   checks = false,
@@ -224,6 +224,37 @@ test('a new Task’s cache starts as a clone of the Factory’s seed, which the 
     closePullRequests: false,
   })
   await expect(readdir(path.join(seeds, task.factoryId))).rejects.toThrow()
+})
+
+test('Tasks of one Factory share its factory-cache folder, which goes when the Factory is removed', async () => {
+  const setup = {
+    run: 'if [ -n "$TED_TASK" ]; then echo "$TED_TASK" >> "$TED_FACTORY_CACHE/stub-builds"; cat "$TED_FACTORY_CACHE/stub-builds"; fi',
+    sandbox_access: ['factory-cache'],
+  }
+  const { client, task } = await start(setup, 'true')
+  expect(task.repos[0]?.setup?.state).toBe('passed')
+  const second = await client.ok<Task>('POST', '/tasks', {
+    factory: 'NB',
+    title: JSON.stringify({ steps: [{ endTurn: true }] }),
+  })
+  await client.ok('POST', `/tasks/${second.id}/start`)
+  const started = await waitUntil(async () => {
+    const tasks = await client.ok<Task[]>('GET', '/tasks')
+    const current = tasks.find((t) => t.id === second.id)
+    return current?.leadRunId ? current : undefined
+  }, 'the second Task Lead after setup')
+  expect(started.repos[0]?.setup?.state).toBe('passed')
+  const folder = path.join(home, 'factory-cache', task.factoryId)
+  expect(await readFile(path.join(folder, 'stub-builds'), 'utf8')).toBe('NB-1\nNB-2\n')
+  expect(
+    await readFile(path.join(home, 'logs', 'worktrees', 'NB-2-widgets-setup.log'), 'utf8'),
+  ).toContain('NB-1\nNB-2')
+
+  await client.ok('POST', `/factories/${task.factoryId}/remove`, {
+    key: 'NB',
+    closePullRequests: false,
+  })
+  await expect(readdir(folder)).rejects.toThrow()
 })
 
 test('missing sandbox fails setup with a report, still starts the Task Lead and skips teardown safely', async () => {

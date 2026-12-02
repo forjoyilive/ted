@@ -3,6 +3,7 @@ export const sandboxGroupNames = [
   'ios-simulator',
   'android-emulator',
   'shared-tmp',
+  'factory-cache',
   'electron',
   'network',
 ] as const
@@ -59,6 +60,16 @@ export const sandboxGroups: readonly SandboxGroupInfo[] = [
     summary:
       'Reading and writing /private/tmp (/tmp) on macOS, for tools that ignore TMPDIR. This is shared access on the user’s Mac: every process of the user uses this folder.',
     opens: ['/private/tmp: read and write'],
+  },
+  {
+    name: 'factory-cache',
+    label: 'Shared Factory cache',
+    summary:
+      'A folder every Task in this Factory shares, for build output worth keeping between Tasks. Ted sets TED_FACTORY_CACHE to it. Any Task’s command with this group can change what the others read, so give it only to the App, Check or setup that saves builds there.',
+    opens: [
+      'TED_HOME/factory-cache/<factory-id>: read and write, for commands of a Task in that Factory',
+      'Sets TED_FACTORY_CACHE to that folder',
+    ],
   },
   {
     name: 'electron',

@@ -190,6 +190,7 @@ import {
   type TaskMovePlanTask,
   type TaskMovePullRequest,
   type TaskMoveRef,
+  tedPaths,
 } from '@ted/protocol'
 import { shortReference } from '@ted/protocol/reference'
 import { keptSetupAgents } from '@ted/protocol/setup-agents'
@@ -269,7 +270,13 @@ import { chatItems } from '../runs/conversations.ts'
 import { parsedOutput } from '../runs/parsed-output.ts'
 import type { RunManager } from '../runs/run-manager.ts'
 import type { Steering } from '../runs/steering.ts'
-import { type Sandbox, type SandboxGrants, type SandboxScope, sandboxGrants } from '../sandbox.ts'
+import {
+  factoryCacheFolder,
+  type Sandbox,
+  type SandboxGrants,
+  type SandboxScope,
+  sandboxGrants,
+} from '../sandbox.ts'
 import type { StorageLocations } from '../storage-locations.ts'
 import type {
   BlockersCleared,
@@ -798,7 +805,7 @@ export interface Tasks {
   ): Promise<TaskMoved>
   delete(ref: string, options: DeleteTaskRequest): Promise<void>
   removeFactoryTasks(factoryId: string, options: { closePullRequests: boolean }): Promise<void>
-  removeFactorySeed(factoryId: string): Promise<void>
+  removeFactoryCaches(factoryId: string): Promise<void>
   block(ref: string, caller: Caller, by: string): Promise<Task>
   unblock(ref: string, caller: Caller, by?: string): Task
   slots(): Promise<RunSlots>
@@ -1273,6 +1280,7 @@ export function createTasks(options: {
       writable: [...new Set(live.map((r) => r.worktree))],
       readable: [...new Set(live.map((r) => clonePath(reposDir, r)))],
       cache,
+      factoryCache: factoryCacheFolder(path.dirname(worktreesDir), task.factoryId),
       ...(await taskSandboxGrants(task)),
     }
   }
@@ -12091,7 +12099,10 @@ export function createTasks(options: {
     movePlan,
     moveToFactory,
     removeFactoryTasks,
-    removeFactorySeed: (factoryId) => seeds.remove(factoryId),
+    async removeFactoryCaches(factoryId) {
+      await seeds.remove(factoryId)
+      await removeInside(tedPaths(path.dirname(worktreesDir)).factoryCaches, factoryId)
+    },
 
     archiveDone(key) {
       const factory = store.listFactories().find((f) => f.key === key || f.id === key)
