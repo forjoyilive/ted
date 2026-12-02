@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, expectTypeOf, test } from 'vitest'
-import { checkStoreInWorker, trimChangesetsInWorker } from '../src/store/closed-store.ts'
+import { runClosedStoreJob } from '../src/store/closed-store.ts'
 import type { StoreContext } from '../src/store/context.ts'
 import { checkStore, eventlogFile, stateFile } from '../src/store/files.ts'
 import { openStore } from '../src/store/open.ts'
@@ -43,18 +43,18 @@ test('emptying the changeset table keeps the state, needs no rebuild and lets ne
   const rows = await changesetRows()
   expect(rows).toBeGreaterThanOrEqual(40)
 
-  expect(await trimChangesetsInWorker(dir, { atLeastBytes: 1024 * 1024 * 1024 })).toMatchObject({
+  expect(await runClosedStoreJob(dir, 'trim', { atLeastBytes: 1024 * 1024 * 1024 })).toMatchObject({
     kind: 'nothing',
   })
   expect(await changesetRows()).toBe(rows)
 
   const file = (await stateFile(dir)) as string
   const bytes = (await stat(file)).size
-  const trim = await trimChangesetsInWorker(dir, { atLeastBytes: 1 })
+  const trim = await runClosedStoreJob(dir, 'trim', { atLeastBytes: 1 })
   expect(trim).toMatchObject({ kind: 'trimmed', rows, bytesBefore: bytes })
   expect(trim.kind === 'trimmed' && trim.bytesAfter).toBeLessThan(bytes)
   expect(await changesetRows()).toBe(0)
-  expect(await checkStoreInWorker(dir)).toEqual({ kind: 'current' })
+  expect(await runClosedStoreJob(dir, 'check')).toEqual({ kind: 'current' })
 
   store = await openStore({ directory: dir })
   expect(store.listTasks()).toEqual(before)
@@ -81,7 +81,7 @@ test('a state database that can’t be read is reported, not thrown', async () =
 })
 
 test('the worker check reports an empty, rebuilding, newer or unreadable store as the in-thread check does', async () => {
-  expect(await checkStoreInWorker(dir)).toEqual({ kind: 'empty' })
+  expect(await runClosedStoreJob(dir, 'check')).toEqual({ kind: 'empty' })
   const store = await openStore({ directory: dir })
   await store.createTask({ title: 'One' })
   await store.close()
@@ -89,7 +89,7 @@ test('the worker check reports an empty, rebuilding, newer or unreadable store a
   await rm((await stateFile(dir)) as string)
   const rebuild = await checkStore(dir)
   expect(rebuild).toMatchObject({ kind: 'rebuild' })
-  expect(await checkStoreInWorker(dir)).toEqual(rebuild)
+  expect(await runClosedStoreJob(dir, 'check')).toEqual(rebuild)
 
   const eventlog = (await eventlogFile(dir)) as string
   const db = new DatabaseSync(eventlog)
@@ -97,11 +97,11 @@ test('the worker check reports an empty, rebuilding, newer or unreadable store a
     "UPDATE eventlog SET name = 'v99.FromANewerTed' WHERE seqNumGlobal = (SELECT MAX(seqNumGlobal) FROM eventlog)",
   )
   db.close()
-  expect(await checkStoreInWorker(dir)).toEqual({
+  expect(await runClosedStoreJob(dir, 'check')).toEqual({
     kind: 'newer',
     unknownEvents: ['v99.FromANewerTed'],
   })
 
   await writeFile(eventlog, 'not a database')
-  await expect(checkStoreInWorker(dir)).rejects.toThrow(/not a database/)
+  await expect(runClosedStoreJob(dir, 'check')).rejects.toThrow(/not a database/)
 })
