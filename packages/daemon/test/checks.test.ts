@@ -495,7 +495,7 @@ describe('Instruction Checks at Validate', () => {
     expect(back).toContain('I looked.\nResult: pass')
   }, 120_000)
 
-  test('an instruction Check with no report asks the user, and the question and the waiting Check survive a restart, which asks again when the question is gone: Try again starts a new agent, Count it as failed is a failed Check; Run now runs one on a chosen Task without a failure case', async () => {
+  test('an instruction Check with no verdict is retried once and then asks the user, and the question and the waiting Check survive a restart, which asks again when the question is gone: Try again starts a new Check run that also retries once, Count it as failed is a failed Check; Run now runs one on a chosen Task without a failure case', async () => {
     await workflow(
       instructionCheck('Silent', steps({ say: 'I looked around.' }, { endTurn: true })),
     )
@@ -613,7 +613,7 @@ describe('Instruction Checks at Validate', () => {
       choice: 'Try again',
     })
     const second = await question(3)
-    expect(await agentsStarted()).toBe(3)
+    expect(await agentsStarted()).toBe(4)
     expect((await checkRuns(client, task)).map((r) => [r.id === waiting?.id, r.outcome])).toEqual([
       [true, 'interrupted'],
       [false, undefined],
@@ -677,7 +677,7 @@ describe('Instruction Checks at Validate', () => {
     expect(failed?.outcome).toBe('failed')
     expect(failed?.checks[0]).toMatchObject({ state: 'failed', noReport: 'timed out after 1s' })
     expect(failed?.checks[0]?.retried).toBeUndefined()
-    expect(asked.attachments).toEqual([])
+    expect(asked.attachments ?? []).toEqual([])
     const report = await client.ok<{ text: string }>(
       'GET',
       `/check-runs/${failed?.id}/checks/0/output`,
