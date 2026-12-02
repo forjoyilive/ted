@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -106,21 +106,18 @@ test('Quit’s forced stop ends the daemon, Run hosts and their agents, and foll
 test('a second SIGTERM ends a daemon whose stop is stuck', async () => {
   const paths = tedPaths(home)
   const child = spawn(process.execPath, [mainPath], {
-    env: { ...process.env, TED_HOME: home },
+    env: { ...process.env, TED_HOME: home, TED_HOLD_STOP: '1' },
     stdio: 'ignore',
   })
   children.push(child)
   const exited = once(child, 'exit') as Promise<[number | null, NodeJS.Signals | null]>
   const log = () => readFile(paths.daemonLog, 'utf8').catch(() => '')
   await waitUntil(async () => (await log()).includes('listening on'), 'the daemon to start', 60_000)
-  // Without its store the stop waits for an event log that can’t be saved, as when a
-  // demo home is deleted under a running daemon.
-  await rm(path.join(home, 'store'), { recursive: true, force: true })
 
   child.kill('SIGTERM')
   await waitUntil(
-    async () => (await log()).includes('stopping Ted’s daemon: store'),
-    'the stop to reach the store close',
+    async () => (await log()).includes('stopping Ted’s daemon: held by TED_HOLD_STOP'),
+    'the stop to be held',
   )
   child.kill('SIGTERM')
 

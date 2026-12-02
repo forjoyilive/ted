@@ -81,6 +81,7 @@ export const tedEnvironment: Readonly<Record<string, string | false>> = {
   TED_SKIP_FIRST_LAUNCH: false,
   TED_STALL_AFTER_MS: false,
   TED_HOLD_REQUESTS_MS: false,
+  TED_HOLD_STOP: false,
   TED_STAY_AWAKE: false,
   TED_SWIFTPM_CACHE:
     'Task Swift package cache folder supplied to Apps, checks and worktree commands.',

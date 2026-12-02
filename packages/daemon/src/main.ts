@@ -76,6 +76,11 @@ async function shutdown(): Promise<void> {
   stopping = true
   const daemon = await starting?.catch(() => null)
   if (daemon === null) return
+  if (tedEnv('TED_HOLD_STOP') === '1') {
+    console.log('stopping Ted’s daemon: held by TED_HOLD_STOP')
+    // A pending promise alone doesn’t keep Node running; it would exit with 0.
+    await new Promise(() => setInterval(() => {}, 60_000))
+  }
   await daemon?.stop((step) => console.log(`stopping Ted’s daemon: ${step}`))
   console.log('Ted’s daemon stopped')
   await demoLinear?.close()
