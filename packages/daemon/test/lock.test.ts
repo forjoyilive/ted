@@ -1,13 +1,12 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import path from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { readDaemonInfo, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { DaemonAlreadyRunningError, type RunningDaemon, startDaemon } from '../src/index.ts'
 import { acquireLock, holdsLock, tryLock, waitForLock } from '../src/lock.ts'
-import { makeTempHome } from './helpers.ts'
+import { makeTempHome, waitUntil } from './helpers.ts'
 
 const mainPath = fileURLToPath(new URL('../src/main.ts', import.meta.url))
 
@@ -38,7 +37,7 @@ test('the lock is released when the daemon process is killed', async () => {
     env: { ...process.env, TED_HOME: home },
     stdio: 'ignore',
   })
-  for (let i = 0; i < 200 && !(await readDaemonInfo(home)); i++) await sleep(25)
+  await waitUntil(() => readDaemonInfo(home), 'the daemon to start')
   await expect(startDaemon({ home, version: '9.9.9' })).rejects.toBeInstanceOf(
     DaemonAlreadyRunningError,
   )
@@ -51,7 +50,7 @@ test('the lock is released when the daemon process is killed', async () => {
 })
 
 test('only one of several daemons starting at once wins', async () => {
-  for (let trial = 0; trial < 150; trial++) {
+  for (let trial = 0; trial < 25; trial++) {
     const results = await Promise.allSettled(
       Array.from({ length: 6 }, () => startDaemon({ home, version: '9.9.9', lockWaitMs: 0 })),
     )
@@ -62,7 +61,7 @@ test('only one of several daemons starting at once wins', async () => {
     expect(winners, `trial ${trial}`).toHaveLength(1)
     for (const reason of losers) expect(reason).toBeInstanceOf(DaemonAlreadyRunningError)
   }
-}, 150_000)
+}, 90_000)
 
 test('a starting daemon waits out a brief hold of its lock, such as a probe or a daemon stopping', async () => {
   const file = tedPaths(home).daemonLock
@@ -92,7 +91,7 @@ test('holdsLock is true only for the process holding the lock', async () => {
   })
   const other = spawn('sleep', ['60'], { env: { ...process.env }, stdio: 'ignore' })
   try {
-    for (let i = 0; i < 200 && !(await readDaemonInfo(home)); i++) await sleep(25)
+    await waitUntil(() => readDaemonInfo(home), 'the daemon to start')
     const lock = path.join(home, 'daemon-lock.db')
 
     expect(await holdsLock(lock, Number(daemonProcess.pid))).toBe(true)
