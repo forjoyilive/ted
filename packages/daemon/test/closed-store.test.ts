@@ -3,15 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, expectTypeOf, test } from 'vitest'
-import {
-  blankReplacedTextInWorker,
-  compactOutputEventsInWorker,
-  dropSupersededOutputInWorker,
-  eventCountInWorker,
-  hasOutputToCompactInWorker,
-  replacedTextCountInWorker,
-  supersededOutputCountInWorker,
-} from '../src/store/closed-store.ts'
+import { runClosedStoreJob } from '../src/store/closed-store.ts'
 import type { StoreContext } from '../src/store/context.ts'
 import { eventCount, eventlogFile } from '../src/store/files.ts'
 import { openStore } from '../src/store/open.ts'
@@ -34,16 +26,16 @@ afterEach(async () => {
 test('the worker counts what the migrations would change, as the in-thread functions do', async () => {
   const events = await eventCount(dir)
   expect(events).toBeGreaterThan(0)
-  expect(await eventCountInWorker(dir)).toBe(events)
-  expect(await hasOutputToCompactInWorker(dir)).toBe(false)
-  expect(await replacedTextCountInWorker(dir)).toBe(0)
-  expect(await supersededOutputCountInWorker(dir)).toBe(0)
+  expect(await runClosedStoreJob(dir, 'count-events')).toBe(events)
+  expect(await runClosedStoreJob(dir, 'has-output-to-compact')).toBe(false)
+  expect(await runClosedStoreJob(dir, 'replaced-text-count')).toBe(0)
+  expect(await runClosedStoreJob(dir, 'superseded-output-count')).toBe(0)
 })
 
 test('compaction and blanking in the worker report progress and run beforeVerify on this thread', async () => {
   const progress: { done: number; total: number }[] = []
   const copies: string[] = []
-  const compaction = await compactOutputEventsInWorker(dir, {
+  const compaction = await runClosedStoreJob(dir, 'compact', {
     onProgress: (next) => progress.push(next),
     beforeVerify: (copy) => {
       copies.push(copy)
@@ -54,7 +46,7 @@ test('compaction and blanking in the worker report progress and run beforeVerify
   expect(progress.at(-1)).toEqual({ done: events, total: events })
   expect(copies).toEqual([`${await eventlogFile(dir)}.compacting`])
 
-  const blanking = await blankReplacedTextInWorker(dir, {
+  const blanking = await runClosedStoreJob(dir, 'blank', {
     beforeVerify: () => {
       throw new Error('tampered')
     },
@@ -78,9 +70,9 @@ test('a progress listener that throws fails the compaction instead of escaping, 
       clientId, sessionId, schemaHash, syncMetadataJson
     FROM eventlog ORDER BY seqNumGlobal DESC LIMIT 1`)
   db.close()
-  expect(await hasOutputToCompactInWorker(dir)).toBe(true)
+  expect(await runClosedStoreJob(dir, 'has-output-to-compact')).toBe(true)
   const before = await rows()
-  const compaction = await compactOutputEventsInWorker(dir, {
+  const compaction = await runClosedStoreJob(dir, 'compact', {
     onProgress: () => {
       throw new Error('status listener broke')
     },
@@ -91,7 +83,7 @@ test('a progress listener that throws fails the compaction instead of escaping, 
 
 test('the output drop takes its backup on this thread, and a failed backup leaves the event log', async () => {
   const eventlog = await eventlogFile(dir)
-  const failed = await dropSupersededOutputInWorker(dir, {
+  const failed = await runClosedStoreJob(dir, 'drop', {
     atLeast: 0,
     backUp: async () => {
       throw new Error('no room for the backup')
@@ -102,7 +94,7 @@ test('the output drop takes its backup on this thread, and a failed backup leave
   expect(await eventCount(dir)).toBeGreaterThan(0)
 
   let backups = 0
-  const dropped = await dropSupersededOutputInWorker(dir, {
+  const dropped = await runClosedStoreJob(dir, 'drop', {
     atLeast: 0,
     backUp: async () => {
       backups++
