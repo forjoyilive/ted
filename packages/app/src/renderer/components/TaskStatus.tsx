@@ -33,7 +33,7 @@ function look(status: TaskStatus): { tone: StatusTone; glyph: StatusGlyph } {
     case 'blocked':
       return { tone: 'neutral', glyph: 'blocked' }
     case 'queued':
-      return { tone: 'working', glyph: 'queued' }
+      return { tone: 'queued', glyph: 'queued' }
     case 'waiting-for-github':
       return { tone: 'neutral', glyph: gitHubGlyphs[status.on] }
   }
