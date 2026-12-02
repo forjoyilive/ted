@@ -111,6 +111,47 @@ test('committed-only files are not marked uncommitted, and ignored files are lef
   ])
 })
 
+const uncommittedPaths = async () =>
+  (await workingChanges(repo, 'main', { untracked: false })).files
+    .filter((f) => f.uncommitted)
+    .map((f) => f.path)
+
+test('a staged file that replaces a directory whose file was then edited on disk names both paths', async () => {
+  await taskBranch()
+  await commit({ 'dir/a': 'a\n' }, 'dir')
+  await git('rm', '-q', '-r', '--cached', 'dir')
+  await rm(path.join(repo, 'dir'), { recursive: true })
+  await write({ dir: 'file\n' })
+  await git('add', 'dir')
+  await rm(path.join(repo, 'dir'))
+  await write({ 'dir/a': 'a\nedited\n', 'notes.tmp': '' })
+
+  expect(await uncommittedPaths()).toEqual(['dir', 'dir/a'])
+})
+
+test('a staged change to more files than fit on one command line names every file', async () => {
+  await taskBranch()
+  const names = Array.from(
+    { length: 8000 },
+    (_, i) => `bulk/${String(i).padStart(5, '0')}${'x'.repeat(220)}`,
+  )
+  const writeAll = async (text: string) => {
+    for (let i = 0; i < names.length; i += 500)
+      await Promise.all(
+        names.slice(i, i + 500).map((name) => writeFile(path.join(repo, name), text)),
+      )
+  }
+  await mkdir(path.join(repo, 'bulk'))
+  await writeAll('one\n')
+  await git('add', '-A')
+  await git('commit', '-qm', 'bulk')
+  await writeAll('two\n')
+  await git('add', '-A')
+  await writeAll('one\n')
+
+  expect(await uncommittedPaths()).toEqual(names)
+}, 60_000)
+
 test('a diff has hunks with old and new line numbers', async () => {
   await taskBranch()
 

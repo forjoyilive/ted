@@ -381,6 +381,9 @@ describe('Merging only what the human signed off', () => {
     const { task, signoff } = await toSignoff(client)
     const repo = (await getTask(client, task.id)).repos[0]
     if (!repo) throw new Error('no repo')
+    const signedOff = (
+      await run('git', ['rev-parse', 'HEAD'], { cwd: repo.worktree })
+    ).stdout.trim()
     await pushByHand(repo.worktree, repo.branch)
     await setExisting({ state: 'merged' })
     await setGh({ merged: true })
@@ -398,6 +401,9 @@ describe('Merging only what the human signed off', () => {
     const lists = calls.filter((c) => c.args[0] === 'pr' && c.args[1] === 'list')
     expect(lists.length).toBeGreaterThan(0)
     expect(lists.every((c) => c.args.join(' ').includes('--base main'))).toBe(true)
+    const mergedLists = lists.filter((c) => c.args.join(' ').includes('--state merged'))
+    expect(mergedLists.length).toBeGreaterThan(0)
+    expect(mergedLists.every((c) => c.args.join(' ').includes(`--search ${signedOff}`))).toBe(true)
     expect(await merges()).toEqual([])
   }, 90_000)
 })

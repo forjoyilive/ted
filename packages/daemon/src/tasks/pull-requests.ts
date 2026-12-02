@@ -61,7 +61,7 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
     if (repoOf(task.id, target.name)?.pullRequest?.state === 'merged') return false
     try {
       const head = target.commit
-      const merged = (await listPullRequests(target, 'merged').catch(() => [])).find(
+      const merged = (await listPullRequests(target, 'merged', head).catch(() => [])).find(
         (pr) => pr.head === head,
       )
       if (merged) {
@@ -165,7 +165,11 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
     }
   }
 
-  async function listPullRequests(target: PullRequestTarget, state: 'open' | 'merged') {
+  async function listPullRequests(
+    target: PullRequestTarget,
+    state: 'open' | 'merged',
+    commit?: string,
+  ) {
     const out = await gh.run([
       'pr',
       'list',
@@ -177,6 +181,7 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       target.base,
       '--state',
       state,
+      ...(commit === undefined ? [] : ['--search', commit]),
       '--json',
       'number,url,headRefOid,isCrossRepository',
       '--limit',

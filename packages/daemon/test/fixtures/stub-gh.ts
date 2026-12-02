@@ -538,8 +538,10 @@ if (args[0] === '--version') {
     state.prRepos = { ...state.prRepos, [String(number)]: repo }
     save()
     const head = existing.head ?? headOf(String(number))
+    const search = args.includes('--search') ? args[args.indexOf('--search') + 1] : undefined
+    const found = search === undefined || search === head
     process.stdout.write(
-      `${JSON.stringify([{ number, url: `https://github.com/${repo}/pull/${number}`, headRefOid: head, isCrossRepository: existing.fork ?? false }])}\n`,
+      `${JSON.stringify(found ? [{ number, url: `https://github.com/${repo}/pull/${number}`, headRefOid: head, isCrossRepository: existing.fork ?? false }] : [])}\n`,
     )
   } else if (args[1] === 'create') {
     state.heads = { ...state.heads, [String(number)]: args[args.indexOf('--head') + 1] ?? '' }

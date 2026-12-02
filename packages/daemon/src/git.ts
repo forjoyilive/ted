@@ -720,7 +720,7 @@ async function together<T extends readonly unknown[]>(
 
 export type WorkingTree = Pick<WorkingChanges, 'head' | 'base' | 'tree' | 'mergeBase'>
 
-type ScratchRun = (args: string[], work?: string) => Promise<string>
+type ScratchRun = (args: string[], work?: string, input?: string) => Promise<string>
 
 export function workingTree(worktree: string, base: string): Promise<WorkingTree> {
   return inWorkingScratch(worktree, base, async (tested) => tested)
@@ -842,13 +842,15 @@ async function inWorkingScratch<T>(
       GIT_INDEX_FILE: path.join(scratch, 'index'),
     },
   )
-  const run = async (args: string[], work?: string): Promise<string> => {
+  const run = async (args: string[], work?: string, input?: string): Promise<string> => {
     try {
-      const { stdout } = await execFileAsync('git', [...readOnly, ...args], {
+      const pending = execFileAsync('git', [...readOnly, ...args], {
         cwd: work ?? scratch,
         env: work === undefined ? env : { ...env, GIT_WORK_TREE: work },
         maxBuffer: 64 * 1024 * 1024,
       })
+      pending.child.stdin?.end(input ?? '')
+      const { stdout } = await pending
       return stdout
     } catch (error) {
       const stderr = (error as { stderr?: string }).stderr?.trim()
@@ -869,15 +871,12 @@ async function inWorkingScratch<T>(
         await run(['read-tree', head])
         await run(['-c', 'core.bare=false', 'add', '--update', '--', '.'], worktree)
         const working = new Set(parseRawDiff(await run(cached)).map((e) => e.path))
-        const pending = staged.filter((e) => !working.has(e.path))
-        const removed = pending.filter((e) => e.status === 'D').map((e) => e.path)
-        const kept = pending.filter((e) => e.status !== 'D')
-        const update = ['-c', 'core.bare=false', 'update-index']
-        if (removed.length > 0) await run([...update, '--force-remove', '--', ...removed], worktree)
-        if (kept.length > 0) {
-          const entries = kept.flatMap((e) => ['--cacheinfo', `${e.mode},${e.blob},${e.path}`])
-          await run([...update, '--add', ...entries], worktree)
-        }
+        const info = staged
+          .filter((e) => !working.has(e.path))
+          .map((e) => `${e.status === 'D' ? '0' : e.mode} ${e.blob}\t${e.path}\0`)
+          .join('')
+        if (info !== '')
+          await run(['-c', 'core.bare=false', 'update-index', '-z', '--index-info'], worktree, info)
       }
       return (await run(['write-tree'])).trim()
     }
