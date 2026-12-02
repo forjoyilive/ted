@@ -311,6 +311,7 @@ describe('Merging only what the human signed off', () => {
     await writeFile(path.join(worktree, 'notes.tmp'), '')
     await writeFile(path.join(worktree, 'staged.txt'), 'staged\n')
     await run('git', ['add', 'staged.txt'], { cwd: worktree })
+    await run('git', ['update-index', '--assume-unchanged', 'work.txt'], { cwd: worktree })
 
     await approve(client, signoff)
     const back = await waitUntil(async () => {

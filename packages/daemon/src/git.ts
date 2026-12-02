@@ -846,7 +846,23 @@ async function inWorkingScratch<T>(
         await run(['-c', 'core.bare=false', 'add', '--all', '--', '.'], worktree)
       } else {
         await copyWorktreeIndex(worktree, path.join(scratch, 'index'))
+        const indexed = (await run(['ls-files', '-z'])).split('\0').filter((p) => p !== '')
+        await run(['read-tree', head])
+        const committed = new Set(
+          (await run(['ls-tree', '-r', '-z', '--name-only', head]))
+            .split('\0')
+            .filter((p) => p !== ''),
+        )
         await run(['-c', 'core.bare=false', 'add', '--update', '--', '.'], worktree)
+        const staged: string[] = []
+        for (const file of indexed) {
+          if (committed.has(file)) continue
+          if (await lstat(path.join(worktree, file)).catch(() => undefined)) staged.push(file)
+        }
+        if (staged.length > 0) {
+          const pathspecs = staged.map((f) => `:(literal)${f}`)
+          await run(['-c', 'core.bare=false', 'add', '--force', '--', ...pathspecs], worktree)
+        }
       }
       return (await run(['write-tree'])).trim()
     }
