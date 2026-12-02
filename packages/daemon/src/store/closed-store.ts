@@ -37,31 +37,46 @@ function runInWorker(job: JsonObject, hooks: Hooks = {}): Promise<JsonObject> {
       settled = true
       finish()
     }
-    const answer = async (id: number, run: () => Promise<void>) => {
-      try {
-        await run()
-        if (!settled) worker.postMessage({ id })
-      } catch (error) {
-        const text = error instanceof Error ? error.message : String(error)
-        if (!settled) worker.postMessage({ id, error: text })
-      }
+    const running = new Set<Promise<void>>()
+    // A hook such as the backup may still be copying the store when the worker dies, so
+    // the job fails only once every running hook has finished.
+    const fail = (error: Error) =>
+      settle(() => void Promise.allSettled(running).then(() => reject(error)))
+    const answer = (id: number, run: () => Promise<void>) => {
+      const call = (async () => {
+        try {
+          await run()
+          if (!settled) worker.postMessage({ id })
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error)
+          if (!settled) worker.postMessage({ id, error: text })
+        }
+      })()
+      running.add(call)
+      void call.finally(() => running.delete(call))
     }
     worker.on('message', (message: Untyped) => {
       if (settled) return
       if (!isObject(message)) {
-        settle(() => reject(new Error('the store worker sent an unreadable message')))
+        fail(new Error('the store worker sent an unreadable message'))
         return
       }
       if (isObject(message.progress)) {
         const { done, total } = message.progress
-        if (isInteger(done) && isInteger(total)) hooks.onProgress?.({ done, total })
+        if (!isInteger(done) || !isInteger(total)) return
+        try {
+          hooks.onProgress?.({ done, total })
+        } catch (error) {
+          void worker.terminate()
+          fail(error instanceof Error ? error : new Error(String(error)))
+        }
         return
       }
       if (isString(message.call) && isInteger(message.id)) {
         const { id } = message
         const { backUp } = hooks
         if (message.call === 'backUp' && backUp) {
-          void answer(id, async () => {
+          answer(id, async () => {
             await backUp()
           })
         } else if (
@@ -71,21 +86,20 @@ function runInWorker(job: JsonObject, hooks: Hooks = {}): Promise<JsonObject> {
         ) {
           const { beforeVerify } = hooks
           const copy = message.copy
-          void answer(id, async () => {
+          answer(id, async () => {
             await beforeVerify(copy)
           })
         } else worker.postMessage({ id, error: `no hook named ${message.call}` })
         return
       }
-      settle(() => {
-        if (isObject(message.result)) resolve(message.result)
-        else if (isString(message.error)) reject(new Error(message.error))
-        else reject(new Error('the store worker sent an unreadable result'))
-      })
+      const { result } = message
+      if (isObject(result)) settle(() => resolve(result))
+      else if (isString(message.error)) fail(new Error(message.error))
+      else fail(new Error('the store worker sent an unreadable result'))
     })
-    worker.once('error', (error) => settle(() => reject(error)))
+    worker.once('error', fail)
     worker.once('exit', (code) =>
-      settle(() => reject(new Error(`the store worker stopped with exit code ${code}`))),
+      fail(new Error(`the store worker stopped with exit code ${code}`)),
     )
   })
 }

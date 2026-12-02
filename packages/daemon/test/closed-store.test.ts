@@ -1,6 +1,7 @@
 import { access, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, expectTypeOf, test } from 'vitest'
 import {
   blankReplacedTextInWorker,
@@ -59,6 +60,25 @@ test('compaction and blanking in the worker report progress and run beforeVerify
     },
   })
   expect(blanking).toEqual({ kind: 'failed', reason: 'tampered' })
+})
+
+test('a progress listener that throws fails the compaction instead of escaping, and the event log stays', async () => {
+  const rows = async () => {
+    const db = new DatabaseSync(`${await eventlogFile(dir)}`, { readOnly: true })
+    try {
+      return db.prepare('SELECT * FROM eventlog ORDER BY seqNumGlobal').all()
+    } finally {
+      db.close()
+    }
+  }
+  const before = await rows()
+  const compaction = await compactOutputEventsInWorker(dir, {
+    onProgress: () => {
+      throw new Error('status listener broke')
+    },
+  })
+  expect(compaction).toEqual({ kind: 'failed', reason: 'status listener broke' })
+  expect(await rows()).toEqual(before)
 })
 
 test('the output drop takes its backup on this thread, and a failed backup leaves the event log', async () => {

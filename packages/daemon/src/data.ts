@@ -339,7 +339,13 @@ export function createData(options: DataOptions): Data {
   async function owesOutputDrop(): Promise<boolean> {
     const mark = await readOutputDrop(paths.store)
     if (mark && (mark.state === 'done' || mark.by === version)) return false
-    const count = await supersededOutputCountInWorker(paths.store).catch(() => 0)
+    let count: number
+    try {
+      count = await supersededOutputCountInWorker(paths.store)
+    } catch (error) {
+      console.error(redactSecrets(`counting replaced Run output events failed: ${error}`))
+      return false
+    }
     if (count >= (options.outputDrop?.atLeast ?? 1000)) return true
     await markOutputDrop(paths.store, {
       state: 'done',
