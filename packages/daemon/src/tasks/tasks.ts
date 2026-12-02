@@ -569,6 +569,7 @@ import { titleFromText } from './task-title.ts'
 import { taskThreadEvents } from './thread.ts'
 import { createTrackerConsent, type TrackerConsent } from './tracker-sync/consent.ts'
 import type { TrackerTaskActions } from './tracker-sync/sync.ts'
+import { lostFindings, type UnsignedChanges } from './unsigned-changes.ts'
 import {
   noEarlierFindingRefusal,
   p1OnlyAt,
@@ -4071,7 +4072,7 @@ export function createTasks(options: {
       if (chosen === null) {
         return {
           kind: 'lost',
-          findings: `${repo.repo} changed after the human signed it off: its branch has commits or uncommitted changes the sign-off didn’t cover, so Ted didn’t push it. Bring the Task back through Validate for a new sign-off.`,
+          findings: lostFindings(repo.repo, await unsignedChanges(task, repo, target.base)),
         }
       }
       const published =
@@ -4086,6 +4087,24 @@ export function createTasks(options: {
       if (ahead > 0) pending = true
     }
     return pending ? { kind: 'publish' } : undefined
+  }
+
+  async function unsignedChanges(
+    task: StoredTask,
+    repo: TaskRepo,
+    base: string,
+  ): Promise<UnsignedChanges> {
+    const approval = lastApproval(task)
+    const signedOff = approval && store.gateRequestCommit(task.id, approval.id, repo.name)
+    const commits =
+      signedOff === undefined
+        ? []
+        : await git.commitSubjects(repo.worktree, signedOff, 'HEAD').catch(() => [])
+    const files = await git
+      .workingChanges(repo.worktree, `origin/${base}`, { untracked: false })
+      .then((changes) => changes.files.filter((f) => f.uncommitted).map((f) => f.path))
+      .catch(() => [])
+    return { signedOff, commits, files }
   }
 
   async function mergeApprovalDetails(

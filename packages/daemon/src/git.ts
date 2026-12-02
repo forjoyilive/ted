@@ -729,9 +729,9 @@ export function workingTree(worktree: string, base: string): Promise<WorkingTree
 export function workingChanges(
   worktree: string,
   base: string,
-  options: { diffs?: readonly string[] | 'all' } = {},
+  options: { diffs?: readonly string[] | 'all'; untracked?: boolean } = {},
 ): Promise<WorkingChanges> {
-  return inWorkingScratch(worktree, base, async ({ head, base: baseTip, tree, mergeBase }, run) => {
+  const read = async ({ head, base: baseTip, tree, mergeBase }: WorkingTree, run: ScratchRun) => {
     const numstat = async (to: string) =>
       new Map(
         parseNumstat(await run(['diff', ...diffFlags, '--numstat', '-z', mergeBase, to, '--'])).map(
@@ -784,13 +784,15 @@ export function workingChanges(
       })
     }
     return { head, base: baseTip, tree, mergeBase, files, diffs }
-  })
+  }
+  return inWorkingScratch(worktree, base, read, { untracked: options.untracked ?? true })
 }
 
 async function inWorkingScratch<T>(
   worktree: string,
   base: string,
   read: (tested: WorkingTree, run: ScratchRun) => Promise<T>,
+  options: { untracked: boolean } = { untracked: true },
 ): Promise<T> {
   const [head, baseTip, common] = await together([
     headCommit(worktree),
@@ -827,7 +829,8 @@ async function inWorkingScratch<T>(
     await writeFile(path.join(gitDir, 'objects', 'info', 'alternates'), `${objects}\n`)
     const writeTree = async () => {
       await run(['read-tree', head])
-      await run(['-c', 'core.bare=false', 'add', '--all', '--', '.'], worktree)
+      const add = options.untracked ? '--all' : '--update'
+      await run(['-c', 'core.bare=false', 'add', add, '--', '.'], worktree)
       return (await run(['write-tree'])).trim()
     }
     const [tree, mergeBase] = await together([

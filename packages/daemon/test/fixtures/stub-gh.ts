@@ -28,6 +28,7 @@ interface StubState {
     createFails?: string
     closeFails?: string
     numbered?: boolean
+    existing?: { state: 'open' | 'merged'; head?: string }
   }
   heads?: Record<string, string>
   prRepos?: Record<string, string>
@@ -520,7 +521,23 @@ if (args[0] === '--version') {
     process.stderr.write(`${state.pr.closeFails}\n`)
     process.exit(1)
   }
-  if (args[1] === 'create') {
+  const existing = state.pr?.existing
+  const branch = args[args.indexOf('--head') + 1] ?? ''
+  if (args[1] === 'create' && existing?.state === 'open') {
+    process.stderr.write(
+      `a pull request for branch "${branch}" into branch "main" already exists:\nhttps://github.com/${repo}/pull/${number}\n`,
+    )
+    process.exit(1)
+  }
+  if (args[1] === 'list' && existing && args[args.indexOf('--state') + 1] === existing.state) {
+    state.heads = { ...state.heads, [String(number)]: branch }
+    state.prRepos = { ...state.prRepos, [String(number)]: repo }
+    save()
+    const head = existing.head ?? headOf(String(number))
+    process.stdout.write(
+      `${JSON.stringify([{ number, url: `https://github.com/${repo}/pull/${number}`, headRefOid: head }])}\n`,
+    )
+  } else if (args[1] === 'create') {
     state.heads = { ...state.heads, [String(number)]: args[args.indexOf('--head') + 1] ?? '' }
     state.prRepos = { ...state.prRepos, [String(number)]: repo }
     save()

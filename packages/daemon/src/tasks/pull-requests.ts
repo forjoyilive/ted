@@ -1,5 +1,13 @@
 import type { CiSignal, TaskRepo } from '@ted/protocol'
-import { isArray, isObject, type Json, type Untyped } from '@ted/protocol/parse'
+import {
+  isArray,
+  isInteger,
+  isObject,
+  isString,
+  type Json,
+  parseJson,
+  type Untyped,
+} from '@ted/protocol/parse'
 import * as git from '../git.ts'
 import type { Gh } from '../github/gh.ts'
 import { redactSecrets } from '../redact.ts'
@@ -53,6 +61,18 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
     if (repoOf(task.id, target.name)?.pullRequest?.state === 'merged') return false
     try {
       const head = target.commit
+      const merged = await listPullRequest(target, 'merged').catch(() => undefined)
+      if (merged?.head === head) {
+        const ci = await detectCi({ gh, ...target, commit: head })
+        store.branchPushed(task.id, target.name, { commit: head, ...ci })
+        store.pullRequestOpened(task.id, target.name, {
+          number: merged.number,
+          url: merged.url,
+          base: target.base,
+        })
+        store.pullRequestMarkedReady(task.id, target.name)
+        return false
+      }
       const ahead = await git.commitsAhead(target.worktree, `origin/${target.base}`, head)
       if (ahead === 0) return false
       const recorded = repoOf(task.id, target.name)?.pushed?.commit
@@ -69,7 +89,7 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       const ci = await detectCi({ gh, ...target, commit })
       store.branchPushed(task.id, target.name, { commit, ...ci })
       if (isOpen(repoOf(task.id, target.name))) return false
-      const { created, ...opened } = await openPullRequest(task, target)
+      const { created, ...opened } = await openPullRequest(task, { ...target, commit })
       store.pullRequestOpened(task.id, target.name, { ...opened, base: target.base })
       if (created) store.pullRequestMarkedReady(task.id, target.name)
       return true
@@ -107,7 +127,7 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
 
   async function openPullRequest(
     task: PullRequestTask,
-    target: PullRequestTarget,
+    target: PublishTarget,
   ): Promise<{ number: number; url: string; created: boolean }> {
     const body = pullRequestBody(task, [])
     try {
@@ -132,13 +152,18 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       if (found) return { ...found, created: true }
       throw new Error(`gh pr create printed no pull request URL`)
     } catch (error) {
-      const existing = await findOpen(target).catch(() => undefined)
-      if (existing) return { ...existing, created: false }
-      throw error
+      const existing = await listPullRequest(target, 'open').catch(() => undefined)
+      if (!existing) throw error
+      if (existing.head !== target.commit) {
+        throw new Error(
+          `${target.repo}#${existing.number} is already open for ${target.branch} at ${existing.head.slice(0, 8)}, not at the signed-off ${target.commit.slice(0, 8)}, so Ted didn’t adopt it`,
+        )
+      }
+      return { number: existing.number, url: existing.url, created: false }
     }
   }
 
-  async function findOpen(target: PullRequestTarget) {
+  async function listPullRequest(target: PullRequestTarget, state: 'open' | 'merged') {
     const out = await gh.run([
       'pr',
       'list',
@@ -147,16 +172,13 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       '--head',
       target.branch,
       '--state',
-      'open',
+      state,
       '--json',
-      'number,url',
+      'number,url,headRefOid',
       '--limit',
       '1',
     ])
-    const [first] = JSON.parse(out) as { number?: unknown; url?: unknown }[]
-    return typeof first?.number === 'number' && typeof first.url === 'string'
-      ? { number: first.number, url: first.url }
-      : undefined
+    return listedPullRequest(parseJson(out))
   }
 
   async function linkAll(task: PullRequestTask, targets: PullRequestTarget[]): Promise<void> {
@@ -375,4 +397,15 @@ const recentPullRequestsQuery = `query($owner: String!, $name: String!, $base: S
 
 interface BranchBody {
   protection?: { required_status_checks?: { contexts?: unknown[]; checks?: unknown[] } }
+}
+
+export function listedPullRequest(
+  value: Json | undefined,
+): { number: number; url: string; head: string } | undefined {
+  const first = isArray(value) ? value[0] : undefined
+  if (!isObject(first)) return undefined
+  const { number, url, headRefOid } = first
+  return isInteger(number) && isString(url) && isString(headRefOid)
+    ? { number, url, head: headRefOid }
+    : undefined
 }

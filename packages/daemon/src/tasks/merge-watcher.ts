@@ -27,6 +27,7 @@ import {
   relevantChecks,
 } from './merge.ts'
 import { recordKept, recordSkipped, skippedSince } from './sign-offs.ts'
+import { unsignedChangesText } from './unsigned-changes.ts'
 
 export type MergeCycle = 'done' | 'wait' | 'busy'
 export type MergeMode = 'off' | 'lead' | 'gate' | 'merge' | 'canceled'
@@ -180,12 +181,15 @@ export function createMergeWatcher(options: MergeWatcherOptions) {
       )
     }
     if ((await git.headCommit(target.worktree)) !== signedOff) {
+      const commits = await git
+        .commitSubjects(target.worktree, signedOff, 'HEAD')
+        .catch((): string[] => [])
       return mergeSendBack(
         task.id,
-        needsSignOff(
+        `${needsSignOff(
           target,
           `The worktree for ${target.name} has commits that weren’t signed off.`,
-        ),
+        )}\n\n${unsignedChangesText({ signedOff, commits, files: [] })}`,
         undefined,
         true,
       )
