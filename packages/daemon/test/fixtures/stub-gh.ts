@@ -28,7 +28,7 @@ interface StubState {
     createFails?: string
     closeFails?: string
     numbered?: boolean
-    existing?: { state: 'open' | 'merged'; head?: string }
+    existing?: { state: 'open' | 'merged'; head?: string; base?: string; fork?: boolean }
   }
   heads?: Record<string, string>
   prRepos?: Record<string, string>
@@ -529,13 +529,17 @@ if (args[0] === '--version') {
     )
     process.exit(1)
   }
-  if (args[1] === 'list' && existing && args[args.indexOf('--state') + 1] === existing.state) {
+  const listed =
+    existing &&
+    args[args.indexOf('--state') + 1] === existing.state &&
+    args[args.indexOf('--base') + 1] === (existing.base ?? 'main')
+  if (args[1] === 'list' && existing && listed) {
     state.heads = { ...state.heads, [String(number)]: branch }
     state.prRepos = { ...state.prRepos, [String(number)]: repo }
     save()
     const head = existing.head ?? headOf(String(number))
     process.stdout.write(
-      `${JSON.stringify([{ number, url: `https://github.com/${repo}/pull/${number}`, headRefOid: head }])}\n`,
+      `${JSON.stringify([{ number, url: `https://github.com/${repo}/pull/${number}`, headRefOid: head, isCrossRepository: existing.fork ?? false }])}\n`,
     )
   } else if (args[1] === 'create') {
     state.heads = { ...state.heads, [String(number)]: args[args.indexOf('--head') + 1] ?? '' }

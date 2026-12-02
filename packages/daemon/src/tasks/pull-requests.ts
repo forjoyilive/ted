@@ -171,10 +171,12 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       target.repo,
       '--head',
       target.branch,
+      '--base',
+      target.base,
       '--state',
       state,
       '--json',
-      'number,url,headRefOid',
+      'number,url,headRefOid,isCrossRepository',
       '--limit',
       '1',
     ])
@@ -404,8 +406,8 @@ export function listedPullRequest(
 ): { number: number; url: string; head: string } | undefined {
   const first = isArray(value) ? value[0] : undefined
   if (!isObject(first)) return undefined
-  const { number, url, headRefOid } = first
-  return isInteger(number) && isString(url) && isString(headRefOid)
+  const { number, url, headRefOid, isCrossRepository } = first
+  return isInteger(number) && isString(url) && isString(headRefOid) && isCrossRepository === false
     ? { number, url, head: headRefOid }
     : undefined
 }

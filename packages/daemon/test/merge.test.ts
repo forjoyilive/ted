@@ -298,7 +298,7 @@ describe('Merging only what the human signed off', () => {
       { cwd },
     )
 
-  test('a commit made between the sign-off and the approval is never pushed or merged: the Task goes back to Validate, and the findings name the commit and the edited tracked file but not untracked files', async () => {
+  test('a commit made between the sign-off and the approval is never pushed or merged: the Task goes back to Validate, and the findings name the commit, the edited tracked file and the staged new file but not untracked files', async () => {
     const client = await start()
     const { task, signoff } = await toSignoff(client)
     const before = (await getTask(client, task.id)).repos[0]
@@ -309,6 +309,8 @@ describe('Merging only what the human signed off', () => {
     ).stdout.trim()
     await writeFile(path.join(worktree, 'work.txt'), 'edited\n', { flag: 'a' })
     await writeFile(path.join(worktree, 'notes.tmp'), '')
+    await writeFile(path.join(worktree, 'staged.txt'), 'staged\n')
+    await run('git', ['add', 'staged.txt'], { cwd: worktree })
 
     await approve(client, signoff)
     const back = await waitUntil(async () => {
@@ -320,6 +322,7 @@ describe('Merging only what the human signed off', () => {
     expect(back.findings).toContain('changed after the human signed it off')
     expect(back.findings).toMatch(new RegExp(`- ${late.split(' ')[0]}[0-9a-f]* late\\.txt`))
     expect(back.findings).toContain('- work.txt')
+    expect(back.findings).toContain('- staged.txt')
     expect(back.findings).not.toContain('notes.tmp')
     expect(await merges()).toEqual([])
     expect((await getTask(client, task.id)).repos[0]?.pushed).toBeUndefined()
@@ -381,6 +384,9 @@ describe('Merging only what the human signed off', () => {
     })
     const calls = await ghCalls()
     expect(calls.filter((c) => c.args[0] === 'pr' && c.args[1] === 'create')).toEqual([])
+    const lists = calls.filter((c) => c.args[0] === 'pr' && c.args[1] === 'list')
+    expect(lists.length).toBeGreaterThan(0)
+    expect(lists.every((c) => c.args.join(' ').includes('--base main'))).toBe(true)
     expect(await merges()).toEqual([])
   }, 90_000)
 })

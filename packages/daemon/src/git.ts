@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -788,6 +788,19 @@ export function workingChanges(
   return inWorkingScratch(worktree, base, read, { untracked: options.untracked ?? true })
 }
 
+async function copyWorktreeIndex(worktree: string, to: string): Promise<void> {
+  const index = await git(
+    worktree,
+    ...noHooks,
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'index',
+  )
+  if (!(await lstat(index)).isFile()) throw new GitError(`${index} isn’t a regular file`)
+  await copyFile(index, to)
+}
+
 async function inWorkingScratch<T>(
   worktree: string,
   base: string,
@@ -828,9 +841,13 @@ async function inWorkingScratch<T>(
     await run(['init', '--bare', '--quiet', gitDir])
     await writeFile(path.join(gitDir, 'objects', 'info', 'alternates'), `${objects}\n`)
     const writeTree = async () => {
-      await run(['read-tree', head])
-      const add = options.untracked ? '--all' : '--update'
-      await run(['-c', 'core.bare=false', 'add', add, '--', '.'], worktree)
+      if (options.untracked) {
+        await run(['read-tree', head])
+        await run(['-c', 'core.bare=false', 'add', '--all', '--', '.'], worktree)
+      } else {
+        await copyWorktreeIndex(worktree, path.join(scratch, 'index'))
+        await run(['-c', 'core.bare=false', 'add', '--update', '--', '.'], worktree)
+      }
       return (await run(['write-tree'])).trim()
     }
     const [tree, mergeBase] = await together([

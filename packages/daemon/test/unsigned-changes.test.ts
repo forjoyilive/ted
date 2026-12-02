@@ -25,14 +25,27 @@ test('with nothing to list, the findings say why there is nothing', () => {
     'Ted has no record of the commit the sign-off was asked for.',
   )
   expect(unsignedChangesText({ signedOff: 'feedface00', commits: [], files: [] })).toContain(
-    'at feedface again',
+    'Ted found no commits after the signed-off feedface',
   )
 })
 
-test('a listed pull request needs a number, a URL and a head commit', () => {
-  expect(
-    listedPullRequest([{ number: 7, url: 'https://github.com/a/b/pull/7', headRefOid: 'abc' }]),
-  ).toEqual({ number: 7, url: 'https://github.com/a/b/pull/7', head: 'abc' })
+test('a credential in a long entry is redacted before the entry is cut to length', () => {
+  const subject = `abc1234 ${'x'.repeat(260)} https://bob:${'p'.repeat(30)}@example.com/r.git`
+  const text = unsignedChangesText({ signedOff: '0123456789', commits: [subject], files: [] })
+
+  expect(text).not.toContain('pppppppppp')
+  expect(text).toContain('https://[redacted]@')
+})
+
+test('a listed pull request needs a number, a URL and a head commit, and must come from the same repository', () => {
+  const pr = { number: 7, url: 'https://github.com/a/b/pull/7', headRefOid: 'abc' }
+  expect(listedPullRequest([{ ...pr, isCrossRepository: false }])).toEqual({
+    number: 7,
+    url: 'https://github.com/a/b/pull/7',
+    head: 'abc',
+  })
+  expect(listedPullRequest([{ ...pr, isCrossRepository: true }])).toBeUndefined()
+  expect(listedPullRequest([pr])).toBeUndefined()
   expect(listedPullRequest([{ number: 7, url: 'https://github.com/a/b/pull/7' }])).toBeUndefined()
   expect(listedPullRequest([])).toBeUndefined()
   expect(listedPullRequest(undefined)).toBeUndefined()
