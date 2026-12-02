@@ -35,32 +35,16 @@ import type { Shells } from './shells.ts'
 import type { SideChats } from './side-chats/side-chats.ts'
 import type { Storage } from './storage.ts'
 import {
-  blankReplacedTextInWorker,
-  checkStoreInWorker,
-  compactOutputEventsInWorker,
-  dropSupersededOutputInWorker,
-  eventCountInWorker,
-  hasOutputToCompactInWorker,
-  replacedTextCountInWorker,
-  supersededOutputCountInWorker,
-  trimChangesetsInWorker,
-} from './store/closed-store.ts'
+  freshMarks,
+  prepareStore,
+  rebuiltStateNeedsTrim,
+  trimStateChangesets,
+} from './store/before-open.ts'
 import type { CompactOptions } from './store/compact.ts'
 import type { DropOptions } from './store/drop-output.ts'
-import {
-  markOutputCompaction,
-  markOutputDrop,
-  markReplacedText,
-  readOutputCompaction,
-  readOutputDrop,
-  readReplacedText,
-  readStoreMeta,
-  removeStaleStateFiles,
-  storeFileSizes,
-  writeStoreMeta,
-} from './store/files.ts'
+import { readStoreMeta, removeStaleStateFiles, writeStoreMeta } from './store/files.ts'
 import { openStore, type TedStore } from './store/index.ts'
-import { type TrimOptions, trimChangesetsAtBytes } from './store/trim-changesets.ts'
+import type { TrimOptions } from './store/trim-changesets.ts'
 import type { ArchiveCleanup } from './tasks/archive-expiry.ts'
 import type { Tasks } from './tasks/tasks.ts'
 import { plural } from './text.ts'
@@ -199,8 +183,29 @@ export function createData(options: DataOptions): Data {
 
   async function openData({ backUp }: { backUp: boolean }): Promise<void> {
     const meta = await readStoreMeta(paths.store)
-    const check = await checkStoreInWorker(paths.store)
-    if (check.kind === 'newer') {
+    const showProgress = (next: { done: number; total: number }, startedAt: number) => {
+      const at = Date.now()
+      if (next.done === next.total || at - lastProgressAt >= (options.progressEveryMs ?? 100)) {
+        lastProgressAt = at
+        setStatus(updating(next, startedAt))
+      }
+    }
+    const prepared = await prepareStore(paths.store, {
+      version,
+      now,
+      ...(backUp && {
+        backUp: {
+          alreadyTaken: () => alreadyBackedUp(meta?.lastOpenedBy),
+          take: () => backups.takePreUpdate(meta?.lastOpenedBy).then(() => undefined),
+        },
+      }),
+      onStep: (next, startedAt) => setStatus(updating(next, startedAt)),
+      onProgress: showProgress,
+      ...(options.compaction && { compaction: options.compaction }),
+      ...(options.outputDrop && { outputDrop: options.outputDrop }),
+      ...(options.changesetTrim && { changesetTrim: options.changesetTrim }),
+    })
+    if (prepared.kind === 'newer') {
       const restore = await backups.newestPreUpdate(version).catch(() => undefined)
       setStatus({
         state: 'needs-newer',
@@ -210,75 +215,17 @@ export function createData(options: DataOptions): Data {
         dataDir: displayPath(paths.home),
         ...(restore && { restore }),
       })
-      console.error(`the store has events this Ted doesn't know: ${check.unknownEvents.join(', ')}`)
+      console.error(
+        `the store has events this Ted doesn't know: ${prepared.unknownEvents.join(', ')}`,
+      )
       return
     }
-
-    const rebuilding = check.kind === 'rebuild'
-    let progress = { done: 0, total: rebuilding ? check.events : 0 }
-    let backedUp = false
-    if (rebuilding) {
-      if (backUp && !(await alreadyBackedUp(meta?.lastOpenedBy))) {
-        try {
-          await backups.takePreUpdate(meta?.lastOpenedBy)
-          backedUp = true
-        } catch (error) {
-          setStatus(
-            await failedStatus(
-              `Couldn’t copy the data before updating: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          )
-          return
-        }
-      }
+    if (prepared.kind === 'backup-failed') {
+      setStatus(await failedStatus(`Couldn’t copy the data before updating: ${prepared.reason}`))
+      return
     }
-    if (backUp && check.kind !== 'empty') {
-      backedUp = await compactOutput(meta?.lastOpenedBy, backedUp).catch((error: unknown) => {
-        console.error(redactSecrets(`checking the event log for old Run output failed: ${error}`))
-        return backedUp
-      })
-      backedUp = await blankReplaced(meta?.lastOpenedBy, backedUp).catch((error: unknown) => {
-        console.error(redactSecrets(`checking the event log for replaced text failed: ${error}`))
-        return backedUp
-      })
-    }
-    const startedAt = Date.now()
-    if (rebuilding) setStatus(updating(progress, startedAt))
-    const dropOnce = backUp && check.kind === 'current' && (await owesOutputDrop())
-    if (dropOnce)
-      setStatus(updating({ done: 0, total: await eventCountInWorker(paths.store) }, startedAt))
-    let rebuilds = rebuilding
-    if ((rebuilding || dropOnce) && backUp) {
-      const dropped = await dropSupersededOutputInWorker(paths.store, {
-        ...options.outputDrop,
-        ...(!backedUp && { backUp: () => backups.takePreUpdate(meta?.lastOpenedBy) }),
-      })
-      const at = now().toISOString()
-      if (dropped.kind === 'failed') {
-        const reason = redactSecrets(dropped.reason)
-        console.error(
-          `dropping replaced Run output events failed, so the event log stays as it is: ${reason}`,
-        )
-        await markOutputDrop(paths.store, { state: 'failed', by: version, at, reason })
-      } else {
-        await markOutputDrop(paths.store, {
-          state: 'done',
-          by: version,
-          at,
-          dropped: dropped.kind === 'dropped' ? dropped.dropped : 0,
-        })
-      }
-      if (dropped.kind === 'dropped') {
-        rebuilds = true
-        console.log(
-          `dropped ${plural(dropped.dropped, 'replaced Run output event')} from the event log: ${plural(dropped.events, 'event')} left, ${dropped.bytesBefore} bytes before, ${dropped.bytesAfter} after`,
-        )
-        progress = { done: 0, total: dropped.events }
-        setStatus(updating(progress, startedAt))
-      }
-    }
-
-    if (check.kind === 'current' && !rebuilds) await trimStateChangesets()
+    const { check, rebuilds, startedAt } = prepared
+    let { progress } = prepared
 
     let store: TedStore
     try {
@@ -286,16 +233,12 @@ export function createData(options: DataOptions): Data {
         directory: paths.store,
         onProgress: (next) => {
           progress = next
-          const at = Date.now()
-          if (next.done === next.total || at - lastProgressAt >= (options.progressEveryMs ?? 100)) {
-            lastProgressAt = at
-            setStatus(updating(next, startedAt))
-          }
+          showProgress(next, startedAt)
         },
       })
-      if (rebuilds && (await rebuiltStateIsLarge())) {
+      if (rebuilds && (await rebuiltStateNeedsTrim(paths.store, options.changesetTrim))) {
         await store.close()
-        await trimStateChangesets()
+        await trimStateChangesets(paths.store, options.changesetTrim)
         store = await openStore({ directory: paths.store })
       }
     } catch (error) {
@@ -312,11 +255,7 @@ export function createData(options: DataOptions): Data {
     await writeStoreMeta(paths.store, {
       lastOpenedBy: version,
       lastOpenedAt: now().toISOString(),
-      ...(check.kind === 'empty' && {
-        outputCompaction: { state: 'done', by: version, at: now().toISOString(), rewritten: 0 },
-        outputDrop: { state: 'done', by: version, at: now().toISOString(), dropped: 0 },
-        replacedText: { state: 'done', by: version, at: now().toISOString(), blanked: 0 },
-      }),
+      ...(check === 'empty' && freshMarks(version, now().toISOString())),
     })
     if (rebuilds) await removeStaleStateFiles(paths.store)
     const started = await options.startServices(store, emit)
@@ -332,147 +271,6 @@ export function createData(options: DataOptions): Data {
     }
     setStatus({ state: 'ready' })
     await takeDaily()
-  }
-
-  // Once per home, a store that needs no rebuild still gets its replaced Run output
-  // events dropped, which makes it rebuild.
-  async function owesOutputDrop(): Promise<boolean> {
-    const mark = await readOutputDrop(paths.store)
-    if (mark && (mark.state === 'done' || mark.by === version)) return false
-    let count: number
-    try {
-      count = await supersededOutputCountInWorker(paths.store)
-    } catch (error) {
-      console.error(redactSecrets(`counting replaced Run output events failed: ${error}`))
-      return false
-    }
-    if (count >= (options.outputDrop?.atLeast ?? 1000)) return true
-    await markOutputDrop(paths.store, {
-      state: 'done',
-      by: version,
-      at: now().toISOString(),
-      dropped: 0,
-    })
-    return false
-  }
-
-  // A rebuild writes a changeset row for every event, and LiveStore keeps the state
-  // database in memory, so the store is closed, trimmed and opened again before services start.
-  async function rebuiltStateIsLarge(): Promise<boolean> {
-    const { stateBytes } = await storeFileSizes(paths.store)
-    return stateBytes >= (options.changesetTrim?.atLeastBytes ?? trimChangesetsAtBytes)
-  }
-
-  async function trimStateChangesets(): Promise<void> {
-    const trim = await trimChangesetsInWorker(paths.store, options.changesetTrim)
-    if (trim.kind === 'failed') {
-      console.error(
-        redactSecrets(
-          `emptying LiveStore’s changeset table failed, so the state stays as it is: ${trim.reason}`,
-        ),
-      )
-    } else if (trim.kind === 'trimmed') {
-      console.log(
-        `emptied LiveStore’s changeset table: ${plural(trim.rows, 'row')} (${trim.tableBytes} bytes) deleted, state database ${trim.bytesBefore} bytes before, ${trim.bytesAfter} after, in ${trim.ms} ms`,
-      )
-    }
-  }
-
-  async function compactOutput(dataFrom: string | undefined, backedUp: boolean): Promise<boolean> {
-    const marker = await readOutputCompaction(paths.store)
-    if (marker && (marker.state === 'done' || marker.by === version)) return backedUp
-    const at = () => now().toISOString()
-    if (!(await hasOutputToCompactInWorker(paths.store))) {
-      await markOutputCompaction(paths.store, {
-        state: 'done',
-        by: version,
-        at: at(),
-        rewritten: 0,
-      })
-      return backedUp
-    }
-    const startedAt = Date.now()
-    setStatus(updating({ done: 0, total: await eventCountInWorker(paths.store) }, startedAt))
-    if (!(await backUpOnce(dataFrom, backedUp))) return false
-    const result = await compactOutputEventsInWorker(paths.store, {
-      ...options.compaction,
-      onProgress: (next) => {
-        const at = Date.now()
-        if (next.done === next.total || at - lastProgressAt >= (options.progressEveryMs ?? 100)) {
-          lastProgressAt = at
-          setStatus(updating(next, startedAt))
-        }
-      },
-    })
-    if (result.kind === 'failed') {
-      const reason = redactSecrets(result.reason)
-      console.error(`compacting the event log failed, so it stays as it is: ${reason}`)
-      await markOutputCompaction(paths.store, { state: 'failed', by: version, at: at(), reason })
-      return true
-    }
-    const { rewritten, bytesBefore, bytesAfter } = result
-    console.log(
-      `compacted the event log: ${plural(rewritten, 'old Run output event')} rewritten, ${bytesBefore} bytes before, ${bytesAfter} after`,
-    )
-    await markOutputCompaction(paths.store, {
-      state: 'done',
-      by: version,
-      at: at(),
-      rewritten,
-      bytesBefore,
-      bytesAfter,
-    })
-    return true
-  }
-
-  async function backUpOnce(dataFrom: string | undefined, backedUp: boolean): Promise<boolean> {
-    if (backedUp) return true
-    try {
-      await backups.takePreUpdate(dataFrom)
-      return true
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      console.error(
-        redactSecrets(`couldn’t copy the data, so the event log stays as it is: ${reason}`),
-      )
-      return false
-    }
-  }
-
-  // Once per home, blank the text of old events a later event replaces.
-  async function blankReplaced(dataFrom: string | undefined, backedUp: boolean): Promise<boolean> {
-    const mark = await readReplacedText(paths.store)
-    if (mark && (mark.state === 'done' || mark.by === version)) return backedUp
-    const at = () => now().toISOString()
-    if ((await replacedTextCountInWorker(paths.store)) === 0) {
-      await markReplacedText(paths.store, { state: 'done', by: version, at: at(), blanked: 0 })
-      return backedUp
-    }
-    const startedAt = Date.now()
-    setStatus(updating({ done: 0, total: await eventCountInWorker(paths.store) }, startedAt))
-    if (!(await backUpOnce(dataFrom, backedUp))) return false
-    const result = await blankReplacedTextInWorker(paths.store)
-    if (result.kind === 'failed') {
-      const reason = redactSecrets(result.reason)
-      console.error(
-        `blanking replaced text in the event log failed, so it stays as it is: ${reason}`,
-      )
-      await markReplacedText(paths.store, { state: 'failed', by: version, at: at(), reason })
-      return true
-    }
-    const { blanked, bytesBefore, bytesAfter } = result
-    console.log(
-      `blanked replaced text in ${plural(blanked, 'old event')}: ${bytesBefore} bytes before, ${bytesAfter} after, in ${Date.now() - startedAt} ms`,
-    )
-    await markReplacedText(paths.store, {
-      state: 'done',
-      by: version,
-      at: at(),
-      blanked,
-      bytesBefore,
-      bytesAfter,
-    })
-    return true
   }
 
   async function alreadyBackedUp(dataFrom: string | undefined): Promise<boolean> {
