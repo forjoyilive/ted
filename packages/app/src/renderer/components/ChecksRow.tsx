@@ -50,11 +50,12 @@ export function instructionDetail(check: CheckResult, accepted: boolean): string
         : check.noReport !== undefined
           ? `no report: ${check.noReport}`
           : checkDetail(check)
+  const retried = check.retried === undefined ? undefined : 'no verdict, retried once'
   const took =
     check.durationMs !== undefined && check.notRerun !== true
       ? duration(check.durationMs)
       : undefined
-  return [kind, state, took].filter((part) => part !== undefined).join(' · ')
+  return [kind, retried, state, took].filter((part) => part !== undefined).join(' · ')
 }
 
 const tone = (check: CheckResult) =>

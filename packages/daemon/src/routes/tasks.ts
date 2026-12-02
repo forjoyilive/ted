@@ -842,6 +842,13 @@ export const taskRoutes: Route[] = [
   },
   {
     method: 'GET',
+    path: /^\/check-runs\/([^/]+)\/checks\/(\d+)\/first-output$/,
+    async handle({ params: [id = '', position = ''] }, { tasks }) {
+      return [200, await tasks.checkOutput(id, Number(position), 'first')]
+    },
+  },
+  {
+    method: 'GET',
     path: /^\/tasks\/([^/]+)\/check-runs$/,
     async handle({ params: [ref = ''] }, { store }) {
       const task = store.getTask(ref)

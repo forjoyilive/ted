@@ -77,6 +77,35 @@ test('Check output opens the failed output and tabs switch to another Check', as
   expect(close).toHaveBeenCalledOnce()
 })
 
+test('a retried instruction Check’s report switches between the retry and the first run', async () => {
+  const retried: CheckRun = {
+    ...run,
+    checks: [
+      {
+        name: 'Flaky',
+        instruction: 'Check flakes.',
+        timeout: '20m',
+        state: 'passed',
+        retried: 'it ended without a result line',
+      },
+    ],
+  }
+  const api = bridge({
+    listFailures: () => [],
+    checkOutput: (_id, _position, attempt) => ({
+      text: attempt === 'first' ? 'I looked around.' : 'Fine.\nResult: pass',
+      log: attempt === 'first' ? '/test/1.first.log' : '/test/1.log',
+    }),
+  })
+  render(<CheckOutputDialog checkRun={retried} position={0} onClose={vi.fn()} />)
+  await screen.findByText(/Result: pass/)
+  expect(screen.getByRole('tab', { name: 'Retry' }).getAttribute('aria-selected')).toBe('true')
+  await user().click(screen.getByRole('tab', { name: 'First run · no verdict' }))
+  await screen.findByText('I looked around.')
+  expect(api.request).toHaveBeenCalledWith('checkOutput', 'checks-1', 0, 'first')
+  expect(screen.getByText('Full log: /test/1.first.log')).toBeTruthy()
+})
+
 const lineText = (prefix: string, count: number) =>
   Array.from({ length: count }, (_, i) => `${prefix} ${i + 1}`).join('\n')
 
@@ -260,7 +289,7 @@ test('accepted failures keep their failing glyph and explicit label', () => {
   expect(screen.getByText('· not run')).toBeTruthy()
 })
 
-test('instruction Checks show their kind, duration, report, not-rerun note and missing report', async () => {
+test('instruction Checks show their kind, duration, report, not-rerun note, missing report and automatic retry', async () => {
   const open = vi.fn()
   render(
     <ChecksRow
@@ -288,18 +317,27 @@ test('instruction Checks show their kind, duration, report, not-rerun note and m
           durationMs: 4_000,
           noReport: 'it ended without a result line',
         },
+        {
+          name: 'Flaky',
+          instruction: 'Check flakes.',
+          timeout: '20m',
+          state: 'passed',
+          durationMs: 9_000,
+          retried: 'it ended without a result line',
+        },
       ]}
       onOpen={open}
     />,
   )
   const items = screen.getAllByRole('listitem').map((item) => item.textContent)
-  expect(items.slice(0, 3)).toEqual([
+  expect(items.slice(0, 4)).toEqual([
     '✓Docs drift · instruction · may fix · 3m 02s · Report',
     '✓Copy · instruction · not rerun: the Task’s own changes are the same as when it passed',
     '✗Names · instruction · no report: it ended without a result line · 4s · Report',
+    '✓Flaky · instruction · no verdict, retried once · 9s · Report',
   ])
   const reports = screen.getAllByRole('button', { name: 'Report' })
-  expect(reports).toHaveLength(2)
+  expect(reports).toHaveLength(3)
   await user().click(reports[1] as HTMLElement)
   expect(open).toHaveBeenCalledWith(2)
 })

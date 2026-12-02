@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AgentKind,
@@ -422,6 +422,7 @@ import {
 import {
   changeKey,
   createInstructionChecks,
+  firstReportLog,
   type InstructionCheck,
   type InstructionRepo,
 } from './instruction-checks.ts'
@@ -870,7 +871,11 @@ export interface Tasks {
   runChecks(ref: string, caller: Caller, only?: string): Promise<CheckRun>
   instructionTries: InstructionTries
   checkRun(id: string, caller: Caller): Promise<CheckRunReport>
-  checkOutput(id: string, position: number): Promise<{ text: string; log: string }>
+  checkOutput(
+    id: string,
+    position: number,
+    attempt?: 'first',
+  ): Promise<{ text: string; log: string }>
   wake(factoryId?: string): void
   startSubAgent(ref: string, caller: Caller, input: StartSubAgentRequest): Promise<SubAgent>
   waitForSubAgent(runId: string, caller: Caller, timeoutMs: number): Promise<SubAgentWait>
@@ -2887,15 +2892,31 @@ export function createTasks(options: {
     try {
       const resolution = await taskWorkflow(find(task.id), { fetch: false })
       const repos: InstructionRepo[] = await checkRepos(task, resolution)
-      const outcome = await instructionChecks.run({
-        task,
-        check: input.check,
-        repos,
-        folders: repos.length > 1,
-        mayFix: input.mayFix,
-        log: input.log,
-        signal: AbortSignal.any([stopping.signal, wait.signal]),
-      })
+      const runOnce = () =>
+        instructionChecks.run({
+          task,
+          check: input.check,
+          repos,
+          folders: repos.length > 1,
+          mayFix: input.mayFix,
+          log: input.log,
+          signal: AbortSignal.any([stopping.signal, wait.signal]),
+        })
+      let outcome = await runOnce()
+      const retriedBefore =
+        store.getCheckRun(input.checkRunId)?.checks[input.position]?.retried !== undefined
+      if (outcome.kind === 'missing' && outcome.retryable && !retriedBefore) {
+        await rename(input.log, firstReportLog(input.log))
+        store.checkRetried(input.checkRunId, input.position, {
+          reason: outcome.reason,
+          durationMs: outcome.durationMs,
+        })
+        await store.persisted()
+        const first = outcome.durationMs
+        const again = await runOnce()
+        outcome =
+          again.kind === 'interrupted' ? again : { ...again, durationMs: again.durationMs + first }
+      }
       if (outcome.kind === 'finished' && outcome.state === 'passed') {
         const key = await changeKey(repos, input.check)
         if (key !== undefined) store.recordCheckChangeKey(input.checkRunId, input.position, key)
@@ -2924,18 +2945,48 @@ export function createTasks(options: {
       return await reportAnswer(
         task,
         signal,
-        question ?? (await askCheckReport(task, missing, fixing)),
+        question ?? (await askCheckReport(task, checkRunId, missing, fixing)),
       )
     } finally {
       if (instructionWaits.get(taskId) === wait) instructionWaits.delete(taskId)
     }
   }
 
+  async function retriedReports(
+    task: StoredTask,
+    checkRunId: string,
+    missing: NonNullable<CheckRunnerResult['missing']>,
+  ): Promise<Attachment[]> {
+    const save = options.saveAttachment
+    if (!save) return []
+    const log = checkLog(task, checkRunId, missing.position)
+    const reports = [
+      { file: firstReportLog(log), name: `${missing.check.name} · first report.txt` },
+      { file: log, name: `${missing.check.name} · retry report.txt` },
+    ]
+    const attachments: Attachment[] = []
+    for (const report of reports) {
+      const copy = path.join(path.dirname(log), `.attach-${randomUUID()}`)
+      try {
+        await copyFile(report.file, copy)
+        attachments.push(await save(copy, report.name, 'text/plain'))
+      } catch (error) {
+        console.error(`couldn’t attach ${task.displayId}’s check report:`, error)
+      } finally {
+        await rm(copy, { force: true })
+      }
+    }
+    return attachments
+  }
+
   async function askCheckReport(
     task: StoredTask,
+    checkRunId: string,
     missing: NonNullable<CheckRunnerResult['missing']>,
     fixing: boolean,
   ): Promise<Comment> {
+    const retried = store.getCheckRun(checkRunId)?.checks[missing.position]?.retried !== undefined
+    const attachments = retried ? await retriedReports(task, checkRunId, missing) : []
     const question = store.postComment({
       taskId: task.id,
       kind: 'question',
@@ -2943,6 +2994,11 @@ export function createTasks(options: {
       title: `An instruction check didn’t report: ${missing.check.name}`,
       body: [
         `The instruction check “${missing.check.name}” has no report: ${missing.reason}. Ted didn’t count it as passed or failed, and the Task waits in ${stageTitle(task.stage)}.`,
+        ...(retried
+          ? [
+              `Ted already ran it twice: the first run had no verdict either. ${attachments.length === 2 ? 'Both reports are attached.' : 'Both reports are in the check’s row in the Check run.'}`,
+            ]
+          : []),
         ...(fixing
           ? [
               'Its agent could fix what it found. Any commits it made stay on the branch, and any edits it didn’t commit are left in the worktree.',
@@ -2952,6 +3008,7 @@ export function createTasks(options: {
       ].join('\n\n'),
       choices: [memoryRetryChoice, memoryFailedChoice],
       purpose: { kind: 'check-report' },
+      ...(attachments.length > 0 && { attachments }),
     })
     await store.persisted()
     return question
@@ -13230,11 +13287,14 @@ export function createTasks(options: {
       }
     },
 
-    async checkOutput(id, position) {
+    async checkOutput(id, position, attempt) {
       const checkRun = store.getCheckRun(id)
       const check = checkRun?.checks[position]
       if (!checkRun || !check) throw new RequestError(404, `no check ${position} in run ${id}`)
-      const log = checkLog(find(checkRun.taskId), id, position)
+      if (attempt === 'first' && check.retried === undefined)
+        throw new RequestError(404, `check ${position} in run ${id} wasn’t retried`)
+      const latest = checkLog(find(checkRun.taskId), id, position)
+      const log = attempt === 'first' ? firstReportLog(latest) : latest
       return { text: await readOutput(log), log }
     },
 
