@@ -1,6 +1,8 @@
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import type { CheckRun, Comment, SendBack, Task } from '@ted/protocol'
 import { tedPaths } from '@ted/protocol'
+import type { JsonObject } from '@ted/protocol/parse'
 import { describe, expect, test } from 'vitest'
 import { loadRunTokens } from '../src/run-token.ts'
 import { api, commitToOrigin, waitUntil } from './helpers.ts'
@@ -40,7 +42,7 @@ test('Approve and close finishes a Task with no commits to publish', async () =>
 }, 90_000)
 
 describe('Approve and merge', () => {
-  test('with no CI, Ted merges at once, deletes the branch, removes the worktree and releases blocked Tasks', async () => {
+  test('with no CI, Ted merges at once, deletes the branch, removes the worktree and releases blocked Tasks; an untracked file in the worktree at approval doesn’t stop it', async () => {
     const client = await start()
     const { task, signoff } = await toSignoff(client)
     expect(signoff.gate).toEqual({ approveLabel: 'Approve and merge', noCi: ['widgets'] })
@@ -58,6 +60,7 @@ describe('Approve and merge', () => {
     const signedOff = (
       await run('git', ['rev-parse', 'HEAD'], { cwd: repo.worktree })
     ).stdout.trim()
+    await writeFile(path.join(repo.worktree, '.watchman-cookie-test'), '')
 
     await approve(client, signoff)
     const done = await waitForStage(client, task, 'done')
@@ -295,11 +298,28 @@ describe('Merging only what the human signed off', () => {
       { cwd },
     )
 
-  test('a commit made between the sign-off and the approval is never pushed or merged: the Task goes back to Validate', async () => {
+  test('a commit made between the sign-off and the approval is never pushed or merged: the Task goes back to Validate, and the findings name the commit, the edited tracked file and the staged new file but not untracked files', async () => {
     const client = await start()
     const { task, signoff } = await toSignoff(client)
     const before = (await getTask(client, task.id)).repos[0]
-    await commitIn(before?.worktree ?? '', 'late.txt')
+    const worktree = before?.worktree ?? ''
+    await commitIn(worktree, 'late.txt')
+    const late = (
+      await run('git', ['log', '-1', '--format=%h late.txt'], { cwd: worktree })
+    ).stdout.trim()
+    await writeFile(path.join(worktree, 'work.txt'), 'edited\n', { flag: 'a' })
+    await writeFile(path.join(worktree, 'notes.tmp'), '')
+    await writeFile(path.join(worktree, 'staged.txt'), 'staged\n')
+    await run('git', ['add', 'staged.txt'], { cwd: worktree })
+    await run('git', ['update-index', '--assume-unchanged', 'work.txt'], { cwd: worktree })
+    await writeFile(path.join(worktree, 'gone.txt'), 'staged then deleted\n')
+    await run('git', ['add', 'gone.txt'], { cwd: worktree })
+    await rm(path.join(worktree, 'gone.txt'))
+    const ignore = path.join(worktree, '.gitignore')
+    const committedIgnore = await readFile(ignore, 'utf8')
+    await writeFile(ignore, 'staged edit\n', { flag: 'a' })
+    await run('git', ['add', '.gitignore'], { cwd: worktree })
+    await writeFile(ignore, committedIgnore)
 
     await approve(client, signoff)
     const back = await waitUntil(async () => {
@@ -309,16 +329,93 @@ describe('Merging only what the human signed off', () => {
 
     expect(back).toMatchObject({ to: 'validate' })
     expect(back.findings).toContain('changed after the human signed it off')
+    expect(back.findings).toMatch(new RegExp(`- ${late.split(' ')[0]}[0-9a-f]* late\\.txt`))
+    expect(back.findings).toContain('- work.txt')
+    expect(back.findings).toContain('- staged.txt')
+    expect(back.findings).toContain('- gone.txt')
+    expect(back.findings).toContain('- .gitignore')
+    expect(back.findings).not.toContain('notes.tmp')
     expect(await merges()).toEqual([])
     expect((await getTask(client, task.id)).repos[0]?.pushed).toBeUndefined()
     expect(await originBranches()).not.toContain(before?.branch ?? 'ted/')
   }, 90_000)
+
+  const pushByHand = async (worktree: string, branch: string) =>
+    run('git', ['push', '-q', ctx.origin, `HEAD:refs/heads/${branch}`], { cwd: worktree })
+
+  const setExisting = async (existing: { state: 'open' | 'merged'; head?: string }) => {
+    const state = JSON.parse(await readFile(ctx.ghState, 'utf8')) as { pr?: JsonObject }
+    state.pr = { ...state.pr, existing }
+    await writeFile(ctx.ghState, JSON.stringify(state))
+  }
+
+  test('a pull request opened by hand for the branch is adopted only while its head is the signed-off commit', async () => {
+    const client = await start()
+    const { task, signoff } = await toSignoff(client)
+    const repo = (await getTask(client, task.id)).repos[0]
+    if (!repo) throw new Error('no repo')
+    const signedOff = (
+      await run('git', ['rev-parse', 'HEAD'], { cwd: repo.worktree })
+    ).stdout.trim()
+    await pushByHand(repo.worktree, repo.branch)
+    await setExisting({ state: 'open', head: '0'.repeat(40) })
+
+    await approve(client, signoff)
+    const refused = await waitUntil(async () => {
+      const failed = (await getTask(client, task.id)).repos[0]?.pushFailed
+      return failed?.message.includes('didn’t adopt') ? failed : undefined
+    }, 'Ted to refuse the pull request at another commit')
+    expect(refused.message).toContain('acme/widgets#7')
+    expect(await merges()).toEqual([])
+
+    await setExisting({ state: 'open' })
+    const done = await waitForStage(client, task, 'done')
+    expect(await merges()).toEqual([
+      ['pr', 'merge', '7', '--repo', 'acme/widgets', '--squash', '--match-head-commit', signedOff],
+    ])
+    expect(done.repos[0]?.pullRequest).toMatchObject({ number: 7, state: 'merged' })
+  }, 90_000)
+
+  test('a pull request merged by hand at the signed-off commit finishes the Task without a new push or pull request', async () => {
+    const client = await start()
+    const { task, signoff } = await toSignoff(client)
+    const repo = (await getTask(client, task.id)).repos[0]
+    if (!repo) throw new Error('no repo')
+    const signedOff = (
+      await run('git', ['rev-parse', 'HEAD'], { cwd: repo.worktree })
+    ).stdout.trim()
+    await pushByHand(repo.worktree, repo.branch)
+    await setExisting({ state: 'merged' })
+    await setGh({ merged: true })
+
+    await approve(client, signoff)
+    const done = await waitForStage(client, task, 'done')
+
+    expect(done.repos[0]?.pullRequest).toMatchObject({
+      number: 7,
+      state: 'merged',
+      merged: { noCi: false },
+    })
+    const calls = await ghCalls()
+    expect(calls.filter((c) => c.args[0] === 'pr' && c.args[1] === 'create')).toEqual([])
+    const lists = calls.filter((c) => c.args[0] === 'pr' && c.args[1] === 'list')
+    expect(lists.length).toBeGreaterThan(0)
+    expect(lists.every((c) => c.args.join(' ').includes('--base main'))).toBe(true)
+    const mergedLists = lists.filter((c) => c.args.join(' ').includes('--state merged'))
+    expect(mergedLists.length).toBeGreaterThan(0)
+    expect(mergedLists.every((c) => c.args.join(' ').includes(`--search ${signedOff}`))).toBe(true)
+    expect(await merges()).toEqual([])
+  }, 90_000)
 })
 
 describe('Request changes at Review', () => {
-  test('the Task Lead sends the Task back to Work, and it returns through Validate with a new sign-off', async () => {
+  test('the Task Lead sends the Task back to Work, it returns through Validate with a new sign-off, and Ted merges the commit of that latest sign-off', async () => {
     const client = await start()
     const { task, signoff } = await toSignoff(client)
+    const worktree = (await getTask(client, task.id)).repos[0]?.worktree ?? ''
+    const head = async () =>
+      (await run('git', ['rev-parse', 'HEAD'], { cwd: worktree })).stdout.trim()
+    const first = await head()
 
     await client.ok('POST', `/comments/${signoff.id}/answer`, {
       action: 'request-changes',
@@ -337,5 +434,14 @@ describe('Request changes at Review', () => {
       await client.ok<{ stage: string }[]>('GET', `/tasks/${task.id}/stage-entries`)
     ).map((e) => e.stage)
     expect(stages.slice(-4)).toEqual(['review', 'work', 'validate', 'review'])
+
+    const latest = await head()
+    expect(latest).not.toBe(first)
+    if (!second) throw new Error('no second sign-off')
+    await approve(client, second)
+    await waitForStage(client, task, 'done')
+    expect(await merges()).toEqual([
+      ['pr', 'merge', '7', '--repo', 'acme/widgets', '--squash', '--match-head-commit', latest],
+    ])
   }, 90_000)
 })

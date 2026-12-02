@@ -235,7 +235,9 @@ export function createSignOffs(port: SignOffPort) {
   ): Promise<string | undefined> {
     const requestedCommit = store.gateRequestCommit(task.id, comment.id, repo.name)
     if (requestedCommit === undefined) return undefined
-    const changes = await git.workingChanges(repo.worktree, `origin/${base}`)
+    const changes = await git.workingChanges(repo.worktree, `origin/${base}`, {
+      untracked: false,
+    })
     const same = changes.head === requestedCommit && !changes.files.some((f) => f.uncommitted)
     return same ? changes.head : undefined
   }
