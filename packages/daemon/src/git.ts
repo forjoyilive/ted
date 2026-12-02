@@ -860,8 +860,7 @@ async function inWorkingScratch<T>(
           if (await lstat(path.join(worktree, file)).catch(() => undefined)) staged.push(file)
         }
         if (staged.length > 0) {
-          const pathspecs = staged.map((f) => `:(literal)${f}`)
-          await run(['-c', 'core.bare=false', 'add', '--force', '--', ...pathspecs], worktree)
+          await run(['-c', 'core.bare=false', 'add', '--force', '--', ...staged], worktree)
         }
       }
       return (await run(['write-tree'])).trim()
