@@ -38,6 +38,7 @@ function runInWorker(job: JsonObject, hooks: Hooks = {}): Promise<JsonObject> {
       finish()
     }
     const running = new Set<Promise<void>>()
+    let progressError: Error | undefined
     // A hook such as the backup may still be copying the store when the worker dies, so
     // the job fails only once every running hook has finished.
     const fail = (error: Error) =>
@@ -63,19 +64,22 @@ function runInWorker(job: JsonObject, hooks: Hooks = {}): Promise<JsonObject> {
       }
       if (isObject(message.progress)) {
         const { done, total } = message.progress
-        if (!isInteger(done) || !isInteger(total)) return
+        if (progressError || !isInteger(done) || !isInteger(total)) return
         try {
           hooks.onProgress?.({ done, total })
         } catch (error) {
-          void worker.terminate()
-          fail(error instanceof Error ? error : new Error(String(error)))
+          progressError = error instanceof Error ? error : new Error(String(error))
         }
         return
       }
       if (isString(message.call) && isInteger(message.id)) {
         const { id } = message
         const { backUp } = hooks
-        if (message.call === 'backUp' && backUp) {
+        if (message.call === 'progressSettled') {
+          answer(id, async () => {
+            if (progressError) throw progressError
+          })
+        } else if (message.call === 'backUp' && backUp) {
           answer(id, async () => {
             await backUp()
           })

@@ -71,6 +71,14 @@ test('a progress listener that throws fails the compaction instead of escaping, 
       db.close()
     }
   }
+  const db = new DatabaseSync(`${await eventlogFile(dir)}`)
+  db.exec(`INSERT INTO eventlog
+    SELECT seqNumGlobal + 1, 0, 0, seqNumGlobal, 0, 0, 'v2.RunOutputRead',
+      '{"runId":"r","toOffset":10,"entries":[{"offset":0,"line":"old output","at":"2026-11-01T00:00:00.000Z"}]}',
+      clientId, sessionId, schemaHash, syncMetadataJson
+    FROM eventlog ORDER BY seqNumGlobal DESC LIMIT 1`)
+  db.close()
+  expect(await hasOutputToCompactInWorker(dir)).toBe(true)
   const before = await rows()
   const compaction = await compactOutputEventsInWorker(dir, {
     onProgress: () => {

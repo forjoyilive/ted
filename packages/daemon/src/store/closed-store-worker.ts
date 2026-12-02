@@ -28,9 +28,10 @@ function callMain(hook: string, copy?: string): Promise<void> {
   })
 }
 
-const beforeVerify = hooks.has('beforeVerify')
-  ? { beforeVerify: (copy: string) => callMain('beforeVerify', copy) }
-  : {}
+const verifyHook = hooks.has('beforeVerify')
+  ? (copy: string) => callMain('beforeVerify', copy)
+  : undefined
+const beforeVerify = verifyHook ? { beforeVerify: verifyHook } : {}
 
 async function run() {
   const name = read.string(job, 'job')
@@ -49,8 +50,13 @@ async function run() {
   if (name === 'compact') {
     const { compactOutputEvents } = await import('./compact.ts')
     return compactOutputEvents(directory, {
-      ...beforeVerify,
       onProgress: (progress) => parentPort?.postMessage({ progress }),
+      // The copy may replace the log only once the daemon's thread has handled every
+      // progress message without an error.
+      beforeVerify: async (copy) => {
+        await callMain('progressSettled')
+        await verifyHook?.(copy)
+      },
     })
   }
   if (name === 'replaced-text-count') {
