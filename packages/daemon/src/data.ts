@@ -34,16 +34,20 @@ import type { RunManager } from './runs/run-manager.ts'
 import type { Shells } from './shells.ts'
 import type { SideChats } from './side-chats/side-chats.ts'
 import type { Storage } from './storage.ts'
-import { blankReplacedText, replacedTextCount } from './store/blank-replaced.ts'
-import { checkStoreInWorker, trimChangesetsInWorker } from './store/closed-store.ts'
-import { type CompactOptions, compactOutputEvents, hasOutputToCompact } from './store/compact.ts'
 import {
-  type DropOptions,
-  dropSupersededOutput,
-  supersededOutputCount,
-} from './store/drop-output.ts'
+  blankReplacedTextInWorker,
+  checkStoreInWorker,
+  compactOutputEventsInWorker,
+  dropSupersededOutputInWorker,
+  eventCountInWorker,
+  hasOutputToCompactInWorker,
+  replacedTextCountInWorker,
+  supersededOutputCountInWorker,
+  trimChangesetsInWorker,
+} from './store/closed-store.ts'
+import type { CompactOptions } from './store/compact.ts'
+import type { DropOptions } from './store/drop-output.ts'
 import {
-  eventCount,
   markOutputCompaction,
   markOutputDrop,
   markReplacedText,
@@ -241,10 +245,11 @@ export function createData(options: DataOptions): Data {
     const startedAt = Date.now()
     if (rebuilding) setStatus(updating(progress, startedAt))
     const dropOnce = backUp && check.kind === 'current' && (await owesOutputDrop())
-    if (dropOnce) setStatus(updating({ done: 0, total: await eventCount(paths.store) }, startedAt))
+    if (dropOnce)
+      setStatus(updating({ done: 0, total: await eventCountInWorker(paths.store) }, startedAt))
     let rebuilds = rebuilding
     if ((rebuilding || dropOnce) && backUp) {
-      const dropped = await dropSupersededOutput(paths.store, {
+      const dropped = await dropSupersededOutputInWorker(paths.store, {
         ...options.outputDrop,
         ...(!backedUp && { backUp: () => backups.takePreUpdate(meta?.lastOpenedBy) }),
       })
@@ -334,7 +339,13 @@ export function createData(options: DataOptions): Data {
   async function owesOutputDrop(): Promise<boolean> {
     const mark = await readOutputDrop(paths.store)
     if (mark && (mark.state === 'done' || mark.by === version)) return false
-    const count = await supersededOutputCount(paths.store).catch(() => 0)
+    let count: number
+    try {
+      count = await supersededOutputCountInWorker(paths.store)
+    } catch (error) {
+      console.error(redactSecrets(`counting replaced Run output events failed: ${error}`))
+      return false
+    }
     if (count >= (options.outputDrop?.atLeast ?? 1000)) return true
     await markOutputDrop(paths.store, {
       state: 'done',
@@ -371,7 +382,7 @@ export function createData(options: DataOptions): Data {
     const marker = await readOutputCompaction(paths.store)
     if (marker && (marker.state === 'done' || marker.by === version)) return backedUp
     const at = () => now().toISOString()
-    if (!(await hasOutputToCompact(paths.store))) {
+    if (!(await hasOutputToCompactInWorker(paths.store))) {
       await markOutputCompaction(paths.store, {
         state: 'done',
         by: version,
@@ -381,9 +392,9 @@ export function createData(options: DataOptions): Data {
       return backedUp
     }
     const startedAt = Date.now()
-    setStatus(updating({ done: 0, total: await eventCount(paths.store) }, startedAt))
+    setStatus(updating({ done: 0, total: await eventCountInWorker(paths.store) }, startedAt))
     if (!(await backUpOnce(dataFrom, backedUp))) return false
-    const result = await compactOutputEvents(paths.store, {
+    const result = await compactOutputEventsInWorker(paths.store, {
       ...options.compaction,
       onProgress: (next) => {
         const at = Date.now()
@@ -433,14 +444,14 @@ export function createData(options: DataOptions): Data {
     const mark = await readReplacedText(paths.store)
     if (mark && (mark.state === 'done' || mark.by === version)) return backedUp
     const at = () => now().toISOString()
-    if ((await replacedTextCount(paths.store)) === 0) {
+    if ((await replacedTextCountInWorker(paths.store)) === 0) {
       await markReplacedText(paths.store, { state: 'done', by: version, at: at(), blanked: 0 })
       return backedUp
     }
     const startedAt = Date.now()
-    setStatus(updating({ done: 0, total: await eventCount(paths.store) }, startedAt))
+    setStatus(updating({ done: 0, total: await eventCountInWorker(paths.store) }, startedAt))
     if (!(await backUpOnce(dataFrom, backedUp))) return false
-    const result = await blankReplacedText(paths.store)
+    const result = await blankReplacedTextInWorker(paths.store)
     if (result.kind === 'failed') {
       const reason = redactSecrets(result.reason)
       console.error(
