@@ -1,5 +1,15 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -318,6 +328,11 @@ describe('Remove Factory', () => {
       sharedClones: ['acme/api'],
     })
 
+    const linkedCache = path.join(scratch, 'linked-cache')
+    await mkdir(path.join(linkedCache, factory.id), { recursive: true })
+    await writeFile(path.join(linkedCache, factory.id, 'keep'), 'kept')
+    await symlink(linkedCache, path.join(home, 'factory-cache'))
+
     await mkdir(path.dirname(torn()), { recursive: true })
     const teardownLog = await open(torn(), 'w+')
     try {
@@ -336,6 +351,7 @@ describe('Remove Factory', () => {
     expect(await exists(path.join(home, 'repos', 'acme', 'widgets'))).toBe(false)
     expect(await exists(path.join(home, 'repos', 'acme', 'api', '.git'))).toBe(true)
     expect(await exists(localFolder)).toBe(true)
+    expect(await readFile(path.join(linkedCache, factory.id, 'keep'), 'utf8')).toBe('kept')
     if (Number.isInteger(agentPid) && agentPid > 0) await waitForExit(agentPid)
     expect(Number.isInteger(agentPid) && agentPid > 0 && isAlive(agentPid)).toBe(false)
     const banners = await client.ok<Banner[]>('GET', '/banners')

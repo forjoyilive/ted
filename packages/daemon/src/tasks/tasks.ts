@@ -470,7 +470,7 @@ import {
   linearConnector,
   linearRecords,
 } from './linear-sync.ts'
-import { createLocalLifecycle } from './local-lifecycle.ts'
+import { createLocalLifecycle, plain as plainFolder } from './local-lifecycle.ts'
 import {
   chooseMethod,
   defaultHost,
@@ -12101,7 +12101,13 @@ export function createTasks(options: {
     removeFactoryTasks,
     async removeFactoryCaches(factoryId) {
       await seeds.remove(factoryId)
-      await removeInside(tedPaths(path.dirname(worktreesDir)).factoryCaches, factoryId)
+      const home = path.dirname(worktreesDir)
+      const root = tedPaths(home).factoryCaches
+      const plainRoot = await plainFolder(home, root).then(
+        () => true,
+        () => false,
+      )
+      if (plainRoot) await removeInside(root, factoryId)
     },
 
     archiveDone(key) {
