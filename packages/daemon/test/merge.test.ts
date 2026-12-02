@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { CheckRun, Comment, SendBack, Task } from '@ted/protocol'
 import { tedPaths } from '@ted/protocol'
@@ -312,6 +312,14 @@ describe('Merging only what the human signed off', () => {
     await writeFile(path.join(worktree, 'staged.txt'), 'staged\n')
     await run('git', ['add', 'staged.txt'], { cwd: worktree })
     await run('git', ['update-index', '--assume-unchanged', 'work.txt'], { cwd: worktree })
+    await writeFile(path.join(worktree, 'gone.txt'), 'staged then deleted\n')
+    await run('git', ['add', 'gone.txt'], { cwd: worktree })
+    await rm(path.join(worktree, 'gone.txt'))
+    const ignore = path.join(worktree, '.gitignore')
+    const committedIgnore = await readFile(ignore, 'utf8')
+    await writeFile(ignore, 'staged edit\n', { flag: 'a' })
+    await run('git', ['add', '.gitignore'], { cwd: worktree })
+    await writeFile(ignore, committedIgnore)
 
     await approve(client, signoff)
     const back = await waitUntil(async () => {
@@ -324,6 +332,8 @@ describe('Merging only what the human signed off', () => {
     expect(back.findings).toMatch(new RegExp(`- ${late.split(' ')[0]}[0-9a-f]* late\\.txt`))
     expect(back.findings).toContain('- work.txt')
     expect(back.findings).toContain('- staged.txt')
+    expect(back.findings).toContain('- gone.txt')
+    expect(back.findings).toContain('- .gitignore')
     expect(back.findings).not.toContain('notes.tmp')
     expect(await merges()).toEqual([])
     expect((await getTask(client, task.id)).repos[0]?.pushed).toBeUndefined()

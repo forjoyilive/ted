@@ -788,6 +788,24 @@ export function workingChanges(
   return inWorkingScratch(worktree, base, read, { untracked: options.untracked ?? true })
 }
 
+interface RawDiffEntry {
+  mode: string
+  blob: string
+  status: string
+  path: string
+}
+
+function parseRawDiff(out: string): RawDiffEntry[] {
+  const parts = out.split('\0')
+  const entries: RawDiffEntry[] = []
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const [, , mode = '', , blob = '', status = ''] = (parts[i] ?? '').split(/[: ]/)
+    const file = parts[i + 1] ?? ''
+    if (file !== '') entries.push({ mode, blob, status, path: file })
+  }
+  return entries
+}
+
 async function copyWorktreeIndex(worktree: string, to: string): Promise<void> {
   const index = await git(
     worktree,
@@ -846,21 +864,19 @@ async function inWorkingScratch<T>(
         await run(['-c', 'core.bare=false', 'add', '--all', '--', '.'], worktree)
       } else {
         await copyWorktreeIndex(worktree, path.join(scratch, 'index'))
-        const indexed = (await run(['ls-files', '-z'])).split('\0').filter((p) => p !== '')
+        const cached = ['diff-index', '--cached', '-z', '--no-renames', head]
+        const staged = parseRawDiff(await run(cached))
         await run(['read-tree', head])
-        const committed = new Set(
-          (await run(['ls-tree', '-r', '-z', '--name-only', head]))
-            .split('\0')
-            .filter((p) => p !== ''),
-        )
         await run(['-c', 'core.bare=false', 'add', '--update', '--', '.'], worktree)
-        const staged: string[] = []
-        for (const file of indexed) {
-          if (committed.has(file)) continue
-          if (await lstat(path.join(worktree, file)).catch(() => undefined)) staged.push(file)
-        }
-        if (staged.length > 0) {
-          await run(['-c', 'core.bare=false', 'add', '--force', '--', ...staged], worktree)
+        const working = new Set(parseRawDiff(await run(cached)).map((e) => e.path))
+        const pending = staged.filter((e) => !working.has(e.path))
+        const removed = pending.filter((e) => e.status === 'D').map((e) => e.path)
+        const kept = pending.filter((e) => e.status !== 'D')
+        const update = ['-c', 'core.bare=false', 'update-index']
+        if (removed.length > 0) await run([...update, '--force-remove', '--', ...removed], worktree)
+        if (kept.length > 0) {
+          const entries = kept.flatMap((e) => ['--cacheinfo', `${e.mode},${e.blob},${e.path}`])
+          await run([...update, '--add', ...entries], worktree)
         }
       }
       return (await run(['write-tree'])).trim()

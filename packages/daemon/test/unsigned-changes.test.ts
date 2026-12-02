@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { listedPullRequest } from '../src/tasks/pull-requests.ts'
+import { listedPullRequests } from '../src/tasks/pull-requests.ts'
 import { lostFindings, unsignedChangesText } from '../src/tasks/unsigned-changes.ts'
 
 test('the findings list at most 20 commits and files, fenced as data, then say how many more', () => {
@@ -37,16 +37,16 @@ test('a credential in a long entry is redacted before the entry is cut to length
   expect(text).toContain('https://[redacted]@')
 })
 
-test('a listed pull request needs a number, a URL and a head commit, and must come from the same repository', () => {
+test('listed pull requests keep only same-repository entries with a number, a URL and a head commit', () => {
   const pr = { number: 7, url: 'https://github.com/a/b/pull/7', headRefOid: 'abc' }
-  expect(listedPullRequest([{ ...pr, isCrossRepository: false }])).toEqual({
-    number: 7,
-    url: 'https://github.com/a/b/pull/7',
-    head: 'abc',
-  })
-  expect(listedPullRequest([{ ...pr, isCrossRepository: true }])).toBeUndefined()
-  expect(listedPullRequest([pr])).toBeUndefined()
-  expect(listedPullRequest([{ number: 7, url: 'https://github.com/a/b/pull/7' }])).toBeUndefined()
-  expect(listedPullRequest([])).toBeUndefined()
-  expect(listedPullRequest(undefined)).toBeUndefined()
+  const fork = { number: 9, url: 'https://github.com/a/b/pull/9', headRefOid: 'abc' }
+  expect(
+    listedPullRequests([
+      { ...fork, isCrossRepository: true },
+      { ...pr, isCrossRepository: false },
+    ]),
+  ).toEqual([{ number: 7, url: 'https://github.com/a/b/pull/7', head: 'abc' }])
+  expect(listedPullRequests([pr])).toEqual([])
+  expect(listedPullRequests([])).toEqual([])
+  expect(listedPullRequests(undefined)).toEqual([])
 })

@@ -61,8 +61,10 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
     if (repoOf(task.id, target.name)?.pullRequest?.state === 'merged') return false
     try {
       const head = target.commit
-      const merged = await listPullRequest(target, 'merged').catch(() => undefined)
-      if (merged?.head === head) {
+      const merged = (await listPullRequests(target, 'merged').catch(() => [])).find(
+        (pr) => pr.head === head,
+      )
+      if (merged) {
         const ci = await detectCi({ gh, ...target, commit: head })
         store.branchPushed(task.id, target.name, { commit: head, ...ci })
         store.pullRequestOpened(task.id, target.name, {
@@ -152,7 +154,7 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       if (found) return { ...found, created: true }
       throw new Error(`gh pr create printed no pull request URL`)
     } catch (error) {
-      const existing = await listPullRequest(target, 'open').catch(() => undefined)
+      const [existing] = await listPullRequests(target, 'open').catch(() => [])
       if (!existing) throw error
       if (existing.head !== target.commit) {
         throw new Error(
@@ -163,7 +165,7 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
     }
   }
 
-  async function listPullRequest(target: PullRequestTarget, state: 'open' | 'merged') {
+  async function listPullRequests(target: PullRequestTarget, state: 'open' | 'merged') {
     const out = await gh.run([
       'pr',
       'list',
@@ -178,9 +180,9 @@ export function createPullRequests(options: { store: TedStore; gh: Gh }): PullRe
       '--json',
       'number,url,headRefOid,isCrossRepository',
       '--limit',
-      '1',
+      '20',
     ])
-    return listedPullRequest(parseJson(out))
+    return listedPullRequests(parseJson(out))
   }
 
   async function linkAll(task: PullRequestTask, targets: PullRequestTarget[]): Promise<void> {
@@ -401,13 +403,15 @@ interface BranchBody {
   protection?: { required_status_checks?: { contexts?: unknown[]; checks?: unknown[] } }
 }
 
-export function listedPullRequest(
+export function listedPullRequests(
   value: Json | undefined,
-): { number: number; url: string; head: string } | undefined {
-  const first = isArray(value) ? value[0] : undefined
-  if (!isObject(first)) return undefined
-  const { number, url, headRefOid, isCrossRepository } = first
-  return isInteger(number) && isString(url) && isString(headRefOid) && isCrossRepository === false
-    ? { number, url, head: headRefOid }
-    : undefined
+): { number: number; url: string; head: string }[] {
+  if (!isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!isObject(item)) return []
+    const { number, url, headRefOid, isCrossRepository } = item
+    return isInteger(number) && isString(url) && isString(headRefOid) && isCrossRepository === false
+      ? [{ number, url, head: headRefOid }]
+      : []
+  })
 }
