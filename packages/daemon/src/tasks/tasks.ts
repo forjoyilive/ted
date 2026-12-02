@@ -4099,7 +4099,10 @@ export function createTasks(options: {
     const commits =
       signedOff === undefined
         ? []
-        : await git.commitSubjects(repo.worktree, signedOff, 'HEAD').catch(() => [])
+        : await git
+            .headCommit(repo.worktree)
+            .then((head) => git.commitSubjects(repo.worktree, signedOff, head))
+            .catch(() => [])
     const files = await git
       .workingChanges(repo.worktree, `origin/${base}`, { untracked: false })
       .then((changes) => changes.files.filter((f) => f.uncommitted).map((f) => f.path))

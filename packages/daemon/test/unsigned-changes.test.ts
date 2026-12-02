@@ -17,7 +17,7 @@ test('the findings list at most 20 commits and files, fenced as data, then say h
   expect(text).toContain('and 3 more')
   expect(text).toContain('Tracked files with uncommitted changes:')
   expect(text).toContain('- work.txt')
-  expect(text.match(/<<<COMMITS [0-9a-f-]+>>>/g)).toHaveLength(2)
+  expect(text.match(/<<<COMMITS [0-9a-f-]+>>>/g)).toHaveLength(3)
 })
 
 test('with nothing to list, the findings say why there is nothing', () => {

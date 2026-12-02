@@ -318,7 +318,7 @@ describe('Merging only what the human signed off', () => {
 
     expect(back).toMatchObject({ to: 'validate' })
     expect(back.findings).toContain('changed after the human signed it off')
-    expect(back.findings).toContain(`- ${late}`)
+    expect(back.findings).toMatch(new RegExp(`- ${late.split(' ')[0]}[0-9a-f]* late\\.txt`))
     expect(back.findings).toContain('- work.txt')
     expect(back.findings).not.toContain('notes.tmp')
     expect(await merges()).toEqual([])

@@ -180,9 +180,10 @@ export function createMergeWatcher(options: MergeWatcherOptions) {
         true,
       )
     }
-    if ((await git.headCommit(target.worktree)) !== signedOff) {
+    const worktreeHead = await git.headCommit(target.worktree)
+    if (worktreeHead !== signedOff) {
       const commits = await git
-        .commitSubjects(target.worktree, signedOff, 'HEAD')
+        .commitSubjects(target.worktree, signedOff, worktreeHead)
         .catch((): string[] => [])
       return mergeSendBack(
         task.id,
