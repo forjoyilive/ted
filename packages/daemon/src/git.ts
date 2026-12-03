@@ -849,8 +849,13 @@ async function inWorkingScratch<T>(
         env: work === undefined ? env : { ...env, GIT_WORK_TREE: work },
         maxBuffer: 64 * 1024 * 1024,
       })
+      let stdinError: Error | undefined
+      pending.child.stdin?.on('error', (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EPIPE') stdinError = error
+      })
       pending.child.stdin?.end(input ?? '')
       const { stdout } = await pending
+      if (stdinError) throw stdinError
       return stdout
     } catch (error) {
       const stderr = (error as { stderr?: string }).stderr?.trim()
