@@ -312,7 +312,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         reason: missing,
         durationMs: elapsed(),
         changed,
-        retryable: !waited.timedOut && !stopped && !changed,
+        retryable: !waited.timedOut && !stopped && !changed && reportResult(message) !== 'failed',
       }
     }
     const failed = result === 'failed' || (!mayFix && changed) || (mayFix && leftUncommitted)

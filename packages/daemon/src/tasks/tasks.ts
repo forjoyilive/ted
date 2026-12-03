@@ -3005,7 +3005,7 @@ export function createTasks(options: {
         `The instruction check “${missing.check.name}” has no report: ${missing.reason}. Ted didn’t count it as passed or failed, and the Task waits in ${stageTitle(task.stage)}.`,
         ...(retried
           ? [
-              `Ted already ran it twice: the first run had no verdict either. ${attachments.length === 2 ? 'Both reports are attached.' : 'Both reports are in the check’s row in the Check run.'}`,
+              `Ted already ran it again on its own after its first run, which had no verdict either. ${attachments.length === 2 ? 'The first report and the latest are attached.' : 'The first report and the latest are in the check’s row in the Check run.'}`,
             ]
           : []),
         ...(fixing

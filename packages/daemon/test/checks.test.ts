@@ -531,7 +531,7 @@ describe('Instruction Checks at Validate', () => {
       'The instruction check “Silent” has no report: it ended without a result line.',
     )
     expect(first?.body).toContain(
-      'Ted already ran it twice: the first run had no verdict either. Both reports are attached.',
+      'Ted already ran it again on its own after its first run, which had no verdict either. The first report and the latest are attached.',
     )
     expect(first?.attachments?.map((a) => a.name)).toEqual([
       'Silent · first report.txt',
@@ -804,6 +804,33 @@ describe('Instruction Checks at Validate', () => {
     expect((await client.call('GET', `/check-runs/${run?.id}/checks/1/first-output`)).status).toBe(
       404,
     )
+  }, 120_000)
+
+  test('an instruction Check whose agent reports Result: fail and then crashes is not retried', async () => {
+    await workflow(
+      instructionCheck(
+        'Failing',
+        steps({ say: 'Found a problem.\nResult: fail' }, { run: ['sh', '-c', 'kill -9 $PPID'] }),
+      ),
+    )
+    const client = await startTed()
+    const task = await startTask(client, committingLead())
+    const asked = await tripWait(
+      async () =>
+        (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
+          (c) => c.purpose?.kind === 'check-report',
+        ),
+      'the no-report question',
+    )
+    expect(asked?.body).not.toContain('Ted already ran it again')
+    expect(asked?.attachments).toBeUndefined()
+    expect(
+      (await threadEvents(client, task)).filter((e) =>
+        e.text.startsWith('Sub-agent “Check · Failing” started'),
+      ),
+    ).toHaveLength(1)
+    const [run] = await checkRuns(client, task)
+    expect(run?.checks[0]?.retried).toBeUndefined()
   }, 120_000)
 })
 
