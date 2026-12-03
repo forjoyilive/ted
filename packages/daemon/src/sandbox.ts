@@ -12,6 +12,7 @@ import {
   type NetworkLevel,
   outsideTedEnv,
   type SandboxAccess,
+  tedPaths,
 } from '@ted/protocol'
 import { nodeEntry } from './node-entry.ts'
 import { protectedPaths } from './protected-folders.ts'
@@ -23,6 +24,7 @@ export interface SandboxScope {
   readable: readonly string[]
   tmp: string
   cache: string
+  factoryCache?: string | undefined
   sockets?: readonly NamedSocket[]
   reads?: readonly string[]
   network?: NetworkLevel
@@ -107,6 +109,11 @@ async function makeBuildCaches(
   const env = buildCacheEnv(cache)
   for (const dir of Object.values(env)) await plainFolder(home, given, dir, true)
   return env
+}
+
+export function factoryCacheFolder(tedHome: string, factoryId: string): string | undefined {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(factoryId)) return undefined
+  return path.join(tedPaths(tedHome).factoryCaches, factoryId)
 }
 
 export class SandboxUnavailable extends Error {}
@@ -262,6 +269,7 @@ export function createSandbox(options: {
         // The JVM on macOS ignores TMPDIR and uses the per-user temp folder.
         JAVA_TOOL_OPTIONS: `-Djava.io.tmpdir="${paths.tmp}"`,
         ...(electron && { TED_SANDBOX_ELECTRON: '1' }),
+        ...(paths.factoryCache !== undefined && { TED_FACTORY_CACHE: paths.factoryCache }),
         ...(await makeBuildCaches(paths.cacheRoot, paths.cacheRoot, paths.cache)),
       }
       if (platform === 'darwin') {
@@ -399,6 +407,7 @@ interface SandboxPaths {
   cache: string
   tedHome: string
   cacheRoot: string
+  factoryCache?: string
   externalStorage: string[]
   sharedTmp?: string
   saves?: string
@@ -500,6 +509,11 @@ async function sandboxPaths(
   const given = path.resolve(tedHome)
   const plain = (dir: string, create = false) => plainFolder(home, given, dir, create)
   const writable = await Promise.all(scope.writable.map((dir) => plain(dir)))
+  const factoryCache =
+    scope.factoryCache !== undefined && accessGroups(scope.groups).includes('factory-cache')
+      ? await plain(scope.factoryCache, true)
+      : undefined
+  if (factoryCache !== undefined) writable.push(factoryCache)
   const readable = await Promise.all(scope.readable.map((dir) => plain(dir)))
   const tmp = await plain(scope.tmp)
   const { dir: cache, root: cacheRoot } = await cacheFolder(home, given, scope.cache, locations)
@@ -518,6 +532,7 @@ async function sandboxPaths(
     tmp,
     cache,
     cacheRoot,
+    ...(factoryCache !== undefined && { factoryCache }),
     externalStorage: [
       locations?.configured('backups'),
       locations?.configured('sandbox-caches'),

@@ -70,9 +70,10 @@ async function inSandbox(
     reads?: string[]
     groups?: SandboxAccess[]
     simulatorRuntimes?: string
+    factoryCache?: string
   } = {},
 ) {
-  const { sockets = [], home, reads = [], groups, simulatorRuntimes } = options
+  const { sockets = [], home, reads = [], groups, simulatorRuntimes, factoryCache } = options
   const sandbox = createSandbox({
     tedHome,
     env: () => (home === undefined ? process.env : { ...process.env, HOME: home }),
@@ -83,6 +84,7 @@ async function inSandbox(
     sockets,
     reads,
     ...(groups !== undefined && { groups }),
+    ...(factoryCache !== undefined && { factoryCache }),
   })
   const [command, ...args] = argv
   return execFileAsync(command, [...args, script], {
@@ -817,6 +819,16 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
     }
   })
 
+  test('only the factory-cache group writes the Factory’s shared folder and names it in TED_FACTORY_CACHE', async () => {
+    const factoryCache = path.join(tedHome, 'factory-cache', 'factory-1')
+    await mkdir(factoryCache, { recursive: true })
+    const script = `echo "\${TED_FACTORY_CACHE:-unset}"; ${tryWrite(path.join(factoryCache, 'stub-build'))}`
+    const plain = await inSandbox(script, { factoryCache })
+    expect(plain.stdout.trim().split('\n')).toEqual(['unset', 'refused'])
+    const shared = await inSandbox(script, { factoryCache, groups: ['factory-cache'] })
+    expect(shared.stdout.trim().split('\n')).toEqual([await realpath(factoryCache), 'wrote'])
+  })
+
   test('it writes plain .dia files in SwiftPM’s ManifestLoading folder and nothing else in SwiftPM’s caches', async () => {
     const home = await realpath(outside)
     const manifests = path.join(home, 'Library', 'Caches', 'org.swift.swiftpm', 'manifests')
@@ -1530,6 +1542,34 @@ describe('the folders a sandbox opens', () => {
     await Promise.all([plain.close(), shared.close()])
     expect(shared.argv).toEqual(plain.argv)
     expect(shared.argv.join(' ')).toContain('--bind-fd 3 /tmp')
+  })
+
+  test('only a scope that names the Factory’s folder and has factory-cache opens it', async () => {
+    const factoryCache = path.join(tedHome, 'factory-cache', 'factory-1')
+    const opened = path.join(await realpath(tedHome), 'factory-cache', 'factory-1')
+    const platforms: NodeJS.Platform[] =
+      process.platform === 'darwin' ? ['linux', 'darwin'] : ['linux']
+    for (const platform of platforms) {
+      const sandbox = createSandbox({
+        tedHome,
+        env: () => process.env,
+        platform,
+        program: '/usr/bin/true',
+        unixSockets: async () => '',
+      })
+      const wrap = (extra: { factoryCache?: string; groups?: SandboxAccess[] }) =>
+        sandbox.wrap(['/bin/sh', '-c'], { ...scope(), ...extra })
+      const ungranted = await wrap({ factoryCache })
+      const unnamed = await wrap({ groups: ['factory-cache'] })
+      const granted = await wrap({ factoryCache, groups: ['factory-cache'] })
+      await Promise.all([ungranted, unnamed, granted].map((wrapped) => wrapped.close()))
+      for (const closed of [ungranted, unnamed]) {
+        expect(closed.env.TED_FACTORY_CACHE).toBeUndefined()
+        expect(closed.argv.join(' ')).not.toContain(opened)
+      }
+      expect(granted.env.TED_FACTORY_CACHE).toBe(opened)
+      expect(granted.argv.join(' ')).toContain(opened)
+    }
   })
 
   test('two starts at once both make it past the new Task cache', async () => {

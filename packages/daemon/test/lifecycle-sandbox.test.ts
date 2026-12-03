@@ -63,7 +63,7 @@ afterEach(async () => {
 
 async function start(
   own: Lab,
-  setup: string,
+  setup: string | { run: string; sandbox_access: string[] },
   teardown: string,
   permissions = 'auto',
   checks = false,
@@ -219,7 +219,7 @@ test.runIf(process.platform === 'darwin')(
 )
 
 test(
-  'a new Task’s cache starts as a clone of the Factory’s seed, which the Task can’t change',
+  'a new Task’s cache starts as a clone of the Factory’s seed, which the Task can’t change, and its factory-cache folder is shared with the Factory’s other Tasks',
   async (context) => {
     const own = lab
     const { home } = own
@@ -236,9 +236,14 @@ test(
       tamper,
       'if [ -f "$XDG_CACHE_HOME/stub-package" ]; then echo "reused package"; ',
       'else echo "downloaded package"; echo from-setup > "$XDG_CACHE_HOME/stub-package"; fi; ',
-      'if [ -n "$TED_TASK" ]; then echo "$TED_TASK" >> "$XDG_CACHE_HOME/stub-package"; fi',
+      'if [ -n "$TED_TASK" ]; then echo "$TED_TASK" >> "$XDG_CACHE_HOME/stub-package"; ',
+      'echo "$TED_TASK" >> "$TED_FACTORY_CACHE/stub-builds"; fi',
     ].join('')
-    const { client, task, log } = await start(own, setup, 'true')
+    const { client, task, log } = await start(
+      own,
+      { run: setup, sandbox_access: ['factory-cache'] },
+      'true',
+    )
     expect(task.repos[0]?.setup?.state).toBe('passed')
     expect(await log('setup')).toContain('downloaded package')
     const seed = path.join(seeds, task.factoryId, 'seed', 'stub-package')
@@ -273,12 +278,15 @@ test(
       await readFile(path.join(home, 'sandbox', 'NB-2', 'cache', 'stub-package'), 'utf8'),
     ).toBe('from-setup\nNB-2\n')
     expect(await readFile(seed, 'utf8')).toBe('from-setup\n')
+    const shared = path.join(home, 'factory-cache', task.factoryId)
+    expect(await readFile(path.join(shared, 'stub-builds'), 'utf8')).toBe('NB-1\nNB-2\n')
 
     await client.ok('POST', `/factories/${task.factoryId}/remove`, {
       key: 'NB',
       closePullRequests: false,
     })
     await expect(readdir(path.join(seeds, task.factoryId))).rejects.toThrow()
+    await expect(readdir(shared)).rejects.toThrow()
   },
   2 * timeoutMs,
 )

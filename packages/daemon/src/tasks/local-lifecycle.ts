@@ -14,7 +14,7 @@ import { RequestError } from '../errors.ts'
 import { clonePath, ensureClone } from '../factories.ts'
 import * as git from '../git.ts'
 import { acquireFactoryPermissions, factoryPermissions } from '../permissions.ts'
-import type { Sandbox, SandboxGrants } from '../sandbox.ts'
+import { factoryCacheFolder, type Sandbox, type SandboxGrants } from '../sandbox.ts'
 import type { StorageLocations } from '../storage-locations.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
 import { type CommandLaunch, runTaskCommand } from './command.ts'
@@ -555,6 +555,10 @@ export function createLocalLifecycle(options: {
                 writable: resources.map((r) => r.file),
                 readable: [...new Set(resources.map((r) => clonePath(options.reposDir, r.repo)))],
                 cache,
+                factoryCache: factoryCacheFolder(
+                  path.dirname(options.worktreesDir),
+                  task.factoryId,
+                ),
                 ...(await options.sandboxGrants(task.id)),
               },
               tmpRoot: sandboxDir,
