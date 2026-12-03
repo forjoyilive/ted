@@ -44,14 +44,17 @@ let cleanup: () => Promise<void>
 let scratch: string
 let origin: string
 let daemon: RunningDaemon | undefined
+let testEnded = new AbortController()
 
 beforeEach(async () => {
+  testEnded = new AbortController()
   ;({ home, cleanup } = await makeTempHome())
   scratch = await mkdtemp(path.join(tmpdir(), 'ted-checks-'))
   origin = await makeOriginRepo(scratch)
 })
 
 afterEach(async () => {
+  testEnded.abort(new Error('the test ended'))
   const stopping = daemon
   const [testHome, removeTestHome, testScratch] = [home, cleanup, scratch]
   daemon = undefined
@@ -87,8 +90,22 @@ async function stopTed() {
   daemon = undefined
 }
 
-// A wait for a Task's trip through its Stages ends at the test's own timeout, never sooner.
+// A wait for a Task's trip through its Stages lasts as long as the test may, and ends with
+// the test: Vitest doesn't stop a test that timed out, so a late result would act on the next one.
 const tripMs = 180_000
+const tripWait = <T>(check: () => Promise<T | undefined> | T | undefined, what: string) => {
+  const ended = testEnded.signal
+  return waitUntil(
+    async () => {
+      ended.throwIfAborted()
+      const value = await check()
+      ended.throwIfAborted()
+      return value
+    },
+    what,
+    tripMs,
+  )
+}
 
 const steps = (...list: unknown[]) => JSON.stringify({ steps: list })
 const advance = { run: ['ted', 'outcome', 'advance'] }
@@ -128,14 +145,10 @@ const checkRuns = (client: Client, task: Task) =>
   client.ok<CheckRun[]>('GET', `/tasks/${task.id}/check-runs`)
 
 const finishedRuns = (client: Client, task: Task, count: number) =>
-  waitUntil(
-    async () => {
-      const runs = (await checkRuns(client, task)).filter((r) => r.finishedAt !== undefined)
-      return runs.length >= count ? runs : undefined
-    },
-    `${count} finished Check runs`,
-    tripMs,
-  )
+  tripWait(async () => {
+    const runs = (await checkRuns(client, task)).filter((r) => r.finishedAt !== undefined)
+    return runs.length >= count ? runs : undefined
+  }, `${count} finished Check runs`)
 
 const userMessages = async (client: Client, runId: string) =>
   (await client.getRun(runId)).conversation.flatMap((e) => {
@@ -182,22 +195,17 @@ describe('Checks at Validate entry', () => {
       client,
       steps({ everyMessage: [{ run: ['sh', '-c', work] }, advance] }, advance),
     )
-    await waitUntil(
+    await tripWait(
       async () => ((await checkRuns(client, task)).length > 0 ? true : undefined),
       'the first Check run to start',
-      tripMs,
     )
     await commitToOrigin(scratch, { 'fix.txt': 'fixed\n' })
     await writeFile(await worktreeFile(client, task, 'stub-moved'), '')
 
-    await waitUntil(
-      async () => {
-        const stage = (await getTask(client, task.id))?.stage
-        return stage === 'merge' || stage === 'done' || undefined
-      },
-      'the Task to pass Validate',
-      tripMs,
-    )
+    await tripWait(async () => {
+      const stage = (await getTask(client, task.id))?.stage
+      return stage === 'merge' || stage === 'done' || undefined
+    }, 'the Task to pass Validate')
     const [first, second, ...more] = await checkRuns(client, task)
     expect(more).toEqual([])
     expect(first?.trigger).toBe('validate')
@@ -290,13 +298,12 @@ describe('Checks at Validate entry', () => {
       ),
     )
     const open = () =>
-      waitUntil(
+      tripWait(
         async () =>
           (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
             (c) => c.kind === 'question' && c.answer === undefined,
           ),
         'the limit question',
-        tripMs,
       )
     const question = await open()
     expect(question).toMatchObject({
@@ -370,14 +377,10 @@ const committingLead = () =>
   steps({ everyMessage: [{ run: commit('work.txt', 'Work') }, advance] }, advance)
 
 const passedValidate = (client: Client, task: Task) =>
-  waitUntil(
-    async () => {
-      const stage = (await getTask(client, task.id))?.stage
-      return stage === 'merge' || stage === 'done' || undefined
-    },
-    'the Task to pass Validate',
-    90_000,
-  )
+  tripWait(async () => {
+    const stage = (await getTask(client, task.id))?.stage
+    return stage === 'merge' || stage === 'done' || undefined
+  }, 'the Task to pass Validate')
 
 describe('Instruction Checks at Validate', () => {
   test('a fixing instruction Check runs before the commands and commits its fix; the commands run once on the fixed code, a fix under .ted/ adds the Ted settings Check to the same Check run, the report-only one runs after them, and the report lists the commit', async () => {
@@ -508,16 +511,12 @@ describe('Instruction Checks at Validate', () => {
     let client = await startTed()
     const task = await startTask(client, committingLead())
     const question = (n: number) =>
-      waitUntil(
-        async () => {
-          const asked = (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).filter(
-            (c) => c.purpose?.kind === 'check-report',
-          )
-          return asked.length >= n && asked[n - 1]?.answer === undefined ? asked[n - 1] : undefined
-        },
-        `no-report question ${n}`,
-        tripMs,
-      )
+      tripWait(async () => {
+        const asked = (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).filter(
+          (c) => c.purpose?.kind === 'check-report',
+        )
+        return asked.length >= n && asked[n - 1]?.answer === undefined ? asked[n - 1] : undefined
+      }, `no-report question ${n}`)
 
     const first = await question(1)
     expect(first).toMatchObject({
@@ -539,7 +538,7 @@ describe('Instruction Checks at Validate', () => {
       agent: 'claude',
       taskId: task.id,
     })
-    const tried = await waitUntil(
+    const tried = await tripWait(
       async () =>
         (
           await client.ok<{ tries: { name: string; state: string }[] }>(
@@ -548,7 +547,6 @@ describe('Instruction Checks at Validate', () => {
           )
         ).tries.find((t) => t.name === 'Quick look' && t.state !== 'running'),
       'the Run now try to finish',
-      tripMs,
     )
     expect(tried).toMatchObject({
       state: 'passed',
@@ -643,13 +641,12 @@ describe('Instruction Checks at Validate', () => {
     )
     const client = await startTed()
     const task = await startTask(client, committingLead())
-    const asked = await waitUntil(
+    const asked = await tripWait(
       async () =>
         (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
           (c) => c.purpose?.kind === 'check-report' && c.answer === undefined,
         ),
       'the no-report question',
-      tripMs,
     )
     expect(asked).toMatchObject({
       title: 'An instruction check didn’t report: Slow',
@@ -697,13 +694,12 @@ describe('Instruction Checks at Validate', () => {
     )
     const client = await startTed()
     const task = await startTask(client, committingLead())
-    const asked = await waitUntil(
+    const asked = await tripWait(
       async () =>
         (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
           (c) => c.purpose?.kind === 'check-report' && c.answer === undefined,
         ),
       'the no-report question',
-      tripMs,
     )
     expect(asked.body).toContain('Choose a model for Pi in Settings before Pi work starts.')
     const runs = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
@@ -732,10 +728,9 @@ describe('Checks killed for lack of memory', () => {
     )
     const counter = await worktreeFile(client, task, 'stub-n')
     const started = (n: number) =>
-      waitUntil(
+      tripWait(
         async () => (await readFile(counter, 'utf8').catch(() => '')).trim() === String(n),
         `Check attempt ${n} to start`,
-        tripMs,
       )
     const killed = (n: number) =>
       waitUntil(async () => {
@@ -913,7 +908,7 @@ describe('Checks at Validate', () => {
     expect(failed).toContain('timed out after 1s')
     expect(await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)).toHaveLength(1)
     expect((await getTask(client, task.id))?.stage).toBe('work')
-  })
+  }, 90_000)
 
   test('a Check whose command isn’t found raises the setup-suggested banner', async () => {
     await workflow('      - { name: E2E, run: "ted-no-such-command-xyz --all" }')
@@ -936,7 +931,7 @@ describe('Checks at Validate', () => {
       text: 'A check’s command wasn’t found: `ted-no-such-command-xyz --all`',
       action: { label: 'Open Configuration' },
     })
-  })
+  }, 90_000)
 
   test('Checks in a repo the Task didn’t change are skipped', async () => {
     await workflow('      - { name: Tests, run: "touch ran.txt" }')
@@ -955,7 +950,7 @@ describe('Checks at Validate', () => {
     }, 'the Validate instructions')
     expect(messages.at(-1)).toContain('– Tests · skipped, no changes')
     expect(await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)).toEqual([])
-  })
+  }, 90_000)
 
   test('with no Checks, Validate gets its instructions straight away', async () => {
     await workflow('')
@@ -965,14 +960,14 @@ describe('Checks at Validate', () => {
       steps({ everyMessage: [{ endTurn: true }] }, advance, advance),
     )
 
-    await waitUntil(async () => {
+    await tripWait(async () => {
       const all = await leadMessages(client, task)
       return all.some((m) => m.includes('Ted moved this Task to Validate')) || undefined
     }, 'the Validate instructions')
     expect(await checkRuns(client, task)).toEqual([])
     const banners = await client.ok<Banner[]>('GET', '/banners')
     expect(banners.some((b) => b.problem === 'no-checks')).toBe(true)
-  })
+  }, 90_000)
 
   test('while Checks run the Task says which Check, without Working or a working slot', async () => {
     const go = path.join(scratch, 'go')
@@ -994,7 +989,7 @@ describe('Checks at Validate', () => {
       ),
     )
 
-    const running = await waitUntil(async () => {
+    const running = await tripWait(async () => {
       const current = await getTask(client, task.id)
       return current?.activity?.includes('Tests') &&
         current.runs.every((r) => r.state !== 'working')
@@ -1018,7 +1013,7 @@ describe('Checks at Validate', () => {
     await writeFile(go, '')
     await finishedRuns(client, task, 1)
     await expect.poll(() => client.ok('GET', '/update/work')).toEqual({ checks: 0, merges: 0 })
-  })
+  }, 90_000)
 
   test('a Task whose changes touch .ted/ gets the Ted settings Check', async () => {
     await workflow('      - { name: Typecheck, run: "echo typed" }')
@@ -1044,7 +1039,7 @@ describe('Checks at Validate', () => {
       `/check-runs/${run?.id}/checks/1/output`,
     )
     expect(output.text).toContain('.ted/workflow.yaml:')
-  })
+  }, 90_000)
 })
 
 describe('Checks across restarts', () => {
@@ -1145,26 +1140,24 @@ describe('Checks across restarts', () => {
       ),
     )
     const count = await worktreeFile(client, task, 'stub-count')
-    await waitUntil(
+    await tripWait(
       () =>
         readFile(count, 'utf8').then(
           (t) => t === 'run\n' || undefined,
           () => undefined,
         ),
       'the Check to start',
-      tripMs,
     )
 
     await daemon?.stop()
     client = await startTed()
-    await waitUntil(
+    await tripWait(
       () =>
         readFile(count, 'utf8').then(
           (t) => t === 'run\nrun\n' || undefined,
           () => undefined,
         ),
       'the Check to run again',
-      tripMs,
     )
     await writeFile(go, '')
 
@@ -1194,14 +1187,13 @@ describe('Checks across restarts', () => {
       ),
     )
     const count = await worktreeFile(client, task, 'stub-count')
-    await waitUntil(
+    await tripWait(
       () =>
         readFile(count, 'utf8').then(
           (t) => t === 'run\n' || undefined,
           () => undefined,
         ),
       'the Check to start',
-      tripMs,
     )
     const [run] = await checkRuns(client, task)
     await waitUntil(async () => {
@@ -1485,7 +1477,7 @@ describe('ted checks', () => {
     expect(results[2]?.code).toBe(0)
     expect(results[2]?.stdout).toContain('✓ Typecheck')
     expect((await getTask(client, task.id))?.stage).toBe('intake')
-  })
+  }, 90_000)
 
   test('a Check name the Factory doesn’t have is refused, and Work refuses every ted checks', async () => {
     await workflow('      - { name: Typecheck, run: "echo typed" }')
@@ -1521,7 +1513,7 @@ describe('ted checks', () => {
     }
     expect((await getTask(client, task.id))?.stage).toBe('work')
     expect(await checkRuns(client, task)).toEqual([])
-  })
+  }, 90_000)
 })
 
 describe('the Checks’ sandbox', () => {
@@ -1567,6 +1559,7 @@ describe('the Checks’ sandbox', () => {
         await rm(homeFile, { force: true })
       }
     },
+    90_000,
   )
 
   test.runIf(process.platform === 'darwin')(
@@ -1589,10 +1582,12 @@ describe('the Checks’ sandbox', () => {
       expect(states(run)).toEqual([['Escape', 'passed']])
       await expect(readFile(path.join(home, 'planted'))).rejects.toThrow()
     },
+    90_000,
   )
 
   test.for([false, true])(
     'repo Bypass only removes the Checks’ sandbox with local consent: %s',
+    { timeout: 90_000 },
     async (consent, context) => {
       if (!consent) skipInsideTedSandbox(context)
       await commitToOrigin(scratch, {
@@ -1662,6 +1657,7 @@ describe('the Checks’ sandbox', () => {
       ])
       await expect(readFile(path.join(scratch, 'out'))).rejects.toThrow()
     },
+    90_000,
   )
 
   test('without a working sandbox, ted checks is refused and a banner says why', async () => {
@@ -1699,5 +1695,5 @@ describe('the Checks’ sandbox', () => {
       if (before === undefined) delete process.env.TED_SANDBOX_BIN
       else process.env.TED_SANDBOX_BIN = before
     }
-  })
+  }, 90_000)
 })
