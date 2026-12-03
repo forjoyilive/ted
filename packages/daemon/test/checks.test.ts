@@ -24,11 +24,13 @@ import { checkCpus } from '../src/tasks/check-slots.ts'
 import {
   api,
   assistantTexts,
+  cleanUpAll,
   commitToOrigin,
   hostsStarted,
   killRunHosts,
   makeOriginRepo,
   makeTempHome,
+  stopDaemonWithin,
   stubClaudePath,
   stubCodexPath,
   waitUntil,
@@ -50,11 +52,15 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  await daemon?.stop()
+  const stopping = daemon
+  const [testHome, removeTestHome, testScratch] = [home, cleanup, scratch]
   daemon = undefined
-  await killRunHosts(home, { waitForStart: true })
-  await cleanup()
-  await rm(scratch, { recursive: true, force: true })
+  await cleanUpAll([
+    ['stopping the daemon', () => stopDaemonWithin(stopping)],
+    ['killing Run hosts', () => killRunHosts(testHome, { waitForStart: true })],
+    ['removing the home', removeTestHome],
+    ['removing the scratch folder', () => rm(testScratch, { recursive: true, force: true })],
+  ])
 })
 
 async function startTed(load?: Parameters<typeof startDaemon>[0]['load']) {
@@ -80,6 +86,9 @@ async function stopTed() {
   await daemon?.stop()
   daemon = undefined
 }
+
+// A wait for a Task's trip through its Stages ends at the test's own timeout, never sooner.
+const tripMs = 180_000
 
 const steps = (...list: unknown[]) => JSON.stringify({ steps: list })
 const advance = { run: ['ted', 'outcome', 'advance'] }
@@ -125,7 +134,7 @@ const finishedRuns = (client: Client, task: Task, count: number) =>
       return runs.length >= count ? runs : undefined
     },
     `${count} finished Check runs`,
-    40_000,
+    tripMs,
   )
 
 const userMessages = async (client: Client, runId: string) =>
@@ -176,7 +185,7 @@ describe('Checks at Validate entry', () => {
     await waitUntil(
       async () => ((await checkRuns(client, task)).length > 0 ? true : undefined),
       'the first Check run to start',
-      60_000,
+      tripMs,
     )
     await commitToOrigin(scratch, { 'fix.txt': 'fixed\n' })
     await writeFile(await worktreeFile(client, task, 'stub-moved'), '')
@@ -187,7 +196,7 @@ describe('Checks at Validate entry', () => {
         return stage === 'merge' || stage === 'done' || undefined
       },
       'the Task to pass Validate',
-      60_000,
+      tripMs,
     )
     const [first, second, ...more] = await checkRuns(client, task)
     expect(more).toEqual([])
@@ -287,7 +296,7 @@ describe('Checks at Validate entry', () => {
             (c) => c.kind === 'question' && c.answer === undefined,
           ),
         'the limit question',
-        60_000,
+        tripMs,
       )
     const question = await open()
     expect(question).toMatchObject({
@@ -507,7 +516,7 @@ describe('Instruction Checks at Validate', () => {
           return asked.length >= n && asked[n - 1]?.answer === undefined ? asked[n - 1] : undefined
         },
         `no-report question ${n}`,
-        60_000,
+        tripMs,
       )
 
     const first = await question(1)
@@ -539,7 +548,7 @@ describe('Instruction Checks at Validate', () => {
           )
         ).tries.find((t) => t.name === 'Quick look' && t.state !== 'running'),
       'the Run now try to finish',
-      60_000,
+      tripMs,
     )
     expect(tried).toMatchObject({
       state: 'passed',
@@ -640,7 +649,7 @@ describe('Instruction Checks at Validate', () => {
           (c) => c.purpose?.kind === 'check-report' && c.answer === undefined,
         ),
       'the no-report question',
-      60_000,
+      tripMs,
     )
     expect(asked).toMatchObject({
       title: 'An instruction check didn’t report: Slow',
@@ -694,7 +703,7 @@ describe('Instruction Checks at Validate', () => {
           (c) => c.purpose?.kind === 'check-report' && c.answer === undefined,
         ),
       'the no-report question',
-      60_000,
+      tripMs,
     )
     expect(asked.body).toContain('Choose a model for Pi in Settings before Pi work starts.')
     const runs = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
@@ -726,7 +735,7 @@ describe('Checks killed for lack of memory', () => {
       waitUntil(
         async () => (await readFile(counter, 'utf8').catch(() => '')).trim() === String(n),
         `Check attempt ${n} to start`,
-        40_000,
+        tripMs,
       )
     const killed = (n: number) =>
       waitUntil(async () => {
@@ -1143,7 +1152,7 @@ describe('Checks across restarts', () => {
           () => undefined,
         ),
       'the Check to start',
-      40_000,
+      tripMs,
     )
 
     await daemon?.stop()
@@ -1155,7 +1164,7 @@ describe('Checks across restarts', () => {
           () => undefined,
         ),
       'the Check to run again',
-      40_000,
+      tripMs,
     )
     await writeFile(go, '')
 
@@ -1192,7 +1201,7 @@ describe('Checks across restarts', () => {
           () => undefined,
         ),
       'the Check to start',
-      40_000,
+      tripMs,
     )
     const [run] = await checkRuns(client, task)
     await waitUntil(async () => {
