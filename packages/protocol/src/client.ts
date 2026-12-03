@@ -1183,8 +1183,9 @@ export class DaemonClient {
     return this.#request('GET', `/tasks/${encodeURIComponent(ref)}/check-runs`)
   }
 
-  checkOutput(id: string, index: number): Promise<CheckOutput> {
-    return this.#request('GET', `/check-runs/${encodeURIComponent(id)}/checks/${index}/output`)
+  checkOutput(id: string, index: number, attempt?: 'first'): Promise<CheckOutput> {
+    const output = attempt === 'first' ? 'first-output' : 'output'
+    return this.#request('GET', `/check-runs/${encodeURIComponent(id)}/checks/${index}/${output}`)
   }
 
   listSendBacks(ref: string): Promise<SendBack[]> {

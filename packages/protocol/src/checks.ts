@@ -26,6 +26,7 @@ export interface CheckResult {
   effort?: string
   notRerun?: boolean
   noReport?: string
+  retried?: string
 }
 
 export function isInstructionResult(

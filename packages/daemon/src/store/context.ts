@@ -1810,6 +1810,7 @@ export async function openContext({
     ...(row.effort !== null && { effort: row.effort }),
     ...(row.notRerun === true && { notRerun: true }),
     ...(row.noReport !== null && row.state === 'failed' && { noReport: row.noReport }),
+    ...(row.retried !== null && { retried: row.retried }),
   })
 
   const toCheckRun = (row: typeof checkRuns.Type): CheckRun => {

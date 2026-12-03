@@ -168,6 +168,7 @@ export const checkResults = State.SQLite.table({
     notRerun: State.SQLite.boolean({ nullable: true }),
     noReport: State.SQLite.text({ nullable: true }),
     noReportMs: State.SQLite.integer({ nullable: true }),
+    retried: State.SQLite.text({ nullable: true }),
     changeKey: State.SQLite.text({ nullable: true }),
   },
 })
@@ -297,6 +298,17 @@ export const checksEvents = {
   }),
   checkReportMissing: Events.synced({
     name: 'v1.CheckReportMissing',
+    schema: Schema.Struct({
+      taskId: Schema.String,
+      checkRunId: Schema.String,
+      position: Schema.Number,
+      reason: Schema.String,
+      durationMs: Schema.Number,
+      at: Schema.String,
+    }),
+  }),
+  checkRetried: Events.synced({
+    name: 'v1.CheckRetried',
     schema: Schema.Struct({
       taskId: Schema.String,
       checkRunId: Schema.String,
@@ -634,6 +646,8 @@ export const checksMaterializers = State.SQLite.materializers(checksEvents, {
       .where({ id: `${checkRunId}:${position}` }),
     checkBoundaries.delete().where({ id: `${checkRunId}:start:${position}` }),
   ],
+  'v1.CheckRetried': ({ checkRunId, position, reason }) =>
+    checkResults.update({ retried: reason }).where({ id: `${checkRunId}:${position}` }),
   'v1.CheckSlotEntered': ({ checkRunId, at }) =>
     checkBoundaries.insert({
       id: `${checkRunId}:entered`,

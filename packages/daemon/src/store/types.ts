@@ -478,7 +478,7 @@ export interface CleanupCommandResult {
   output: string
 }
 
-export type PlannedCheck = Omit<CheckResult, 'exitCode' | 'durationMs' | 'noReport'>
+export type PlannedCheck = Omit<CheckResult, 'exitCode' | 'durationMs' | 'noReport' | 'retried'>
 
 export interface LoggedEvent {
   id: string

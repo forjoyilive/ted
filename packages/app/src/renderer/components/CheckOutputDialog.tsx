@@ -39,12 +39,20 @@ function RecordedCheckOutput({
   const dialog = useRef<HTMLDialogElement>(null)
   const headingId = useId()
   const [shown, setShown] = useState(position)
-  const [output, setOutput] = useState<{ position: number; text: string; log: string }>()
+  const [first, setFirst] = useState(false)
+  const [output, setOutput] = useState<{
+    position: number
+    first: boolean
+    text: string
+    log: string
+  }>()
   const [error, setError] = useState<string>()
   const pre = useRef<HTMLPreElement>(null)
   const following = useRef(true)
   const check = checkRun.checks[shown]
   const running = check?.state === 'running'
+  const retried = check?.retried !== undefined
+  const showFirst = first && retried
 
   useEffect(() => {
     dialog.current?.showModal()
@@ -53,9 +61,12 @@ function RecordedCheckOutput({
   useEffect(() => {
     let current = true
     const load = () =>
-      ted.checkOutput(checkRun.id, shown).then(
+      (showFirst
+        ? ted.checkOutput(checkRun.id, shown, 'first')
+        : ted.checkOutput(checkRun.id, shown)
+      ).then(
         (loaded) => {
-          if (current) setOutput({ position: shown, ...loaded })
+          if (current) setOutput({ position: shown, first: showFirst, ...loaded })
         },
         (failure: unknown) => {
           if (current) setError(readableError(failure))
@@ -63,17 +74,18 @@ function RecordedCheckOutput({
       )
     setError(undefined)
     void load()
-    const timer = running ? setInterval(() => void load(), 1000) : undefined
+    const timer = running && !showFirst ? setInterval(() => void load(), 1000) : undefined
     return () => {
       current = false
       if (timer !== undefined) clearInterval(timer)
     }
-  }, [checkRun.id, shown, running])
+  }, [checkRun.id, shown, running, showFirst])
 
   const ran = checkRun.checks.flatMap((c, i) =>
     c.state === 'skipped' || c.state === 'not-run' || c.state === 'waiting' ? [] : [i],
   )
-  const text = output?.position === shown ? output.text : undefined
+  const loaded = output?.position === shown && output.first === showFirst
+  const text = loaded ? output.text : undefined
 
   useLayoutEffect(() => {
     const element = pre.current
@@ -114,6 +126,7 @@ function RecordedCheckOutput({
                   onClick={() => {
                     if (i === shown) return
                     following.current = true
+                    setFirst(false)
                     setShown(i)
                   }}
                 >
@@ -134,6 +147,29 @@ function RecordedCheckOutput({
         .map((f) => (
           <FailureDetails key={f.id} failure={f} />
         ))}
+      {retried && (
+        <div className={styles.tabs} role="tablist" aria-label="Reports">
+          {[
+            { label: 'Retry', value: false },
+            { label: 'First run · no verdict', value: true },
+          ].map(({ label, value }) => (
+            <button
+              key={label}
+              type="button"
+              role="tab"
+              aria-selected={showFirst === value}
+              className={styles.tab}
+              onClick={() => {
+                if (showFirst === value) return
+                following.current = true
+                setFirst(value)
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
       {check?.command !== undefined && <code className={styles.command}>{check.command}</code>}
       {error !== undefined ? (
         <p className={styles.error} role="alert">
@@ -158,7 +194,7 @@ function RecordedCheckOutput({
           )}
         </pre>
       )}
-      {output?.position === shown && <p className={styles.log}>Full log: {output.log}</p>}
+      {loaded && <p className={styles.log}>Full log: {output.log}</p>}
     </dialog>
   )
 }

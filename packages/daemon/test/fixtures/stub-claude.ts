@@ -31,6 +31,7 @@ type DemoRequest =
 type Step =
   | { demoRequest: DemoRequest }
   | { say: string }
+  | { sayFrom: string }
   | { hook: string }
   | { lines: number; everyMs: number; pad?: number }
   | { waitFor: string }
@@ -374,6 +375,7 @@ async function runStep(step: Step): Promise<void> {
       answers.delete(lastRequest)
     }
   } else if ('say' in step) say(step.say)
+  else if ('sayFrom' in step) say(readFileSync(step.sayFrom, 'utf8'))
   else if ('hook' in step) hook(step.hook)
   else if ('lines' in step) {
     for (let i = 1; i <= step.lines; i++) {

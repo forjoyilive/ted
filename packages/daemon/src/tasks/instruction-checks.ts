@@ -19,7 +19,7 @@ export type InstructionCheck = PlannedCheck & { instruction: string }
 
 export type InstructionOutcome =
   | { kind: 'finished'; state: 'passed' | 'failed'; durationMs: number; changed: boolean }
-  | { kind: 'missing'; reason: string; durationMs: number; changed: boolean }
+  | { kind: 'missing'; reason: string; durationMs: number; changed: boolean; retryable: boolean }
   | { kind: 'interrupted' }
 
 interface RepoState {
@@ -226,7 +226,13 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
     const held = subAgents.checkHold(task, choice)
     if (held !== undefined) {
       await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
-      return { kind: 'missing', reason: held, durationMs: elapsed(), changed: false }
+      return {
+        kind: 'missing',
+        reason: held,
+        durationMs: elapsed(),
+        changed: false,
+        retryable: false,
+      }
     }
     const runId = subAgents.requestForCheck(task, {
       name: `Check · ${check.name}`.slice(0, 60),
@@ -244,6 +250,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         reason: 'Ted couldn’t start its agent',
         durationMs: elapsed(),
         changed: false,
+        retryable: false,
       }
     }
     input.onRun?.(runId)
@@ -298,8 +305,16 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         message === '' ? '(The agent sent no final message.)' : message,
       ].join('\n\n'),
     )
-    if (missing !== undefined)
-      return { kind: 'missing', reason: missing, durationMs: elapsed(), changed }
+    if (missing !== undefined) {
+      const stopped = waited.result === undefined || waited.result.state === 'stopped'
+      return {
+        kind: 'missing',
+        reason: missing,
+        durationMs: elapsed(),
+        changed,
+        retryable: !waited.timedOut && !stopped && !changed && reportResult(message) !== 'failed',
+      }
+    }
     const failed = result === 'failed' || (!mayFix && changed) || (mayFix && leftUncommitted)
     return {
       kind: 'finished',
@@ -310,6 +325,10 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
   }
 
   return { run }
+}
+
+export function firstReportLog(log: string): string {
+  return log.replace(/\.log$/, '.first.log')
 }
 
 async function writeReport(log: string, text: string): Promise<void> {

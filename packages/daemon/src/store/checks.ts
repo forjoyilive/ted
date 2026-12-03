@@ -114,6 +114,11 @@ export interface ChecksArea {
     position: number,
     missing: { reason: string; durationMs: number },
   ): CheckRun
+  checkRetried(
+    checkRunId: string,
+    position: number,
+    missing: { reason: string; durationMs: number },
+  ): CheckRun
   awaitedReport(
     checkRunId: string,
   ): { position: number; reason: string; durationMs: number } | undefined
@@ -536,6 +541,20 @@ export function checksArea(ctx: StoreContext): ChecksArea {
       const run = requireCheckRun(checkRunId)
       commit(
         events.checkReportMissing({
+          taskId: run.taskId,
+          checkRunId,
+          position,
+          reason,
+          durationMs,
+          at: new Date().toISOString(),
+        }),
+      )
+      return updatedCheckRun(checkRunId)
+    },
+    checkRetried(checkRunId, position, { reason, durationMs }) {
+      const run = requireCheckRun(checkRunId)
+      commit(
+        events.checkRetried({
           taskId: run.taskId,
           checkRunId,
           position,
