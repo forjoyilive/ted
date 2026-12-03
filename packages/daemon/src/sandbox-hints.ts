@@ -7,7 +7,10 @@ const uuid = '[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}'
 const xcodeSavers =
   'xcodebuild|SWBBuildService|XCBBuildService|actool|ibtool|ibtoold|swift-build|swift-run|swift-test'
 
-const groupPaths: Record<Exclude<SandboxGroup, 'network' | 'android-emulator'>, RegExp> = {
+const groupPaths: Record<
+  Exclude<SandboxGroup, 'network' | 'android-emulator' | 'factory-cache'>,
+  RegExp
+> = {
   'ios-xcode': new RegExp(
     [
       `${perUserTemp}(?:TemporaryItems/NSIRD_(?:${xcodeSavers})_|TemporaryDirectory\\.[A-Za-z0-9]{6}|swbuild\\.tmp\\.[A-Za-z0-9]{8}|actool-sprite-atlas-scratch-|ibtoold-[0-9]+|Untitled-[A-Za-z0-9]{8}\\.uicatalog|${uuid}|\\.?[^/\\s]+_${uuid}-[0-9]+-[0-9A-F]{16}\\.png)`,
@@ -47,6 +50,7 @@ const groupRefusals: Record<SandboxGroup, (line: string) => boolean> = {
   'android-emulator': (line) =>
     adbRefused.test(line) || (refused.test(line) && androidSdkPath.test(line)),
   network: (line) => networkRefused.test(line) && !adbRefused.test(line),
+  'factory-cache': () => false,
 }
 
 function refusedWhat(group: SandboxGroup, who: string): string {

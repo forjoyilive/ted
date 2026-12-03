@@ -338,6 +338,8 @@ function accessWhat(group: SandboxAccess): string {
     return 'Its commands can reach the adb server and emulator ports on this Mac, and read the Android SDK.'
   if (group === 'shared-tmp')
     return 'Its commands can read and write /tmp. This folder is shared with your other apps on this Mac.'
+  if (group === 'factory-cache')
+    return 'Its commands can read and write a folder every Task in this Factory shares, at $TED_FACTORY_CACHE.'
   if (group === 'electron')
     return 'Its commands can reach launchservicesd and the window server, so Electron can start and open windows.'
   if (group === 'network')

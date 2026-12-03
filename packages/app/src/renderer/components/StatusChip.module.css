@@ -46,6 +46,11 @@
   color: var(--status-working-fg);
 }
 
+.queued {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
 .waiting {
   background: var(--status-waiting-bg);
   color: var(--status-waiting-fg);

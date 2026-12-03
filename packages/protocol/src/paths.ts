@@ -35,6 +35,7 @@ export function tedPaths(home: string) {
     emulators: path.join(home, 'emulators'),
     scratch: path.join(home, 'scratch'),
     seeds: path.join(home, 'seeds'),
+    factoryCaches: path.join(home, 'factory-cache'),
     plans: path.join(home, 'plans'),
     chatCode: path.join(home, 'chat-code'),
     automationRuns: path.join(home, 'automation-runs'),
