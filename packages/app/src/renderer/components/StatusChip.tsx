@@ -3,6 +3,7 @@ import styles from './StatusChip.module.css'
 
 export type StatusTone =
   | 'working'
+  | 'queued'
   | 'waiting'
   | 'snoozed'
   | 'failed'

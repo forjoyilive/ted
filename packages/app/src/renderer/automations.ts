@@ -166,7 +166,7 @@ export function nowChip(
     case 'waiting':
       return { text: 'Waiting on you', tone: 'waiting' }
     case 'queued':
-      return { text: `Queued · ${ordinal(now.place)}`, tone: 'working' }
+      return { text: `Queued · ${ordinal(now.place)}`, tone: 'queued' }
     case 'paused':
       return { text: `Paused · ${now.reason}`, tone: 'neutral' }
   }
