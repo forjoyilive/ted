@@ -109,7 +109,7 @@ A command or an instruction a Factory lists for Validate, which Ted runs itself 
 _Avoid_: Test (when meaning the command), CI job
 
 **Instruction Check**:
-A Check written as a plain-language instruction, which a fresh agent Ted starts carries out on the Task’s changes and reports as pass or fail. One that may fix what it finds edits and commits on the Task’s branch and runs before the command Checks; the others only report and run after them. A passed one runs again only when the Task’s own changes have changed. If the agent crashes or finishes without a verdict and leaves the Task’s changes as it found them, Ted tries once more with a fresh agent. If a Check run still has no verdict, Ted asks the user to try again or count the Check as failed. Run now makes one attempt.
+A Check written as a plain-language instruction, which a fresh agent Ted starts carries out on the Task’s changes and reports as pass or fail. One that may fix what it finds edits and commits on the Task’s branch and runs before the command Checks; the others only report and run after them. A passed one runs again only when the Task’s own changes have changed. If the agent crashes or finishes without a verdict and leaves the Task’s changes as it found them, Ted tries once more with a fresh agent unless the first agent reported a fail before it crashed. If a Check run still has no verdict, Ted asks the user to try again or count the Check as failed. Run now makes one attempt.
 _Avoid_: Agent check, AI check, review step
 
 **Finding**:
