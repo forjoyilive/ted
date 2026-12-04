@@ -874,8 +874,8 @@ export interface Comment {
   memoryKill?: MemoryKillAsk
 }
 
-export const memoryRetryChoice = 'Try again'
-export const memoryFailedChoice = 'Count it as failed'
+export const checkRetryChoice = 'Try again'
+export const checkFailedChoice = 'Count it as failed'
 
 export interface MemoryKillAsk {
   checkRunId: string

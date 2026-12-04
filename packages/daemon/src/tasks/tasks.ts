@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AgentKind,
@@ -148,7 +148,9 @@ import {
   bannerId,
   briefHeadings,
   type CleanupStepReport,
+  checkFailedChoice,
   checkLabel,
+  checkRetryChoice,
   clarifyDepths,
   clarifyIsOver,
   commitTitle,
@@ -166,8 +168,6 @@ import {
   maxAsanaIntakeTasks,
   maxGitHubIntakeTasks,
   maxLinearIntakeTasks,
-  memoryFailedChoice,
-  memoryRetryChoice,
   moveChoice,
   movePlanKey,
   moveRefusal,
@@ -357,6 +357,7 @@ import { createBulkIntake, type FiringLink, IntakeBudgetError } from './bulk-int
 import { createCacheSeeds } from './cache-seeds.ts'
 import { conversationText } from './carry-over.ts'
 import { commitChanges, fileDiffs, taskChanges, taskCommits } from './changes.ts'
+import { createCheckQuestions } from './check-questions.ts'
 import type { CheckSlots } from './check-slots.ts'
 import {
   type CheckRunnerResult,
@@ -431,7 +432,6 @@ import {
   createInstructionChecks,
   firstReportLog,
   type InstructionCheck,
-  type InstructionRepo,
 } from './instruction-checks.ts'
 import {
   type AutomationIntake,
@@ -1125,9 +1125,6 @@ export function createTasks(options: {
   const mergeUrgent = new Set<string>()
   const checkWaits = new Map<string, AbortController>()
   const memoryWaits = new Map<string, AbortController>()
-  const memoryAnswers = new Map<string, (choice: string | undefined) => void>()
-  const instructionWaits = new Map<string, AbortController>()
-  const reportAnswers = new Map<string, (choice: string | undefined) => void>()
   options.checkSlots.watch((places) => store.setChecksWaiting(places))
   const checksIdle = new Map<string, (() => void)[]>()
   function setChecking(taskId: string, on: boolean): void {
@@ -2878,192 +2875,6 @@ export function createTasks(options: {
     })
   }
 
-  async function runInstructionCheck(
-    task: StoredTask,
-    input: {
-      checkRunId: string
-      position: number
-      check: InstructionCheck
-      mayFix: boolean
-      log: string
-    },
-  ) {
-    const wait = new AbortController()
-    instructionWaits.set(task.id, wait)
-    try {
-      const resolution = await taskWorkflow(find(task.id), { fetch: false })
-      const repos: InstructionRepo[] = await checkRepos(task, resolution)
-      const runOnce = () =>
-        instructionChecks.run({
-          task,
-          check: input.check,
-          repos,
-          folders: repos.length > 1,
-          mayFix: input.mayFix,
-          log: input.log,
-          signal: AbortSignal.any([stopping.signal, wait.signal]),
-        })
-      let outcome = await runOnce()
-      const retriedBefore =
-        store.getCheckRun(input.checkRunId)?.checks[input.position]?.retried !== undefined
-      if (outcome.kind === 'missing' && outcome.retryable && !retriedBefore) {
-        await rename(input.log, firstReportLog(input.log))
-        store.checkRetried(input.checkRunId, input.position, {
-          reason: outcome.reason,
-          durationMs: outcome.durationMs,
-        })
-        await store.persisted()
-        const first = outcome.durationMs
-        const again = await runOnce()
-        outcome =
-          again.kind === 'interrupted' ? again : { ...again, durationMs: again.durationMs + first }
-      }
-      if (outcome.kind === 'finished' && outcome.state === 'passed') {
-        const key = await changeKey(repos, input.check)
-        if (key !== undefined) store.recordCheckChangeKey(input.checkRunId, input.position, key)
-      }
-      return outcome
-    } finally {
-      if (instructionWaits.get(task.id) === wait) instructionWaits.delete(task.id)
-    }
-  }
-
-  async function checkReportMissing(
-    taskId: string,
-    checkRunId: string,
-    missing: NonNullable<CheckRunnerResult['missing']>,
-    asked?: string,
-  ): Promise<'retry' | 'failed' | 'interrupted'> {
-    const wait = new AbortController()
-    instructionWaits.set(taskId, wait)
-    const signal = AbortSignal.any([stopping.signal, wait.signal])
-    try {
-      const task = find(taskId)
-      const run = store.getCheckRun(checkRunId)
-      const fixing = missing.check.fix === true && run?.trigger === 'validate'
-      const question = asked === undefined ? undefined : store.getComment(asked)
-      if (asked !== undefined && (!question || question.answer)) return 'interrupted'
-      return await reportAnswer(
-        task,
-        signal,
-        question ?? (await askCheckReport(task, checkRunId, missing, fixing)),
-      )
-    } finally {
-      if (instructionWaits.get(taskId) === wait) instructionWaits.delete(taskId)
-    }
-  }
-
-  async function retriedReports(
-    task: StoredTask,
-    checkRunId: string,
-    missing: NonNullable<CheckRunnerResult['missing']>,
-  ): Promise<Attachment[]> {
-    const save = options.saveAttachment
-    if (!save) return []
-    const log = checkLog(task, checkRunId, missing.position)
-    const reports = [
-      { file: firstReportLog(log), name: `${missing.check.name} · first report.txt` },
-      { file: log, name: `${missing.check.name} · retry report.txt` },
-    ]
-    const attachments: Attachment[] = []
-    for (const report of reports) {
-      const copy = path.join(path.dirname(log), `.attach-${randomUUID()}`)
-      try {
-        await copyFile(report.file, copy)
-        attachments.push(await save(copy, report.name, 'text/plain'))
-      } catch (error) {
-        console.error(`couldn’t attach ${task.displayId}’s check report:`, error)
-      } finally {
-        await rm(copy, { force: true })
-      }
-    }
-    return attachments
-  }
-
-  async function askCheckReport(
-    task: StoredTask,
-    checkRunId: string,
-    missing: NonNullable<CheckRunnerResult['missing']>,
-    fixing: boolean,
-  ): Promise<Comment> {
-    const retried = store.getCheckRun(checkRunId)?.checks[missing.position]?.retried !== undefined
-    const attachments = retried ? await retriedReports(task, checkRunId, missing) : []
-    const question = store.postComment({
-      taskId: task.id,
-      kind: 'question',
-      author: { kind: 'ted' },
-      title: `An instruction check didn’t report: ${missing.check.name}`,
-      body: [
-        `The instruction check “${missing.check.name}” has no report: ${missing.reason}. Ted didn’t count it as passed or failed, and the Task waits in ${stageTitle(task.stage)}.`,
-        ...(retried
-          ? [
-              `Ted already ran it again on its own after its first run, which had no verdict either. ${attachments.length === 2 ? 'The first report and the latest are attached.' : 'The first report and the latest are in the check’s row in the Check run.'}`,
-            ]
-          : []),
-        ...(fixing
-          ? [
-              'Its agent could fix what it found. Any commits it made stay on the branch, and any edits it didn’t commit are left in the worktree.',
-            ]
-          : []),
-        `**${memoryRetryChoice}** starts a new agent for this check. **${memoryFailedChoice}** records it as a failed check, the same as when the agent reports a failure.`,
-      ].join('\n\n'),
-      choices: [memoryRetryChoice, memoryFailedChoice],
-      purpose: { kind: 'check-report' },
-      ...(attachments.length > 0 && { attachments }),
-    })
-    await store.persisted()
-    return question
-  }
-
-  async function reportAnswer(
-    task: StoredTask,
-    signal: AbortSignal,
-    question: Comment,
-  ): Promise<'retry' | 'failed' | 'interrupted'> {
-    const choice = await new Promise<string | undefined>((resolve) => {
-      reportAnswers.set(question.id, resolve)
-      if (signal.aborted) resolve(undefined)
-      else signal.addEventListener('abort', () => resolve(undefined), { once: true })
-    })
-    reportAnswers.delete(question.id)
-    if (choice === undefined) {
-      const open = store.getComment(question.id)
-      if (open && !open.answer && !stopping.signal.aborted) {
-        answerRequest(find(task.id), open, {
-          kind: 'withdrawn',
-          at: new Date().toISOString(),
-          cancelled: true,
-        })
-        await store.persisted()
-      }
-      return 'interrupted'
-    }
-    return choice === memoryFailedChoice ? 'failed' : 'retry'
-  }
-
-  async function answerCheckReport(
-    task: StoredTask,
-    comment: Comment,
-    choice: string | undefined,
-    text: string,
-  ): Promise<Comment> {
-    if (choice !== memoryRetryChoice && choice !== memoryFailedChoice)
-      throw new RequestError(400, `answer with ${memoryRetryChoice} or ${memoryFailedChoice}`)
-    const open = store.getComment(comment.id)
-    if (open?.answer) throw new RequestError(409, 'this request has already been answered')
-    if (!reportAnswers.has(comment.id))
-      throw new RequestError(409, 'Ted is no longer waiting for this answer')
-    const answered = answerRequest(
-      task,
-      comment,
-      { kind: 'answered', at: new Date().toISOString(), choice, ...(text !== '' && { text }) },
-      drafts(task.id),
-    )
-    await store.persisted()
-    reportAnswers.get(comment.id)?.(choice)
-    return store.getComment(answered.id) ?? answered
-  }
-
   function reportAutoMode(factoryId: string, signal: AutoModeSignal): void {
     const ref = { problem: 'auto-mode-unavailable', factoryId }
     if (signal === 'on') {
@@ -4478,9 +4289,24 @@ export function createTasks(options: {
     inBackground: (what, work) => inBackground(what, work),
   })
 
+  const memoryQuestions = createCheckQuestions({
+    store,
+    answerRequest,
+    drafts,
+    find,
+    stopping: stopping.signal,
+  })
+
   const instructionChecks = createInstructionChecks({
     store,
     subAgents,
+    repos: async (task) => checkRepos(task, await taskWorkflow(find(task.id), { fetch: false })),
+    checkLog,
+    ...(options.saveAttachment && { saveAttachment: options.saveAttachment }),
+    answerRequest,
+    drafts,
+    find,
+    stopping: stopping.signal,
     choose: (task, check) =>
       reviewerFor(task, {
         ...(check.agent !== undefined && { agent: check.agent }),
@@ -6691,7 +6517,7 @@ export function createTasks(options: {
         trackerConsents,
         answerCleanupFailure: cleanupStage.answerFailure,
         answerMemoryKill,
-        answerCheckReport,
+        answerCheckReport: instructionChecks.answer,
         withSimulatorRequest: (comment, work) => apps.withSimulatorRequest(comment, work),
         mergeSendBack: (id, findings) =>
           mergeSendBack(id, findings, undefined, false, { counted: false }),
@@ -7378,30 +7204,13 @@ export function createTasks(options: {
           kind: 'question',
           author: { kind: 'ted' },
           title: `This computer ran out of memory again: ${name}`,
-          body: `This computer ran out of memory, so the check “${name}” was stopped for the second time in this Stage. Ted didn’t count either stop as a failure.\n\n**${memoryRetryChoice}** runs it again once memory frees up. **${memoryFailedChoice}** records it as a failed check, the same as when the code fails it.`,
-          choices: [memoryRetryChoice, memoryFailedChoice],
+          body: `This computer ran out of memory, so the check “${name}” was stopped for the second time in this Stage. Ted didn’t count either stop as a failure.\n\n**${checkRetryChoice}** runs it again once memory frees up. **${checkFailedChoice}** records it as a failed check, the same as when the code fails it.`,
+          choices: [checkRetryChoice, checkFailedChoice],
           memoryKill: { checkRunId, position: killed.position },
         })
         await store.persisted()
-        const choice = await new Promise<string | undefined>((resolve) => {
-          memoryAnswers.set(question.id, resolve)
-          if (signal.aborted) resolve(undefined)
-          else signal.addEventListener('abort', () => resolve(undefined), { once: true })
-        })
-        memoryAnswers.delete(question.id)
-        if (choice === undefined) {
-          const open = store.getComment(question.id)
-          if (open && !open.answer && !stopping.signal.aborted) {
-            answerRequest(find(task.id), open, {
-              kind: 'withdrawn',
-              at: new Date().toISOString(),
-              cancelled: true,
-            })
-            await store.persisted()
-          }
-          return 'interrupted'
-        }
-        if (choice === memoryFailedChoice) return 'failed'
+        const answer = await memoryQuestions.wait(question, signal)
+        if (answer !== 'retry') return answer
       }
       return (await memory.freed(signal)) ? 'retry' : 'interrupted'
     } finally {
@@ -7409,25 +7218,13 @@ export function createTasks(options: {
     }
   }
 
-  async function answerMemoryKill(
+  function answerMemoryKill(
     task: StoredTask,
     comment: Comment,
     choice: string | undefined,
     text: string,
   ): Promise<Comment> {
-    if (choice !== memoryRetryChoice && choice !== memoryFailedChoice)
-      throw new RequestError(400, `answer with ${memoryRetryChoice} or ${memoryFailedChoice}`)
-    const open = store.getComment(comment.id)
-    if (open?.answer) throw new RequestError(409, 'this request has already been answered')
-    const answered = answerRequest(
-      task,
-      comment,
-      { kind: 'answered', at: new Date().toISOString(), choice, ...(text !== '' && { text }) },
-      drafts(task.id),
-    )
-    await store.persisted()
-    memoryAnswers.get(comment.id)?.(choice)
-    return store.getComment(answered.id) ?? answered
+    return memoryQuestions.answer(task, comment, choice, text, false)
   }
 
   function postedBy(request: Comment, task: StoredTask, runId: string): boolean {
@@ -8925,7 +8722,7 @@ export function createTasks(options: {
     if (store.heldRuns().some((h) => h.taskId === taskId)) store.releaseTaskRun(taskId)
     checkWaits.get(taskId)?.abort()
     memoryWaits.get(taskId)?.abort()
-    instructionWaits.get(taskId)?.abort()
+    instructionChecks.stop(taskId)
     settingUp.get(taskId)?.abort()
     for (const [key, cancel] of repoSetups) if (key.startsWith(`${taskId}:`)) cancel.abort()
     await beginning.get(taskId)?.catch(() => undefined)
@@ -9931,7 +9728,7 @@ export function createTasks(options: {
       dropWaitingMove(task.id)
       checkWaits.get(task.id)?.abort()
       memoryWaits.get(task.id)?.abort()
-      instructionWaits.get(task.id)?.abort()
+      instructionChecks.stop(task.id)
       subAgents.dropFor(task.id)
       settingUp.get(task.id)?.abort()
       await beginning.get(task.id)?.catch(() => undefined)
@@ -10375,8 +10172,8 @@ export function createTasks(options: {
     lowPriority: () => store.settings().lowPriorityWork,
     memory,
     memoryKilled: checkKilledForMemory,
-    runInstruction: runInstructionCheck,
-    reportMissing: checkReportMissing,
+    runInstruction: instructionChecks.attempt,
+    reportMissing: instructionChecks.ask,
     reportAsked: (taskId) =>
       openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id,
     takeCheckSlot: async (taskId, checkRunId) => {
