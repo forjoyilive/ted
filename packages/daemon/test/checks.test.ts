@@ -39,62 +39,117 @@ import { skipInsideTedSandbox } from './support/ted-sandbox.ts'
 
 expectTypeOf<TedStore>().toExtend<ChecksArea>()
 
-let home: string
-let cleanup: () => Promise<void>
-let scratch: string
-let origin: string
-let daemon: RunningDaemon | undefined
-let testEnded = new AbortController()
+type Trial = {
+  home: string
+  cleanup: () => Promise<void>
+  scratch: string
+  origin: string
+  ready: Promise<void>
+  ended: AbortController
+  daemon: RunningDaemon | undefined
+  starting: Promise<RunningDaemon> | undefined
+  closing: Promise<void> | undefined
+}
+
+// Each test body takes `trial` on its first line and uses only that afterwards: Vitest starts
+// the next test while a timed-out one keeps running, so a later read would get the next test's.
+let trial: Trial
 
 beforeEach(async () => {
-  testEnded = new AbortController()
-  ;({ home, cleanup } = await makeTempHome())
-  scratch = await mkdtemp(path.join(tmpdir(), 'ted-checks-'))
-  origin = await makeOriginRepo(scratch)
+  const own: Trial = {
+    home: '',
+    cleanup: async () => {},
+    scratch: '',
+    origin: '',
+    ready: Promise.resolve(),
+    ended: new AbortController(),
+    daemon: undefined,
+    starting: undefined,
+    closing: undefined,
+  }
+  trial = own
+  own.ready = (async () => {
+    ;({ home: own.home, cleanup: own.cleanup } = await makeTempHome())
+    own.scratch = await mkdtemp(path.join(tmpdir(), 'ted-checks-'))
+    own.origin = await makeOriginRepo(own.scratch)
+  })()
+  await own.ready
 })
 
 afterEach(async () => {
-  testEnded.abort(new Error('the test ended'))
-  const stopping = daemon
-  const [testHome, removeTestHome, testScratch] = [home, cleanup, scratch]
-  daemon = undefined
+  const ending = trial
+  ending.ended.abort(new Error('the test ended'))
+  const { daemon, starting, closing } = ending
+  ending.daemon = undefined
   await cleanUpAll([
-    ['stopping the daemon', () => stopDaemonWithin(stopping)],
-    ['killing Run hosts', () => killRunHosts(testHome, { waitForStart: true })],
-    ['removing the home', removeTestHome],
-    ['removing the scratch folder', () => rm(testScratch, { recursive: true, force: true })],
+    ['finishing setup', () => ending.ready.catch(() => undefined)],
+    [
+      'stopping the daemon',
+      async () => {
+        await closing
+        await stopDaemonWithin(daemon ?? (await starting?.catch(() => undefined)))
+      },
+    ],
+    [
+      'killing Run hosts',
+      async () => {
+        if (ending.home) await killRunHosts(ending.home, { waitForStart: true })
+      },
+    ],
+    ['removing the home', () => ending.cleanup()],
+    [
+      'removing the scratch folder',
+      async () => {
+        if (ending.scratch) await rm(ending.scratch, { recursive: true, force: true })
+      },
+    ],
   ])
 })
 
-async function startTed(load?: Parameters<typeof startDaemon>[0]['load']) {
-  daemon = await startDaemon({
-    home,
+async function startTed(
+  ted: Trial,
+  options: Omit<Parameters<typeof startDaemon>[0], 'home' | 'version'> = {},
+) {
+  ted.ended.signal.throwIfAborted()
+  const starting = startDaemon({
+    home: ted.home,
     version: '9.9.9',
     claudeBin: stubClaudePath,
     codexBin: stubCodexPath,
-    ...(load && { load }),
+    ...options,
   })
-  const client = api(daemon.port, { appKey: daemon.appToken })
+  ted.starting = starting
+  const started = await starting
+  ted.ended.signal.throwIfAborted()
+  ted.starting = undefined
+  ted.daemon = started
+  const client = api(started.port, { appKey: started.appToken })
   const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
     const res = await client.call(method, route, body)
     if (res.status >= 300) throw new Error(`${method} ${route}: ${JSON.stringify(res.body)}`)
     return res.body as T
   }
-  return { ...client, ok }
+  return { ...client, ok, ted }
 }
 
 type Client = Awaited<ReturnType<typeof startTed>>
 
-async function stopTed() {
-  await daemon?.stop()
-  daemon = undefined
+async function stopTed(ted: Trial) {
+  const stopping = ted.daemon
+  ted.daemon = undefined
+  ted.closing = stopping?.stop()
+  await ted.closing
 }
 
 // A wait for a Task's trip through its Stages lasts as long as the test may, and ends with
 // the test: Vitest doesn't stop a test that timed out, so a late result would act on the next one.
 const tripMs = 180_000
-const tripWait = <T>(check: () => Promise<T | undefined> | T | undefined, what: string) => {
-  const ended = testEnded.signal
+const tripWait = <T>(
+  ted: Trial,
+  check: () => Promise<T | undefined> | T | undefined,
+  what: string,
+) => {
+  const ended = ted.ended.signal
   return waitUntil(
     async () => {
       ended.throwIfAborted()
@@ -110,8 +165,13 @@ const tripWait = <T>(check: () => Promise<T | undefined> | T | undefined, what: 
 const steps = (...list: unknown[]) => JSON.stringify({ steps: list })
 const advance = { run: ['ted', 'outcome', 'advance'] }
 
-const workflow = (checks: string, extra: Record<string, string> = {}, settings: string[] = []) =>
-  commitToOrigin(scratch, {
+const workflow = (
+  ted: Trial,
+  checks: string,
+  extra: Record<string, string> = {},
+  settings: string[] = [],
+) =>
+  commitToOrigin(ted.scratch, {
     '.gitignore': 'stub-*\n',
     '.ted/workflow.yaml': [
       'version: 1',
@@ -127,7 +187,10 @@ const workflow = (checks: string, extra: Record<string, string> = {}, settings: 
   })
 
 async function startTask(client: Client, title: string, bypass = false): Promise<Task> {
-  const factory = await client.ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'NB' })
+  const factory = await client.ok<Factory>('POST', '/dev/factories', {
+    repo: client.ted.origin,
+    key: 'NB',
+  })
   if (bypass)
     await client.ok('PUT', `/factories/${factory.id}/permissions`, {
       mode: 'bypass',
@@ -145,10 +208,14 @@ const checkRuns = (client: Client, task: Task) =>
   client.ok<CheckRun[]>('GET', `/tasks/${task.id}/check-runs`)
 
 const finishedRuns = (client: Client, task: Task, count: number) =>
-  tripWait(async () => {
-    const runs = (await checkRuns(client, task)).filter((r) => r.finishedAt !== undefined)
-    return runs.length >= count ? runs : undefined
-  }, `${count} finished Check runs`)
+  tripWait(
+    client.ted,
+    async () => {
+      const runs = (await checkRuns(client, task)).filter((r) => r.finishedAt !== undefined)
+      return runs.length >= count ? runs : undefined
+    },
+    `${count} finished Check runs`,
+  )
 
 const userMessages = async (client: Client, runId: string) =>
   (await client.getRun(runId)).conversation.flatMap((e) => {
@@ -164,7 +231,8 @@ const leadMessages = async (client: Client, task: Task) => {
 }
 
 const worktreeFile = async (client: Client, task: Task, name: string) => {
-  const repo = await waitUntil(
+  const repo = await tripWait(
+    client.ted,
     async () => (await getTask(client, task.id))?.repos[0],
     `${task.displayId}’s worktree`,
   )
@@ -181,14 +249,16 @@ const counter =
 
 describe('Checks at Validate entry', () => {
   test('a failed Check at Validate entry returns the Task to Work counted, with its output and no Validate instructions, and Ted merges the latest main into the branch on the way, so a fix already on main passes; the passing run is the one Validate uses', async () => {
+    const ted = trial
     await workflow(
+      ted,
       [
         '      - { name: Typecheck, run: "echo typed" }',
         '      - { name: Tests, run: "if [ -e fix.txt ]; then echo ok; else while [ ! -e stub-moved ]; do sleep 0.1; done; seq 1 300; echo token ghp_abcdefghijklmnopqrstuvwxyz0123; exit 1; fi" }',
         '      - { name: Lint, run: "echo linted" }',
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const work =
       'echo x > work.txt; git add work.txt; git -c user.name=T -c user.email=t@example.com commit -qm work || true'
     const task = await startTask(
@@ -196,16 +266,21 @@ describe('Checks at Validate entry', () => {
       steps({ everyMessage: [{ run: ['sh', '-c', work] }, advance] }, advance),
     )
     await tripWait(
+      ted,
       async () => ((await checkRuns(client, task)).length > 0 ? true : undefined),
       'the first Check run to start',
     )
-    await commitToOrigin(scratch, { 'fix.txt': 'fixed\n' })
+    await commitToOrigin(ted.scratch, { 'fix.txt': 'fixed\n' })
     await writeFile(await worktreeFile(client, task, 'stub-moved'), '')
 
-    await tripWait(async () => {
-      const stage = (await getTask(client, task.id))?.stage
-      return stage === 'merge' || stage === 'done' || undefined
-    }, 'the Task to pass Validate')
+    await tripWait(
+      ted,
+      async () => {
+        const stage = (await getTask(client, task.id))?.stage
+        return stage === 'merge' || stage === 'done' || undefined
+      },
+      'the Task to pass Validate',
+    )
     const [first, second, ...more] = await checkRuns(client, task)
     expect(more).toEqual([])
     expect(first?.trigger).toBe('validate')
@@ -273,7 +348,8 @@ describe('Checks at Validate entry', () => {
   }, 90_000)
 
   test('Check returns count toward Validate’s limit; at the limit Ted asks Keep going or Stop the Task, and each does what it says', async () => {
-    await commitToOrigin(scratch, {
+    const ted = trial
+    await commitToOrigin(ted.scratch, {
       '.gitignore': 'stub-*\n',
       '.ted/workflow.yaml': [
         'version: 1',
@@ -287,7 +363,7 @@ describe('Checks at Validate entry', () => {
         '',
       ].join('\n'),
     })
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -299,6 +375,7 @@ describe('Checks at Validate entry', () => {
     )
     const open = () =>
       tripWait(
+        ted,
         async () =>
           (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
             (c) => c.kind === 'question' && c.answer === undefined,
@@ -346,10 +423,14 @@ describe('Checks at Validate entry', () => {
       action: 'answer',
       choice: 'Stop the Task',
     })
-    const stopped = await waitUntil(async () => {
-      const current = await getTask(client, task.id)
-      return current?.status?.kind === 'stopped' && current.stage === 'work' ? current : undefined
-    }, 'the Task to stop in Work')
+    const stopped = await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.status?.kind === 'stopped' && current.stage === 'work' ? current : undefined
+      },
+      'the Task to stop in Work',
+    )
     expect(stopped).toMatchObject({ stage: 'work', backToWork: { count: 1, limit: 1 } })
     expect(
       (await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)).map((b) => b.round),
@@ -380,14 +461,20 @@ const committingLead = () =>
   steps({ everyMessage: [{ run: commit('work.txt', 'Work') }, advance] }, advance)
 
 const passedValidate = (client: Client, task: Task) =>
-  tripWait(async () => {
-    const stage = (await getTask(client, task.id))?.stage
-    return stage === 'merge' || stage === 'done' || undefined
-  }, 'the Task to pass Validate')
+  tripWait(
+    client.ted,
+    async () => {
+      const stage = (await getTask(client, task.id))?.stage
+      return stage === 'merge' || stage === 'done' || undefined
+    },
+    'the Task to pass Validate',
+  )
 
 describe('Instruction Checks at Validate', () => {
   test('a fixing instruction Check runs before the commands and commits its fix; the commands run once on the fixed code, a fix under .ted/ adds the Ted settings Check to the same Check run, the report-only one runs after them, and the report lists the commit', async () => {
+    const ted = trial
     await workflow(
+      ted,
       [
         '      - { name: Tests, run: "test -e .ted/notes.md && echo ok" }',
         instructionCheck(
@@ -405,7 +492,7 @@ describe('Instruction Checks at Validate', () => {
         ),
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     await passedValidate(client, task)
 
@@ -436,8 +523,10 @@ describe('Instruction Checks at Validate', () => {
   }, 120_000)
 
   test('a passed instruction Check isn’t rerun while the Task’s changes stay the same, and a failed command still returns the Task to Work', async () => {
+    const ted = trial
     const flag = 'stub-failed-once'
     await workflow(
+      ted,
       [
         `      - { name: Tests, run: "if [ -e '${flag}' ]; then echo ok; else touch '${flag}'; exit 1; fi" }`,
         instructionCheck(
@@ -447,7 +536,7 @@ describe('Instruction Checks at Validate', () => {
         ),
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     await passedValidate(client, task)
 
@@ -473,7 +562,9 @@ describe('Instruction Checks at Validate', () => {
   }, 120_000)
 
   test('a report-only instruction Check that changes files fails, and its report is the Findings the Task returns to Work with', async () => {
+    const ted = trial
     await workflow(
+      ted,
       instructionCheck(
         'Stray',
         // The send-back quotes this instruction to the stub Task Lead, which runs these steps
@@ -486,7 +577,7 @@ describe('Instruction Checks at Validate', () => {
         ),
       ),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     await passedValidate(client, task)
 
@@ -508,18 +599,24 @@ describe('Instruction Checks at Validate', () => {
   }, 120_000)
 
   test('an instruction Check with no verdict is retried once and then asks the user, and the question and the waiting Check survive a restart, which asks again when the question is gone: Try again starts a new Check run that also retries once, Count it as failed is a failed Check; Run now runs one on a chosen Task without a failure case', async () => {
+    const ted = trial
     await workflow(
+      ted,
       instructionCheck('Silent', steps({ say: 'I looked around.' }, { endTurn: true })),
     )
-    let client = await startTed()
+    let client = await startTed(ted)
     const task = await startTask(client, committingLead())
     const question = (n: number) =>
-      tripWait(async () => {
-        const asked = (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).filter(
-          (c) => c.purpose?.kind === 'check-report',
-        )
-        return asked.length >= n && asked[n - 1]?.answer === undefined ? asked[n - 1] : undefined
-      }, `no-report question ${n}`)
+      tripWait(
+        ted,
+        async () => {
+          const asked = (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).filter(
+            (c) => c.purpose?.kind === 'check-report',
+          )
+          return asked.length >= n && asked[n - 1]?.answer === undefined ? asked[n - 1] : undefined
+        },
+        `no-report question ${n}`,
+      )
 
     const first = await question(1)
     expect(first).toMatchObject({
@@ -549,6 +646,7 @@ describe('Instruction Checks at Validate', () => {
       taskId: task.id,
     })
     const tried = await tripWait(
+      ted,
       async () =>
         (
           await client.ok<{ tries: { name: string; state: string }[] }>(
@@ -579,9 +677,9 @@ describe('Instruction Checks at Validate', () => {
     expect(
       (await threadEvents(client, task)).filter((e) => e.text.includes('Check · Quick look')),
     ).toEqual([])
-    await hostsStarted(home)
-    await stopTed()
-    client = await startTed()
+    await hostsStarted(ted.home)
+    await stopTed(ted)
+    client = await startTed(ted)
     const [waiting, ...rerun] = await checkRuns(client, task)
     expect(rerun).toEqual([])
     expect(waiting?.finishedAt).toBeUndefined()
@@ -593,8 +691,8 @@ describe('Instruction Checks at Validate', () => {
     expect(await agentsStarted()).toBe(2)
     expect((await getTask(client, task.id))?.stage).toBe('validate')
 
-    await stopTed()
-    const stopped = await openStore({ directory: tedPaths(home).store })
+    await stopTed(ted)
+    const stopped = await openStore({ directory: tedPaths(ted.home).store })
     stopped.answerComment(first?.id ?? '', {
       kind: 'withdrawn',
       at: new Date().toISOString(),
@@ -602,7 +700,7 @@ describe('Instruction Checks at Validate', () => {
     })
     await stopped.persisted()
     await stopped.close()
-    client = await startTed()
+    client = await startTed(ted)
     const asked = await question(2)
     expect(asked).toMatchObject({
       title: first?.title,
@@ -637,22 +735,29 @@ describe('Instruction Checks at Validate', () => {
       retried: 'it ended without a result line',
     })
     expect(
-      await waitUntil(async () => {
-        const backs = await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)
-        return backs.length > 0 ? backs : undefined
-      }, 'the return to Work'),
+      await tripWait(
+        ted,
+        async () => {
+          const backs = await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)
+          return backs.length > 0 ? backs : undefined
+        },
+        'the return to Work',
+      ),
     ).toMatchObject([{ cause: 'check', checkRunId: failed?.id }])
   }, 180_000)
 
   test('an instruction Check whose agent runs past its timeout is stopped and ends as no report, and Count it as failed returns the Task to Work', async () => {
+    const ted = trial
     await workflow(
+      ted,
       instructionCheck('Slow', steps({ waitFor: 'stub-never' }, { endTurn: true }), [
         'timeout: 1s',
       ]),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     const asked = await tripWait(
+      ted,
       async () =>
         (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
           (c) => c.purpose?.kind === 'check-report' && c.answer === undefined,
@@ -664,7 +769,8 @@ describe('Instruction Checks at Validate', () => {
       choices: ['Try again', 'Count it as failed'],
     })
     expect(asked.body).toContain('The instruction check “Slow” has no report: timed out after 1s.')
-    const agent = await waitUntil(
+    const agent = await tripWait(
+      ted,
       async () =>
         (await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)).find(
           (r) => r.name === 'Check · Slow' && r.state === 'finished',
@@ -690,24 +796,31 @@ describe('Instruction Checks at Validate', () => {
     )
     expect(report.text).toContain('No report: timed out after 1s.')
     expect(
-      await waitUntil(async () => {
-        const backs = await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)
-        return backs.length > 0 ? backs : undefined
-      }, 'the return to Work'),
+      await tripWait(
+        ted,
+        async () => {
+          const backs = await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)
+          return backs.length > 0 ? backs : undefined
+        },
+        'the return to Work',
+      ),
     ).toMatchObject([{ cause: 'check', checkRunId: failed?.id }])
   }, 120_000)
 
   test('an instruction Check that names Pi without a model ends at once as no report, with the reason', async () => {
+    const ted = trial
     await workflow(
+      ted,
       [
         '      - name: Pi check',
         `        instruction: ${yamlText(steps({ endTurn: true }))}`,
         '        agent: pi',
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     const asked = await tripWait(
+      ted,
       async () =>
         (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
           (c) => c.purpose?.kind === 'check-report' && c.answer === undefined,
@@ -720,7 +833,9 @@ describe('Instruction Checks at Validate', () => {
   }, 120_000)
 
   test('an instruction Check with no verdict runs once more on its own, and a pass on the retry passes the Check; the row and both reports show the retry', async () => {
+    const ted = trial
     await workflow(
+      ted,
       instructionCheck(
         'Flaky',
         steps(
@@ -730,7 +845,7 @@ describe('Instruction Checks at Validate', () => {
         ),
       ),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     const [run] = await finishedRuns(client, task, 1)
     expect(run?.outcome).toBe('passed')
@@ -764,7 +879,9 @@ describe('Instruction Checks at Validate', () => {
   }, 120_000)
 
   test('an instruction Check whose agent crashes before reporting runs once more, and an explicit fail is never retried', async () => {
+    const ted = trial
     await workflow(
+      ted,
       [
         instructionCheck(
           'Crashy',
@@ -786,7 +903,7 @@ describe('Instruction Checks at Validate', () => {
         ),
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     const [run] = await finishedRuns(client, task, 1)
     expect(run?.outcome).toBe('failed')
@@ -807,15 +924,18 @@ describe('Instruction Checks at Validate', () => {
   }, 120_000)
 
   test('an instruction Check whose agent reports Result: fail and then crashes is not retried', async () => {
+    const ted = trial
     await workflow(
+      ted,
       instructionCheck(
         'Failing',
         steps({ say: 'Found a problem.\nResult: fail' }, { run: ['sh', '-c', 'kill -9 $PPID'] }),
       ),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(client, committingLead())
     const asked = await tripWait(
+      ted,
       async () =>
         (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
           (c) => c.purpose?.kind === 'check-report',
@@ -836,17 +956,21 @@ describe('Instruction Checks at Validate', () => {
 
 describe('Checks killed for lack of memory', () => {
   test('a Check killed while memory is low isn’t a failure and runs again once memory frees up; a second kill asks the user, and Count it as failed is a failed Check that returns the Task to Work', async () => {
+    const ted = trial
     await workflow(
+      ted,
       `      - { name: Tests, run: "n=$(cat stub-n 2>/dev/null || echo 0); n=$((n+1)); echo $n > stub-n; if [ $n -le 2 ]; then while [ ! -e stub-go-$n ]; do sleep 0.05; done; kill -9 $$; fi; echo ok" }`,
     )
     let memory = 0.05
     let reads = 0
-    const client = await startTed({
-      memoryAvailable: () => {
-        reads++
-        return memory
+    const client = await startTed(ted, {
+      load: {
+        memoryAvailable: () => {
+          reads++
+          return memory
+        },
+        checkEveryMs: 50,
       },
-      checkEveryMs: 50,
     })
     await client.ok('PATCH', '/settings', { waitWhenBusy: false })
     const task = await startTask(
@@ -856,16 +980,21 @@ describe('Checks killed for lack of memory', () => {
     const counter = await worktreeFile(client, task, 'stub-n')
     const started = (n: number) =>
       tripWait(
+        ted,
         async () => (await readFile(counter, 'utf8').catch(() => '')).trim() === String(n),
         `Check attempt ${n} to start`,
       )
     const killed = (n: number) =>
-      waitUntil(async () => {
-        const lines = (await threadEvents(client, task)).filter((e) =>
-          e.text.includes('ran out of memory, so the check “Tests” was stopped'),
-        )
-        return lines.length >= n ? lines : undefined
-      }, `memory kill ${n} in the thread`)
+      tripWait(
+        ted,
+        async () => {
+          const lines = (await threadEvents(client, task)).filter((e) =>
+            e.text.includes('ran out of memory, so the check “Tests” was stopped'),
+          )
+          return lines.length >= n ? lines : undefined
+        },
+        `memory kill ${n} in the thread`,
+      )
 
     await started(1)
     await writeFile(path.join(path.dirname(counter), 'stub-go-1'), '')
@@ -881,10 +1010,11 @@ describe('Checks killed for lack of memory', () => {
     await started(2)
     memory = 0.05
     const before = reads
-    await waitUntil(async () => reads >= before + 2 || undefined, 'a low memory reading')
+    await tripWait(ted, async () => reads >= before + 2 || undefined, 'a low memory reading')
     await writeFile(path.join(path.dirname(counter), 'stub-go-2'), '')
     await killed(2)
-    const question = await waitUntil(
+    const question = await tripWait(
+      ted,
       async () =>
         (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).find(
           (c) => c.kind === 'question' && c.answer === undefined,
@@ -920,7 +1050,8 @@ describe('Checks killed for lack of memory', () => {
 
 describe('Checks at Validate', () => {
   test('Validate entered from Review runs the Checks again, and a failure there returns the Task to Work counted', async () => {
-    await commitToOrigin(scratch, {
+    const ted = trial
+    await commitToOrigin(ted.scratch, {
       '.gitignore': 'stub-*\n',
       '.ted/workflow.yaml': [
         'version: 1',
@@ -935,9 +1066,9 @@ describe('Checks at Validate', () => {
         '',
       ].join('\n'),
     })
-    const findings = path.join(scratch, 'findings.md')
+    const findings = path.join(ted.scratch, 'findings.md')
     await writeFile(findings, 'Check it again.\n')
-    const client = await startTed()
+    const client = await startTed(ted)
     const script = [
       counter,
       'case $n in',
@@ -963,7 +1094,8 @@ describe('Checks at Validate', () => {
       ['Tests', 'failed'],
       ['Lint', 'not-run'],
     ])
-    const failure = await waitUntil(
+    const failure = await tripWait(
+      ted,
       async () => (await client.ok<FailureCase[]>('GET', `/tasks/${task.id}/failures`))[0],
       'failure evidence',
     )
@@ -973,7 +1105,8 @@ describe('Checks at Validate', () => {
     expect(failure.evidence).not.toContain('ghp_abcdefghij')
     expect(failure.evidence).toMatch(/Full output: .*checks.*2\.log/)
     expect(failure.evidence.match(/Full output: /g)).toHaveLength(1)
-    await waitUntil(
+    await tripWait(
+      ted,
       async () =>
         (await leadMessages(client, task)).some(
           (m) =>
@@ -1003,13 +1136,15 @@ describe('Checks at Validate', () => {
   }, 120_000)
 
   test('a Check past its timeout fails and the Checks after it don’t run', async () => {
+    const ted = trial
     await workflow(
+      ted,
       [
         '      - { name: Tests, run: "sleep 30", timeout: 1s }',
         '      - { name: Lint, run: "echo linted" }',
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1025,7 +1160,8 @@ describe('Checks at Validate', () => {
       ['Tests', 'timed-out'],
       ['Lint', 'not-run'],
     ])
-    const failed = await waitUntil(
+    const failed = await tripWait(
+      ted,
       async () =>
         (await leadMessages(client, task)).find((m) =>
           m.includes('# Send-back 1 of 5 from Validate'),
@@ -1038,8 +1174,9 @@ describe('Checks at Validate', () => {
   }, 90_000)
 
   test('a Check whose command isn’t found raises the setup-suggested banner', async () => {
-    await workflow('      - { name: E2E, run: "ted-no-such-command-xyz --all" }')
-    const client = await startTed()
+    const ted = trial
+    await workflow(ted, '      - { name: E2E, run: "ted-no-such-command-xyz --all" }')
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1061,8 +1198,9 @@ describe('Checks at Validate', () => {
   }, 90_000)
 
   test('Checks in a repo the Task didn’t change are skipped', async () => {
-    await workflow('      - { name: Tests, run: "touch ran.txt" }')
-    const client = await startTed()
+    const ted = trial
+    await workflow(ted, '      - { name: Tests, run: "touch ran.txt" }')
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps({ everyMessage: [{ endTurn: true }] }, advance, advance),
@@ -1071,41 +1209,52 @@ describe('Checks at Validate', () => {
     const [run] = await finishedRuns(client, task, 1)
     expect(states(run)).toEqual([['Tests', 'skipped']])
     expect(run?.outcome).toBe('passed')
-    const messages = await waitUntil(async () => {
-      const all = await leadMessages(client, task)
-      return all.some((m) => m.includes('None failed')) ? all : undefined
-    }, 'the Validate instructions')
+    const messages = await tripWait(
+      ted,
+      async () => {
+        const all = await leadMessages(client, task)
+        return all.some((m) => m.includes('None failed')) ? all : undefined
+      },
+      'the Validate instructions',
+    )
     expect(messages.at(-1)).toContain('– Tests · skipped, no changes')
     expect(await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)).toEqual([])
   }, 90_000)
 
   test('with no Checks, Validate gets its instructions straight away', async () => {
-    await workflow('')
-    const client = await startTed()
+    const ted = trial
+    await workflow(ted, '')
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps({ everyMessage: [{ endTurn: true }] }, advance, advance),
     )
 
-    await tripWait(async () => {
-      const all = await leadMessages(client, task)
-      return all.some((m) => m.includes('Ted moved this Task to Validate')) || undefined
-    }, 'the Validate instructions')
+    await tripWait(
+      ted,
+      async () => {
+        const all = await leadMessages(client, task)
+        return all.some((m) => m.includes('Ted moved this Task to Validate')) || undefined
+      },
+      'the Validate instructions',
+    )
     expect(await checkRuns(client, task)).toEqual([])
     const banners = await client.ok<Banner[]>('GET', '/banners')
     expect(banners.some((b) => b.problem === 'no-checks')).toBe(true)
   }, 90_000)
 
   test('while Checks run the Task says which Check, without Working or a working slot', async () => {
-    const go = path.join(scratch, 'go')
+    const ted = trial
+    const go = path.join(ted.scratch, 'go')
     await workflow(
+      ted,
       [
         '      - { name: Typecheck, run: "echo typed" }',
         `      - { name: Tests, run: "while [ ! -e '${go}' ]; do sleep 0.05; done" }`,
         '      - { name: Lint, run: "echo linted" }',
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1116,13 +1265,17 @@ describe('Checks at Validate', () => {
       ),
     )
 
-    const running = await tripWait(async () => {
-      const current = await getTask(client, task.id)
-      return current?.activity?.includes('Tests') &&
-        current.runs.every((r) => r.state !== 'working')
-        ? current
-        : undefined
-    }, 'the Checks to start and the Task Lead to end its turn')
+    const running = await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.activity?.includes('Tests') &&
+          current.runs.every((r) => r.state !== 'working')
+          ? current
+          : undefined
+      },
+      'the Checks to start and the Task Lead to end its turn',
+    )
     expect(running.activity).toBe('Running checks · Tests (2 of 3)')
     expect(running.status).toBeUndefined()
     expect(running.checksActive).toBe(true)
@@ -1143,8 +1296,9 @@ describe('Checks at Validate', () => {
   }, 90_000)
 
   test('a Task whose changes touch .ted/ gets the Ted settings Check', async () => {
-    await workflow('      - { name: Typecheck, run: "echo typed" }')
-    const client = await startTed()
+    const ted = trial
+    await workflow(ted, '      - { name: Typecheck, run: "echo typed" }')
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1171,10 +1325,12 @@ describe('Checks at Validate', () => {
 
 describe('Checks across restarts', () => {
   test('Resume is refused while interrupted Validate Checks are being prepared again', async () => {
+    const ted = trial
     await workflow(
+      ted,
       '      - { name: Tests, run: "echo run >> stub-count; while [ ! -e stub-go ]; do sleep 0.05; done" }',
     )
-    let client = await startTed()
+    let client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1186,7 +1342,8 @@ describe('Checks across restarts', () => {
     )
     const count = await worktreeFile(client, task, 'stub-count')
     const go = path.join(path.dirname(count), 'stub-go')
-    await waitUntil(
+    await tripWait(
+      ted,
       () =>
         readFile(count, 'utf8').then(
           (text) => text === 'run\n',
@@ -1196,11 +1353,11 @@ describe('Checks across restarts', () => {
     )
     const lead = (await getTask(client, task.id))?.leadRunId
     await client.ok('POST', '/shutdown', {})
-    await daemon?.stop()
+    await stopTed(ted)
 
-    const preparing = path.join(scratch, 'preparing')
-    const release = path.join(scratch, 'release')
-    const program = path.join(scratch, 'sandbox-prepare')
+    const preparing = path.join(ted.scratch, 'preparing')
+    const release = path.join(ted.scratch, 'release')
+    const program = path.join(ted.scratch, 'sandbox-prepare')
     const sandboxProgram =
       process.env.TED_SANDBOX_BIN ??
       (process.platform === 'darwin' ? '/usr/bin/sandbox-exec' : 'bwrap')
@@ -1212,8 +1369,9 @@ describe('Checks across restarts', () => {
     const previous = process.env.TED_SANDBOX_BIN
     process.env.TED_SANDBOX_BIN = program
     try {
-      client = await startTed()
-      await waitUntil(
+      client = await startTed(ted)
+      await tripWait(
+        ted,
         () =>
           readFile(preparing, 'utf8').then(
             () => true,
@@ -1230,7 +1388,8 @@ describe('Checks across restarts', () => {
       expect(during?.checksActive).toBe(true)
       expect((await client.ok<Activity>('GET', '/activity')).checksRunning).toBe(1)
       await writeFile(release, '')
-      await waitUntil(
+      await tripWait(
+        ted,
         async () => (await checkRuns(client, task)).length === 2,
         'the replacement Check',
       )
@@ -1238,7 +1397,8 @@ describe('Checks across restarts', () => {
       expect((await client.ok<Activity>('GET', '/activity')).checksRunning).toBe(1)
       await writeFile(go, '')
       await finishedRuns(client, task, 2)
-      await waitUntil(
+      await tripWait(
+        ted,
         async () => (await getTask(client, task.id))?.canResume,
         'Resume after Checks finish',
       )
@@ -1252,11 +1412,13 @@ describe('Checks across restarts', () => {
   }, 60_000)
 
   test('Checks cut short by a daemon restart run again from the start', async () => {
-    const go = path.join(scratch, 'go')
+    const ted = trial
+    const go = path.join(ted.scratch, 'go')
     await workflow(
+      ted,
       `      - { name: Tests, run: "echo run >> stub-count; while [ ! -e '${go}' ]; do sleep 0.05; done" }`,
     )
-    let client = await startTed()
+    let client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1268,6 +1430,7 @@ describe('Checks across restarts', () => {
     )
     const count = await worktreeFile(client, task, 'stub-count')
     await tripWait(
+      ted,
       () =>
         readFile(count, 'utf8').then(
           (t) => t === 'run\n' || undefined,
@@ -1276,9 +1439,10 @@ describe('Checks across restarts', () => {
       'the Check to start',
     )
 
-    await daemon?.stop()
-    client = await startTed()
+    await stopTed(ted)
+    client = await startTed(ted)
     await tripWait(
+      ted,
       () =>
         readFile(count, 'utf8').then(
           (t) => t === 'run\nrun\n' || undefined,
@@ -1291,18 +1455,24 @@ describe('Checks across restarts', () => {
     const [first, second] = await finishedRuns(client, task, 2)
     expect(first?.outcome).toBe('interrupted')
     expect(second?.outcome).toBe('passed')
-    await waitUntil(async () => {
-      const all = await leadMessages(client, task)
-      return all.some((m) => m.includes('None failed')) || undefined
-    }, 'the Validate instructions')
+    await tripWait(
+      ted,
+      async () => {
+        const all = await leadMessages(client, task)
+        return all.some((m) => m.includes('None failed')) || undefined
+      },
+      'the Validate instructions',
+    )
   }, 90_000)
 
   test('a Validate entry Check run that failed just before a restart is finished at start: Ted records its failure case and returns the Task to Work once', async () => {
-    const go = path.join(scratch, 'go')
+    const ted = trial
+    const go = path.join(ted.scratch, 'go')
     await workflow(
+      ted,
       `      - { name: Tests, run: "echo run >> stub-count; while [ ! -e '${go}' ]; do sleep 0.05; done; exit 1" }`,
     )
-    let client = await startTed()
+    let client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1315,6 +1485,7 @@ describe('Checks across restarts', () => {
     )
     const count = await worktreeFile(client, task, 'stub-count')
     await tripWait(
+      ted,
       () =>
         readFile(count, 'utf8').then(
           (t) => t === 'run\n' || undefined,
@@ -1323,24 +1494,31 @@ describe('Checks across restarts', () => {
       'the Check to start',
     )
     const [run] = await checkRuns(client, task)
-    await waitUntil(async () => {
-      const current = await getTask(client, task.id)
-      return current?.runs.every((r) => r.state !== 'working') ? current : undefined
-    }, 'the Task Lead to end its turn')
-    await hostsStarted(home)
-    await daemon?.stop()
-    daemon = undefined
-    const store = await openStore({ directory: tedPaths(home).store })
+    await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.runs.every((r) => r.state !== 'working') ? current : undefined
+      },
+      'the Task Lead to end its turn',
+    )
+    await hostsStarted(ted.home)
+    await stopTed(ted)
+    const store = await openStore({ directory: tedPaths(ted.home).store })
     store.checkFinished(run?.id ?? '', 0, { state: 'failed', exitCode: 1, durationMs: 10 })
     store.finishChecks(run?.id ?? '', 'failed')
     await store.persisted()
     await store.close()
 
-    client = await startTed()
-    const back = await waitUntil(async () => {
-      const current = await getTask(client, task.id)
-      return current?.stage === 'work' && current.checksActive !== true ? current : undefined
-    }, 'the Task to return to Work')
+    client = await startTed(ted)
+    const back = await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.stage === 'work' && current.checksActive !== true ? current : undefined
+      },
+      'the Task to return to Work',
+    )
     expect(back.backToWork).toEqual({ count: 1, limit: 5 })
     expect(await client.ok<SendBack[]>('GET', `/tasks/${task.id}/send-backs`)).toMatchObject([
       {
@@ -1357,7 +1535,8 @@ describe('Checks across restarts', () => {
       { kind: 'factory-check', checkRunId: run?.id, position: 0 },
     ])
     expect((await checkRuns(client, task)).map((r) => r.outcome)).toEqual(['failed'])
-    const told = await waitUntil(
+    const told = await tripWait(
+      ted,
       async () =>
         (await leadMessages(client, task)).find((m) =>
           m.includes('# Send-back 1 of 5 from Validate'),
@@ -1371,22 +1550,26 @@ describe('Checks across restarts', () => {
 
 describe('Hand-off Checks from before the upgrade', () => {
   test('an unfinished hand-off Check run is marked interrupted at start and not run again, and the Task Lead is told to report again', async () => {
-    await workflow('      - { name: Tests, run: "echo run >> stub-count" }')
-    let client = await startTed()
+    const ted = trial
+    await workflow(ted, '      - { name: Tests, run: "echo run >> stub-count" }')
+    let client = await startTed(ted)
     const task = await startTask(
       client,
       steps({ everyMessage: [{ endTurn: true }] }, advance, { endTurn: true }),
     )
-    await waitUntil(async () => {
-      const current = await getTask(client, task.id)
-      return current?.stage === 'work' && current.runs.every((r) => r.state !== 'working')
-        ? current
-        : undefined
-    }, 'the Task Lead to wait in Work')
-    await hostsStarted(home)
-    await daemon?.stop()
-    daemon = undefined
-    const store = await openStore({ directory: tedPaths(home).store })
+    await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.stage === 'work' && current.runs.every((r) => r.state !== 'working')
+          ? current
+          : undefined
+      },
+      'the Task Lead to wait in Work',
+    )
+    await hostsStarted(ted.home)
+    await stopTed(ted)
+    const store = await openStore({ directory: tedPaths(ted.home).store })
     store.startChecks({
       taskId: task.id,
       trigger: 'hand-off',
@@ -1398,8 +1581,9 @@ describe('Hand-off Checks from before the upgrade', () => {
     await store.persisted()
     await store.close()
 
-    client = await startTed()
-    const told = await waitUntil(
+    client = await startTed(ted)
+    const told = await tripWait(
+      ted,
       async () =>
         (await leadMessages(client, task)).find((m) => m.startsWith('# Report the outcome again')),
       'the Task Lead to be told to report again',
@@ -1417,6 +1601,7 @@ describe('Hand-off Checks from before the upgrade', () => {
 
 describe('the Checks’ environment', () => {
   test('Checks get worktree.env, CI=1, TED_TASK and their CPU allowance, and none of the daemon’s TED_ names or agent credentials', async () => {
+    const ted = trial
     const planted = {
       ANTHROPIC_API_KEY: 'anthropic-secret',
       ANTHROPIC_AUTH_TOKEN: 'anthropic-token',
@@ -1431,7 +1616,7 @@ describe('the Checks’ environment', () => {
     let seen = ''
     Object.assign(process.env, planted)
     try {
-      await commitToOrigin(scratch, {
+      await commitToOrigin(ted.scratch, {
         '.gitignore': 'stub-*\n',
         '.ted/workflow.yaml': [
           'version: 1',
@@ -1448,7 +1633,7 @@ describe('the Checks’ environment', () => {
           '',
         ].join('\n'),
       })
-      const client = await startTed()
+      const client = await startTed(ted)
       const task = await startTask(
         client,
         steps(
@@ -1494,7 +1679,8 @@ describe('the Checks’ environment', () => {
   }, 90_000)
 
   test('Checks run in the login shell and environment Ted read at start, not the daemon’s own, and a fresh read doesn’t make their coverage stale', async () => {
-    const login = path.join(scratch, 'login')
+    const ted = trial
+    const login = path.join(ted.scratch, 'login')
     const loginBin = path.join(login, 'bin')
     await mkdir(loginBin, { recursive: true })
     await writeFile(path.join(loginBin, 'login-tool'), '#!/bin/sh\nprintf %s "$1"\n')
@@ -1513,27 +1699,17 @@ describe('the Checks’ environment', () => {
       ].join('\n'),
     )
     await chmod(shell, 0o755)
-    await workflow('      - { name: Tool, run: "login-tool ran" }', {}, [
+    await workflow(ted, '      - { name: Tool, run: "login-tool ran" }', {}, [
       `sandbox_reads: [${JSON.stringify(login)}]`,
     ])
     const realShell = process.env.SHELL
     process.env.SHELL = shell
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      integrations: { loginShell: true },
-    }).finally(() => {
+    const client = await startTed(ted, { integrations: { loginShell: true } }).finally(() => {
       process.env.SHELL = realShell
     })
-    const client = api(daemon.port, { appKey: daemon.appToken })
-    const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
-      const res = await client.call(method, route, body)
-      if (res.status >= 300) throw new Error(`${method} ${route}: ${JSON.stringify(res.body)}`)
-      return res.body as T
-    }
+    const { ok } = client
     const task = await startTask(
-      { ...client, ok },
+      client,
       steps(
         { everyMessage: [{ endTurn: true }] },
         { run: ['sh', '-c', 'echo x > a.txt'] },
@@ -1541,14 +1717,14 @@ describe('the Checks’ environment', () => {
         advance,
       ),
     )
-    const [run] = await finishedRuns({ ...client, ok }, task, 1)
+    const [run] = await finishedRuns(client, task, 1)
     expect(states(run)).toEqual([['Tool', 'passed']])
     const output = await ok<{ text: string }>('GET', `/check-runs/${run?.id}/checks/0/output`)
     expect(output.text).toBe('login-shell\nran')
     const covered = async () =>
       (await ok<{ satisfied: boolean }>('GET', `/tasks/${task.id}/validation-obligations`))
         .satisfied
-    await expect.poll(covered).toBe(true)
+    await tripWait(ted, covered, 'the Check run to cover the Task')
     await ok('POST', '/integrations/check')
     expect(await covered()).toBe(true)
   }, 90_000)
@@ -1556,7 +1732,9 @@ describe('the Checks’ environment', () => {
 
 describe('ted checks', () => {
   test('outside Work the Checks run; the results go back to the agent and into one Check run', async () => {
+    const ted = trial
     await workflow(
+      ted,
       [
         '      - { name: Typecheck, run: "echo typed" }',
         '      - { name: Tests, run: "echo broken; exit 2" }',
@@ -1565,7 +1743,7 @@ describe('ted checks', () => {
         '      - { name: Review, instruction: "Look again." }',
       ].join('\n'),
     )
-    const client = await startTed()
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1588,12 +1766,16 @@ describe('ted checks', () => {
     ])
     expect(states(runs[1])).toEqual([['Typecheck', 'passed']])
     const current = await getTask(client, task.id)
-    const results = await waitUntil(async () => {
-      const texts = assistantTexts((await client.getRun(current?.leadRunId ?? '')).conversation)
-        .filter((t) => t.startsWith('{'))
-        .map((t) => JSON.parse(t) as { code: number; stdout: string })
-      return texts.length >= 3 ? texts : undefined
-    }, 'the ted checks results')
+    const results = await tripWait(
+      ted,
+      async () => {
+        const texts = assistantTexts((await client.getRun(current?.leadRunId ?? '')).conversation)
+          .filter((t) => t.startsWith('{'))
+          .map((t) => JSON.parse(t) as { code: number; stdout: string })
+        return texts.length >= 3 ? texts : undefined
+      },
+      'the ted checks results',
+    )
     expect(results[1]?.code).toBe(1)
     expect(results[1]?.stdout).toContain('exit code 2')
     expect(results[1]?.stdout).toContain('broken')
@@ -1607,8 +1789,9 @@ describe('ted checks', () => {
   }, 90_000)
 
   test('a Check name the Factory doesn’t have is refused, and Work refuses every ted checks', async () => {
-    await workflow('      - { name: Typecheck, run: "echo typed" }')
-    const client = await startTed()
+    const ted = trial
+    await workflow(ted, '      - { name: Typecheck, run: "echo typed" }')
+    const client = await startTed(ted)
     const task = await startTask(
       client,
       steps(
@@ -1620,16 +1803,24 @@ describe('ted checks', () => {
         { endTurn: true },
       ),
     )
-    const current = await waitUntil(async () => {
-      const t = await getTask(client, task.id)
-      return t?.leadRunId ? t : undefined
-    }, 'the Task Lead')
-    const results = await waitUntil(async () => {
-      const texts = assistantTexts((await client.getRun(current.leadRunId ?? '')).conversation)
-        .filter((t) => t.startsWith('{'))
-        .map((t) => JSON.parse(t) as { code: number; stderr: string })
-      return texts.length >= 4 ? texts : undefined
-    }, 'the ted checks results')
+    const current = await tripWait(
+      ted,
+      async () => {
+        const t = await getTask(client, task.id)
+        return t?.leadRunId ? t : undefined
+      },
+      'the Task Lead',
+    )
+    const results = await tripWait(
+      ted,
+      async () => {
+        const texts = assistantTexts((await client.getRun(current.leadRunId ?? '')).conversation)
+          .filter((t) => t.startsWith('{'))
+          .map((t) => JSON.parse(t) as { code: number; stderr: string })
+        return texts.length >= 4 ? texts : undefined
+      },
+      'the ted checks results',
+    )
     expect(results[0]?.code).not.toBe(0)
     expect(results[0]?.stderr).toContain('no check named “Nope”')
     expect(results[1]?.code).toBe(0)
@@ -1650,17 +1841,19 @@ describe('the Checks’ sandbox', () => {
   test.runIf(process.platform === 'darwin')(
     'a Check an agent starts writes its worktree, but can’t write TED_HOME or the home folder or read daemon.json',
     async (context) => {
+      const ted = trial
       skipInsideTedSandbox(context)
       const homeFile = path.join(homedir(), `.ted-check-escape-${randomUUID()}`)
-      const targets = [path.join(home, 'planted'), homeFile, path.join(scratch, 'out')]
+      const targets = [path.join(ted.home, 'planted'), homeFile, path.join(ted.scratch, 'out')]
       try {
         await workflow(
+          ted,
           [
             escapeCheck(targets),
-            `      - { name: Peek, run: "cat '${path.join(home, 'daemon.json')}' >/dev/null 2>&1 && echo leaked || echo hidden" }`,
+            `      - { name: Peek, run: "cat '${path.join(ted.home, 'daemon.json')}' >/dev/null 2>&1 && echo leaked || echo hidden" }`,
           ].join('\n'),
         )
-        const client = await startTed()
+        const client = await startTed(ted)
         const task = await startTask(
           client,
           steps(
@@ -1692,9 +1885,10 @@ describe('the Checks’ sandbox', () => {
   test.runIf(process.platform === 'darwin')(
     'the Checks Ted runs before Validate are sandboxed too, since they run the code the agent wrote',
     async (context) => {
+      const ted = trial
       skipInsideTedSandbox(context)
-      await workflow(escapeCheck([path.join(home, 'planted')]))
-      const client = await startTed()
+      await workflow(ted, escapeCheck([path.join(ted.home, 'planted')]))
+      const client = await startTed(ted)
       const task = await startTask(
         client,
         steps(
@@ -1707,7 +1901,7 @@ describe('the Checks’ sandbox', () => {
       const [run] = await finishedRuns(client, task, 1)
       expect(run?.trigger).toBe('validate')
       expect(states(run)).toEqual([['Escape', 'passed']])
-      await expect(readFile(path.join(home, 'planted'))).rejects.toThrow()
+      await expect(readFile(path.join(ted.home, 'planted'))).rejects.toThrow()
     },
     90_000,
   )
@@ -1716,8 +1910,9 @@ describe('the Checks’ sandbox', () => {
     'repo Bypass only removes the Checks’ sandbox with local consent: %s',
     { timeout: 90_000 },
     async (consent, context) => {
+      const ted = trial
       if (!consent) skipInsideTedSandbox(context)
-      await commitToOrigin(scratch, {
+      await commitToOrigin(ted.scratch, {
         '.gitignore': 'stub-*\n',
         '.ted/workflow.yaml': [
           'version: 1',
@@ -1726,11 +1921,11 @@ describe('the Checks’ sandbox', () => {
           'stages:',
           '  validate:',
           '    checks:',
-          escapeCheck([path.join(scratch, 'out')]),
+          escapeCheck([path.join(ted.scratch, 'out')]),
           '',
         ].join('\n'),
       })
-      const client = await startTed()
+      const client = await startTed(ted)
       const task = await startTask(
         client,
         steps(
@@ -1742,22 +1937,24 @@ describe('the Checks’ sandbox', () => {
       )
       const [run] = await finishedRuns(client, task, 1)
       expect(states(run)).toEqual([['Escape', 'passed']])
-      if (consent) expect(await readFile(path.join(scratch, 'out'), 'utf8')).toBe('')
-      else await expect(readFile(path.join(scratch, 'out'))).rejects.toThrow()
+      if (consent) expect(await readFile(path.join(ted.scratch, 'out'), 'utf8')).toBe('')
+      else await expect(readFile(path.join(ted.scratch, 'out'))).rejects.toThrow()
     },
   )
 
   test.runIf(process.platform === 'darwin')(
     'revoking Bypass while a Check runs sandboxes the next Check in the batch',
     async (context) => {
+      const ted = trial
       skipInsideTedSandbox(context)
       await workflow(
+        ted,
         [
           '      - { name: Hold, run: "touch stub-check-started; while [ ! -f stub-release ]; do sleep 0.02; done" }',
-          escapeCheck([path.join(scratch, 'out')]),
+          escapeCheck([path.join(ted.scratch, 'out')]),
         ].join('\n'),
       )
-      const client = await startTed()
+      const client = await startTed(ted)
       const task = await startTask(
         client,
         steps(
@@ -1768,7 +1965,8 @@ describe('the Checks’ sandbox', () => {
         true,
       )
       const started = await worktreeFile(client, task, 'stub-check-started')
-      await waitUntil(
+      await tripWait(
+        ted,
         () =>
           readFile(started)
             .then(() => true)
@@ -1782,17 +1980,18 @@ describe('the Checks’ sandbox', () => {
         ['Hold', 'passed'],
         ['Escape', 'passed'],
       ])
-      await expect(readFile(path.join(scratch, 'out'))).rejects.toThrow()
+      await expect(readFile(path.join(ted.scratch, 'out'))).rejects.toThrow()
     },
     90_000,
   )
 
   test('without a working sandbox, ted checks is refused and a banner says why', async () => {
-    await workflow('      - { name: Typecheck, run: "echo typed" }')
+    const ted = trial
+    await workflow(ted, '      - { name: Typecheck, run: "echo typed" }')
     const before = process.env.TED_SANDBOX_BIN
-    process.env.TED_SANDBOX_BIN = path.join(scratch, 'no-such-sandbox')
+    process.env.TED_SANDBOX_BIN = path.join(ted.scratch, 'no-such-sandbox')
     try {
-      const client = await startTed()
+      const client = await startTed(ted)
       const task = await startTask(
         client,
         steps(
@@ -1801,16 +2000,24 @@ describe('the Checks’ sandbox', () => {
           { endTurn: true },
         ),
       )
-      const current = await waitUntil(async () => {
-        const t = await getTask(client, task.id)
-        return t?.leadRunId ? t : undefined
-      }, 'the Task Lead')
-      const results = await waitUntil(async () => {
-        const texts = assistantTexts((await client.getRun(current.leadRunId ?? '')).conversation)
-          .filter((t) => t.startsWith('{'))
-          .map((t) => JSON.parse(t) as { code: number; stderr: string })
-        return texts.length >= 2 ? texts : undefined
-      }, 'the ted checks result')
+      const current = await tripWait(
+        ted,
+        async () => {
+          const t = await getTask(client, task.id)
+          return t?.leadRunId ? t : undefined
+        },
+        'the Task Lead',
+      )
+      const results = await tripWait(
+        ted,
+        async () => {
+          const texts = assistantTexts((await client.getRun(current.leadRunId ?? '')).conversation)
+            .filter((t) => t.startsWith('{'))
+            .map((t) => JSON.parse(t) as { code: number; stderr: string })
+          return texts.length >= 2 ? texts : undefined
+        },
+        'the ted checks result',
+      )
       expect(results[1]?.code).not.toBe(0)
       expect(results[1]?.stderr).toContain('can’t sandbox checks and Apps')
       expect(await checkRuns(client, task)).toEqual([])
