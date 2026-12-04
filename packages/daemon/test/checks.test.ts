@@ -44,8 +44,11 @@ type Trial = {
   cleanup: () => Promise<void>
   scratch: string
   origin: string
+  ready: Promise<void>
   ended: AbortController
   daemon: RunningDaemon | undefined
+  starting: Promise<RunningDaemon> | undefined
+  closing: Promise<void> | undefined
 }
 
 // Each test body takes `trial` on its first line and uses only that afterwards: Vitest starts
@@ -53,29 +56,53 @@ type Trial = {
 let trial: Trial
 
 beforeEach(async () => {
-  const ended = new AbortController()
-  const { home, cleanup } = await makeTempHome()
-  const scratch = await mkdtemp(path.join(tmpdir(), 'ted-checks-'))
-  trial = {
-    home,
-    cleanup,
-    scratch,
-    origin: await makeOriginRepo(scratch),
-    ended,
+  const own: Trial = {
+    home: '',
+    cleanup: async () => {},
+    scratch: '',
+    origin: '',
+    ready: Promise.resolve(),
+    ended: new AbortController(),
     daemon: undefined,
+    starting: undefined,
+    closing: undefined,
   }
+  trial = own
+  own.ready = (async () => {
+    ;({ home: own.home, cleanup: own.cleanup } = await makeTempHome())
+    own.scratch = await mkdtemp(path.join(tmpdir(), 'ted-checks-'))
+    own.origin = await makeOriginRepo(own.scratch)
+  })()
+  await own.ready
 })
 
 afterEach(async () => {
   const ending = trial
   ending.ended.abort(new Error('the test ended'))
-  const stopping = ending.daemon
+  const { daemon, starting, closing } = ending
   ending.daemon = undefined
   await cleanUpAll([
-    ['stopping the daemon', () => stopDaemonWithin(stopping)],
-    ['killing Run hosts', () => killRunHosts(ending.home, { waitForStart: true })],
-    ['removing the home', ending.cleanup],
-    ['removing the scratch folder', () => rm(ending.scratch, { recursive: true, force: true })],
+    ['finishing setup', () => ending.ready.catch(() => undefined)],
+    [
+      'stopping the daemon',
+      async () => {
+        await closing
+        await stopDaemonWithin(daemon ?? (await starting?.catch(() => undefined)))
+      },
+    ],
+    [
+      'killing Run hosts',
+      async () => {
+        if (ending.home) await killRunHosts(ending.home, { waitForStart: true })
+      },
+    ],
+    ['removing the home', () => ending.cleanup()],
+    [
+      'removing the scratch folder',
+      async () => {
+        if (ending.scratch) await rm(ending.scratch, { recursive: true, force: true })
+      },
+    ],
   ])
 })
 
@@ -84,17 +111,17 @@ async function startTed(
   options: Omit<Parameters<typeof startDaemon>[0], 'home' | 'version'> = {},
 ) {
   ted.ended.signal.throwIfAborted()
-  const started = await startDaemon({
+  const starting = startDaemon({
     home: ted.home,
     version: '9.9.9',
     claudeBin: stubClaudePath,
     codexBin: stubCodexPath,
     ...options,
   })
-  if (ted.ended.signal.aborted) {
-    await started.stop()
-    ted.ended.signal.throwIfAborted()
-  }
+  ted.starting = starting
+  const started = await starting
+  ted.ended.signal.throwIfAborted()
+  ted.starting = undefined
   ted.daemon = started
   const client = api(started.port, { appKey: started.appToken })
   const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
@@ -110,7 +137,8 @@ type Client = Awaited<ReturnType<typeof startTed>>
 async function stopTed(ted: Trial) {
   const stopping = ted.daemon
   ted.daemon = undefined
-  await stopping?.stop()
+  ted.closing = stopping?.stop()
+  await ted.closing
 }
 
 // A wait for a Task's trip through its Stages lasts as long as the test may, and ends with
