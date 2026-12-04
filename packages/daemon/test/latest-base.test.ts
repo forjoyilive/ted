@@ -193,7 +193,10 @@ describe('Bringing the latest base branch into a Task’s worktree', () => {
       baseMerged: (_id, done) => {
         merged.push(...done)
       },
-      listStageEntries: () => [{ stage: 'clarify' }],
+      listStageEntries: () =>
+        sendBacks.length > 0
+          ? [{ stage: 'clarify' }, { stage: 'work' }, { stage: 'validate' }]
+          : [{ stage: 'clarify' }],
       listSendBacks: () => sendBacks,
     }
     return createLatestBase({
