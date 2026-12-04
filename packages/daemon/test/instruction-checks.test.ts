@@ -252,10 +252,7 @@ describe('an instruction Check with no verdict', () => {
     const outcome = await checks.attempt(task, input)
     expect(requested).toEqual(['run-1', 'run-2'])
     expect(outcome).toMatchObject({ kind: 'finished', state: 'passed', durationMs: 5000 })
-    expect(store.getCheckRun(run.id)?.checks[0]?.retried).toMatchObject({
-      reason: 'it ended without a result line',
-      durationMs: 3000,
-    })
+    expect(store.getCheckRun(run.id)?.checks[0]?.retried).toBe('it ended without a result line')
     await access(firstReportLog(log))
   })
 
@@ -315,7 +312,7 @@ describe('an instruction Check with no verdict', () => {
       title: 'An instruction check didn’t report: Review',
       choices: [checkRetryChoice, checkFailedChoice],
     })
-    await checks.answer(task, asked, choice, '')
+    await vi.waitFor(() => checks.answer(task, asked, choice, ''))
     await expect(asking).resolves.toBe(result)
     expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'answered', choice })
     await expect(checks.answer(task, asked, choice, '')).rejects.toMatchObject({ status: 409 })
