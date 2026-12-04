@@ -1,15 +1,23 @@
-import { describe, expect, expectTypeOf, test } from 'vitest'
-import type { LoggedEvent, TedStore } from '../src/store/index.ts'
+import { execFile } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'vitest'
+import type { LoggedEvent, StoredTask, TedStore } from '../src/store/index.ts'
 import type { MergeArea } from '../src/store/merge.ts'
 import { createTaskHistory } from '../src/store/task-history.ts'
 import {
   baseStep,
+  createLatestBase,
   firstWorkEntry,
+  type LatestBaseDeps,
   latestBaseNote,
   mergedBaseNote,
   returnedForCheck,
 } from '../src/tasks/latest-base.ts'
 import { threadEvents } from '../src/tasks/thread.ts'
+import { commitToOrigin, makeOriginRepo } from './helpers.ts'
 
 expectTypeOf<TedStore>().toExtend<MergeArea>()
 
@@ -130,4 +138,183 @@ describe('Merging the latest base branch after a failed check', () => {
     expect(several).not.toContain('\n')
     expect(mergedBaseNote([], false)).toBe('')
   })
+})
+
+const run = promisify(execFile)
+
+const git = async (cwd: string, ...args: string[]) =>
+  (
+    await run('git', args, {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'T',
+        GIT_AUTHOR_EMAIL: 't@example.com',
+        GIT_COMMITTER_NAME: 'T',
+        GIT_COMMITTER_EMAIL: 't@example.com',
+      },
+    })
+  ).stdout.trim()
+
+describe('Bringing the latest base branch into a Task’s worktree', () => {
+  let dir: string
+  let origin: string
+  let clone: string
+  let worktree: string
+  let worktreesDir: string
+  let adopted: { repo: string; to: string }[]
+  let merged: { repo: string; to: string; commit: string }[]
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'ted-latest-base-'))
+    origin = await makeOriginRepo(dir)
+    clone = path.join(dir, 'clone')
+    await git(dir, 'clone', '-q', origin, clone)
+    worktreesDir = path.join(dir, 'worktrees')
+    await mkdir(worktreesDir)
+    worktree = path.join(worktreesDir, 'T-1')
+    await git(clone, 'worktree', 'add', '-q', '-b', 'task', worktree, 'origin/main')
+    adopted = []
+    merged = []
+  })
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const taskIn = (stage: string) =>
+    ({ id: 't', displayId: 'T-1', stage, repos: [{ name: 'widgets' }] }) as StoredTask
+
+  const latestBase = (sendBacks: { to: string; cause: string; at: string }[] = []) => {
+    const store: LatestBaseDeps['store'] = {
+      baseAdopted: (_id, moved) => {
+        adopted.push(...moved)
+      },
+      baseMerged: (_id, done) => {
+        merged.push(...done)
+      },
+      listStageEntries: () =>
+        sendBacks.length > 0
+          ? [{ stage: 'clarify' }, { stage: 'work' }, { stage: 'validate' }]
+          : [{ stage: 'clarify' }],
+      listSendBacks: () => sendBacks,
+    }
+    return createLatestBase({
+      store,
+      local: async () => {},
+      targets: async () => [
+        {
+          name: 'widgets',
+          repo: 'acme/widgets',
+          branch: 'task',
+          worktree,
+          base: 'main',
+          url: origin,
+          pullRequest: undefined,
+          clone: async () => clone,
+        },
+      ],
+      worktreesDir,
+      timeoutMs: 60_000,
+    })
+  }
+
+  const checkSendBack = [{ to: 'work', cause: 'check', at: '2026-01-02' }]
+  const enterAfterCheck = (base = latestBase(checkSendBack)) =>
+    base.enteringWork(taskIn('validate'), 'work', '2026-01-01')
+
+  const commitInWorktree = async (file: string, content: string) => {
+    await writeFile(path.join(worktree, file), content)
+    await git(worktree, 'add', '-A')
+    await git(worktree, 'commit', '-qm', `edit ${file}`)
+  }
+
+  const originTip = () => git(origin, 'rev-parse', 'main')
+  const head = () => git(worktree, 'rev-parse', 'HEAD')
+
+  test('fast-forwards a branch with no commits of its own on the first entry to Work', async () => {
+    await commitToOrigin(dir, { 'a.txt': 'a\n' })
+    const tip = await originTip()
+    const base = latestBase()
+
+    const note = await base.enteringWork(taskIn('clarify'), 'work', '')
+
+    expect(await head()).toBe(tip)
+    expect(note).toContain('Ted moved this Task’s branch to the latest main before Work started.')
+    expect(adopted).toMatchObject([{ repo: 'widgets', to: tip }])
+    expect(base.fetchedTip('t', 'widgets')).toBe(tip)
+  }, 60_000)
+
+  test('leaves a branch with commits of its own where it was', async () => {
+    await commitInWorktree('b.txt', 'b\n')
+    const before = await head()
+    await commitToOrigin(dir, { 'a.txt': 'a\n' })
+
+    const note = await latestBase().enteringWork(taskIn('clarify'), 'work', '')
+
+    expect(note).toBeUndefined()
+    expect(await head()).toBe(before)
+    expect(adopted).toEqual([])
+  }, 60_000)
+
+  test('records a clean merge after a failed check sends the Task back', async () => {
+    await commitInWorktree('b.txt', 'b\n')
+    const own = await head()
+    await commitToOrigin(dir, { 'a.txt': 'a\n' })
+    const tip = await originTip()
+
+    const note = await enterAfterCheck()
+
+    const after = await head()
+    expect(note).toContain('Ted merged the latest main into this Task’s branch')
+    expect(merged).toEqual([expect.objectContaining({ repo: 'widgets', to: tip, commit: after })])
+    expect(await git(worktree, 'rev-parse', `${after}^1`, `${after}^2`)).toBe(`${own}\n${tip}`)
+  }, 60_000)
+
+  test('reports a conflict in the note and leaves the branch alone', async () => {
+    await commitInWorktree('README.md', 'ours\n')
+    const before = await head()
+    await commitToOrigin(dir, { 'README.md': 'theirs\n' })
+
+    const base = latestBase(checkSendBack)
+    expect(await base.conflict(taskIn('work'))).toMatchObject({
+      name: 'widgets',
+      files: ['README.md'],
+    })
+    const note = await enterAfterCheck(base)
+
+    expect(note).toContain(
+      'Ted couldn’t merge the latest main into this Task’s branch: they conflict.',
+    )
+    expect(await head()).toBe(before)
+    expect(merged).toEqual([])
+  }, 60_000)
+
+  test('reports uncommitted changes in the note and leaves them alone', async () => {
+    await writeFile(path.join(worktree, 'README.md'), 'not committed\n')
+    const before = await head()
+    await commitToOrigin(dir, { 'a.txt': 'a\n' })
+
+    const note = await enterAfterCheck()
+
+    expect(note).toContain('because the worktree has uncommitted changes')
+    expect(await head()).toBe(before)
+    expect(merged).toEqual([])
+  }, 60_000)
+
+  test('moves nothing when Ted’s clone can’t get the tip', async () => {
+    const mirror = path.join(dir, 'mirror.git')
+    await git(dir, 'clone', '-q', '--bare', origin, mirror)
+    await git(clone, 'remote', 'set-url', 'origin', mirror)
+    const before = await head()
+    await commitToOrigin(dir, { 'a.txt': 'a\n' })
+
+    expect(await latestBase().enteringWork(taskIn('clarify'), 'work', '')).toBeUndefined()
+    expect(await enterAfterCheck()).toContain(
+      'Ted couldn’t merge the latest main into this Task’s branch. Merge main yourself',
+    )
+    expect(await head()).toBe(before)
+    expect(adopted).toEqual([])
+    expect(merged).toEqual([])
+  }, 60_000)
 })
