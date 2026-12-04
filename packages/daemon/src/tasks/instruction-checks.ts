@@ -11,7 +11,7 @@ import {
 } from '@ted/protocol'
 import * as git from '../git.ts'
 import { redactSecrets } from '../redact.ts'
-import type { PlannedCheck, StoredTask, TedStore } from '../store/index.ts'
+import type { NewComment, PlannedCheck, StoredTask, TedStore } from '../store/index.ts'
 import { stageTitle } from '../workflow/workflow.ts'
 import {
   type CheckAnswer,
@@ -427,10 +427,9 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         missing.check.fix === true && store.getCheckRun(checkRunId)?.trigger === 'validate'
       const question = asked === undefined ? undefined : store.getComment(asked)
       if (asked !== undefined && (!question || question.answer)) return 'interrupted'
-      return await questions.wait(
-        question ?? (await postQuestion(task, checkRunId, missing, fixing)),
-        wait.signal,
-      )
+      if (question) return await questions.wait(question, wait.signal)
+      const input = await newQuestion(task, checkRunId, missing, fixing)
+      return await questions.post(() => store.postComment(input), wait.signal)
     } finally {
       wait.done()
     }
@@ -463,15 +462,15 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
     return attachments
   }
 
-  async function postQuestion(
+  async function newQuestion(
     task: StoredTask,
     checkRunId: string,
     missing: MissingReport,
     fixing: boolean,
-  ): Promise<Comment> {
+  ): Promise<NewComment> {
     const retried = store.getCheckRun(checkRunId)?.checks[missing.position]?.retried !== undefined
     const attachments = retried ? await retriedReports(task, checkRunId, missing) : []
-    const question = store.postComment({
+    return {
       taskId: task.id,
       kind: 'question',
       author: { kind: 'ted' },
@@ -493,9 +492,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       choices: [checkRetryChoice, checkFailedChoice],
       purpose: { kind: 'check-report' },
       ...(attachments.length > 0 && { attachments }),
-    })
-    await store.persisted()
-    return question
+    }
   }
 
   function answer(

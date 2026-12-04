@@ -46,6 +46,12 @@ export function createCheckQuestions(deps: CheckQuestionDeps) {
     return 'interrupted'
   }
 
+  async function post(create: () => Comment, signal: AbortSignal): Promise<CheckAnswer> {
+    const answered = wait(create(), signal)
+    await deps.store.persisted()
+    return answered
+  }
+
   async function answer(
     task: StoredTask,
     comment: Comment,
@@ -70,5 +76,5 @@ export function createCheckQuestions(deps: CheckQuestionDeps) {
     return deps.store.getComment(answered.id) ?? answered
   }
 
-  return { wait, answer }
+  return { wait, post, answer }
 }

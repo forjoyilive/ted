@@ -306,13 +306,23 @@ describe('an instruction Check with no verdict', () => {
     const { checks } = setUp([])
     const { run, check } = checkRun()
     const missing = { position: 0, check, reason: 'it ended without a result line', durationMs: 1 }
+    const answered = new Promise<Comment>((resolve, reject) => {
+      const unsubscribe = store.subscribe((event) => {
+        if (event.type !== 'comment-posted' || event.comment.purpose?.kind !== 'check-report')
+          return
+        unsubscribe()
+        const posted = event.comment
+        queueMicrotask(() => {
+          checks.answer(task, posted, choice, '').then(resolve, reject)
+        })
+      })
+    })
     const asking = checks.ask(task.id, run.id, missing)
-    const asked = await question()
+    const asked = await answered
     expect(asked).toMatchObject({
       title: 'An instruction check didn’t report: Review',
       choices: [checkRetryChoice, checkFailedChoice],
     })
-    await vi.waitFor(() => checks.answer(task, asked, choice, ''))
     await expect(asking).resolves.toBe(result)
     expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'answered', choice })
     await expect(checks.answer(task, asked, choice, '')).rejects.toMatchObject({ status: 409 })
