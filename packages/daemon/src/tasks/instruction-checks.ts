@@ -1,10 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { SubAgentWait } from '@ted/protocol'
+import {
+  type Attachment,
+  type Comment,
+  checkFailedChoice,
+  checkRetryChoice,
+  type SubAgentWait,
+  type Task,
+} from '@ted/protocol'
 import * as git from '../git.ts'
 import { redactSecrets } from '../redact.ts'
 import type { PlannedCheck, StoredTask, TedStore } from '../store/index.ts'
+import { stageTitle } from '../workflow/workflow.ts'
+import {
+  type CheckAnswer,
+  type CheckQuestionDeps,
+  createCheckQuestions,
+} from './check-questions.ts'
+import type { CheckRunnerResult } from './checks.ts'
 import { oneLine, reviewCommand } from './review-rounds.ts'
 import type { ReviewerChoice, SubAgents } from './sub-agents.ts'
 import { durationMs } from './worktree.ts'
@@ -140,14 +154,42 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i])
 }
 
-export interface InstructionCheckDeps {
-  store: Pick<TedStore, 'getRun' | 'subscribe'>
+type MissingReport = NonNullable<CheckRunnerResult['missing']>
+
+export interface InstructionCheckDeps extends CheckQuestionDeps {
+  store: Pick<
+    TedStore,
+    | 'getRun'
+    | 'subscribe'
+    | 'getCheckRun'
+    | 'checkRetried'
+    | 'recordCheckChangeKey'
+    | 'persisted'
+    | 'postComment'
+    | 'getComment'
+  >
   subAgents: Pick<SubAgents, 'requestForCheck' | 'checkHold' | 'result' | 'cancelForCheck'>
   choose(task: StoredTask, check: InstructionCheck): Promise<ReviewerChoice>
+  repos(task: StoredTask): Promise<InstructionRepo[]>
+  checkLog(task: Task, checkRunId: string, position: number): string
+  saveAttachment?: (file: string, name: string, mediaType: string) => Promise<Attachment>
 }
 
 export function createInstructionChecks(deps: InstructionCheckDeps) {
   const { store, subAgents } = deps
+  const questions = createCheckQuestions(deps)
+  const waits = new Map<string, AbortController>()
+
+  function waitFor(taskId: string) {
+    const wait = new AbortController()
+    waits.set(taskId, wait)
+    return {
+      signal: AbortSignal.any([deps.stopping, wait.signal]),
+      done: () => {
+        if (waits.get(taskId) === wait) waits.delete(taskId)
+      },
+    }
+  }
 
   function started(runId: string, signal: AbortSignal): Promise<boolean> {
     return new Promise((resolve) => {
@@ -324,7 +366,152 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
     }
   }
 
-  return { run }
+  async function attempt(
+    task: StoredTask,
+    input: {
+      checkRunId: string
+      position: number
+      check: InstructionCheck
+      mayFix: boolean
+      log: string
+    },
+  ): Promise<InstructionOutcome> {
+    const wait = waitFor(task.id)
+    try {
+      const repos = await deps.repos(task)
+      const once = () =>
+        run({
+          task,
+          check: input.check,
+          repos,
+          folders: repos.length > 1,
+          mayFix: input.mayFix,
+          log: input.log,
+          signal: wait.signal,
+        })
+      let outcome = await once()
+      const retriedBefore =
+        store.getCheckRun(input.checkRunId)?.checks[input.position]?.retried !== undefined
+      if (outcome.kind === 'missing' && outcome.retryable && !retriedBefore) {
+        await rename(input.log, firstReportLog(input.log))
+        store.checkRetried(input.checkRunId, input.position, {
+          reason: outcome.reason,
+          durationMs: outcome.durationMs,
+        })
+        await store.persisted()
+        const first = outcome.durationMs
+        const again = await once()
+        outcome =
+          again.kind === 'interrupted' ? again : { ...again, durationMs: again.durationMs + first }
+      }
+      if (outcome.kind === 'finished' && outcome.state === 'passed') {
+        const key = await changeKey(repos, input.check)
+        if (key !== undefined) store.recordCheckChangeKey(input.checkRunId, input.position, key)
+      }
+      return outcome
+    } finally {
+      wait.done()
+    }
+  }
+
+  async function ask(
+    taskId: string,
+    checkRunId: string,
+    missing: MissingReport,
+    asked?: string,
+  ): Promise<CheckAnswer> {
+    const wait = waitFor(taskId)
+    try {
+      const task = deps.find(taskId)
+      const fixing =
+        missing.check.fix === true && store.getCheckRun(checkRunId)?.trigger === 'validate'
+      const question = asked === undefined ? undefined : store.getComment(asked)
+      if (asked !== undefined && (!question || question.answer)) return 'interrupted'
+      return await questions.wait(
+        question ?? (await postQuestion(task, checkRunId, missing, fixing)),
+        wait.signal,
+      )
+    } finally {
+      wait.done()
+    }
+  }
+
+  async function retriedReports(
+    task: StoredTask,
+    checkRunId: string,
+    missing: MissingReport,
+  ): Promise<Attachment[]> {
+    const save = deps.saveAttachment
+    if (!save) return []
+    const log = deps.checkLog(task, checkRunId, missing.position)
+    const reports = [
+      { file: firstReportLog(log), name: `${missing.check.name} · first report.txt` },
+      { file: log, name: `${missing.check.name} · retry report.txt` },
+    ]
+    const attachments: Attachment[] = []
+    for (const report of reports) {
+      const copy = path.join(path.dirname(log), `.attach-${randomUUID()}`)
+      try {
+        await copyFile(report.file, copy)
+        attachments.push(await save(copy, report.name, 'text/plain'))
+      } catch (error) {
+        console.error(`couldn’t attach ${task.displayId}’s check report:`, error)
+      } finally {
+        await rm(copy, { force: true })
+      }
+    }
+    return attachments
+  }
+
+  async function postQuestion(
+    task: StoredTask,
+    checkRunId: string,
+    missing: MissingReport,
+    fixing: boolean,
+  ): Promise<Comment> {
+    const retried = store.getCheckRun(checkRunId)?.checks[missing.position]?.retried !== undefined
+    const attachments = retried ? await retriedReports(task, checkRunId, missing) : []
+    const question = store.postComment({
+      taskId: task.id,
+      kind: 'question',
+      author: { kind: 'ted' },
+      title: `An instruction check didn’t report: ${missing.check.name}`,
+      body: [
+        `The instruction check “${missing.check.name}” has no report: ${missing.reason}. Ted didn’t count it as passed or failed, and the Task waits in ${stageTitle(task.stage)}.`,
+        ...(retried
+          ? [
+              `Ted already ran it again on its own after its first run, which had no verdict either. ${attachments.length === 2 ? 'The first report and the latest are attached.' : 'The first report and the latest are in the check’s row in the Check run.'}`,
+            ]
+          : []),
+        ...(fixing
+          ? [
+              'Its agent could fix what it found. Any commits it made stay on the branch, and any edits it didn’t commit are left in the worktree.',
+            ]
+          : []),
+        `**${checkRetryChoice}** starts a new agent for this check. **${checkFailedChoice}** records it as a failed check, the same as when the agent reports a failure.`,
+      ].join('\n\n'),
+      choices: [checkRetryChoice, checkFailedChoice],
+      purpose: { kind: 'check-report' },
+      ...(attachments.length > 0 && { attachments }),
+    })
+    await store.persisted()
+    return question
+  }
+
+  function answer(
+    task: StoredTask,
+    comment: Comment,
+    choice: string | undefined,
+    text: string,
+  ): Promise<Comment> {
+    return questions.answer(task, comment, choice, text, true)
+  }
+
+  function stop(taskId: string): void {
+    waits.get(taskId)?.abort()
+  }
+
+  return { run, attempt, ask, answer, stop }
 }
 
 export function firstReportLog(log: string): string {

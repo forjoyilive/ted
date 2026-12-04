@@ -1,11 +1,22 @@
-import { describe, expect, test } from 'vitest'
+import { execFile } from 'node:child_process'
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import { type Comment, checkFailedChoice, checkRetryChoice, type SubAgentWait } from '@ted/protocol'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { WorkingChanges } from '../src/git.ts'
+import { openStore, type StoredTask, type TedStore } from '../src/store/index.ts'
 import { describeResult, planChecks } from '../src/tasks/checks.ts'
 import {
   changeKeyOf,
+  createInstructionChecks,
+  firstReportLog,
+  type InstructionCheck,
   instructionCheckPrompt,
   reportResult,
 } from '../src/tasks/instruction-checks.ts'
+import { answerTaskRequest } from '../src/tasks/request-answers.ts'
 import type { WorktreeReads } from '../src/tasks/worktree-reads.ts'
 import type { CheckSettings } from '../src/workflow/check.ts'
 
@@ -120,5 +131,207 @@ describe('an instruction Check’s report', () => {
     expect(changeKeyOf(check, [a, b])).not.toBe(changeKeyOf(check, [a, { ...b, patchId: '3' }]))
     expect(changeKeyOf(check, [a])).not.toBe(changeKeyOf({ ...check, fix: false }, [a]))
     expect(changeKeyOf(check, [a])).not.toBe(changeKeyOf({ ...check, model: 'opus' }, [a]))
+  })
+})
+
+const exec = promisify(execFile)
+const git = (cwd: string, ...args: string[]) =>
+  exec('git', ['-c', 'user.name=Ted', '-c', 'user.email=ted@example.com', ...args], { cwd })
+
+type Reply = (runId: string) => Promise<SubAgentWait>
+
+const reply =
+  (message: string, state: SubAgentWait['state'] = 'idle', before?: () => Promise<void>): Reply =>
+  async (runId) => {
+    await before?.()
+    return { id: runId, name: 'Check', agent: 'claude', state, done: true, message }
+  }
+
+describe('an instruction Check with no verdict', () => {
+  let dir: string
+  let repo: string
+  let log: string
+  let store: TedStore
+  let task: StoredTask
+  const clock = Date.parse('2026-12-04T12:00:00Z')
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'ted-instruction-checks-'))
+    repo = path.join(dir, 'repo')
+    log = path.join(dir, 'logs', '1.log')
+    await exec('git', ['init', '-q', '-b', 'main', repo])
+    await writeFile(path.join(repo, 'a.txt'), 'a\n')
+    await git(repo, 'add', '.')
+    await git(repo, 'commit', '-q', '-m', 'start')
+    await git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    store = await openStore({ directory: path.join(dir, 'store') })
+    const created = await store.createTask({ title: 'Checks' })
+    const found = store.getTask(created.id)
+    if (!found) throw new Error('no task')
+    task = found
+  })
+
+  afterEach(async () => {
+    vi.useRealTimers()
+    await store.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  function setUp(replies: Reply[], options: { running?: boolean } = {}) {
+    const requested: string[] = []
+    const stopping = new AbortController()
+    const checks = createInstructionChecks({
+      store: {
+        getRun: (id) =>
+          options.running === true ? ({ id } as ReturnType<TedStore['getRun']>) : undefined,
+        subscribe: () => () => undefined,
+        getCheckRun: (id) => store.getCheckRun(id),
+        checkRetried: (id, position, missing) => store.checkRetried(id, position, missing),
+        recordCheckChangeKey: (id, position, key) => store.recordCheckChangeKey(id, position, key),
+        persisted: () => store.persisted(),
+        postComment: (input) => store.postComment(input),
+        getComment: (id) => store.getComment(id),
+      },
+      subAgents: {
+        checkHold: () => undefined,
+        requestForCheck: () => {
+          const id = `run-${requested.length + 1}`
+          requested.push(id)
+          return id
+        },
+        result: (runId) => {
+          const next = replies[requested.indexOf(runId)]
+          return next ? next(runId) : new Promise(() => undefined)
+        },
+        cancelForCheck: async () => undefined,
+      },
+      choose: async () => ({ lead: { agent: 'claude' } }),
+      repos: async () => [{ name: 'repo', worktree: repo, baseBranch: 'main' }],
+      checkLog: () => log,
+      answerRequest: (t, comment, answer, lineComments) =>
+        answerTaskRequest(store, t, comment, answer, lineComments),
+      drafts: () => [],
+      find: (id) => {
+        const found = store.getTask(id)
+        if (!found) throw new Error(`no task ${id}`)
+        return found
+      },
+      stopping: stopping.signal,
+    })
+    return { checks, requested }
+  }
+
+  function checkRun(timeout = '20m') {
+    const check: InstructionCheck = {
+      name: 'Review',
+      instruction: 'Look again.',
+      timeout,
+      state: 'waiting',
+    }
+    const run = store.startChecks({
+      taskId: task.id,
+      trigger: 'validate',
+      stage: 'validate',
+      checks: [check],
+    })
+    return { run, check, input: { checkRunId: run.id, position: 0, check, mayFix: false, log } }
+  }
+
+  test('a report with no result line gets one new agent, and the durations add up', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(clock)
+    const { checks, requested } = setUp([
+      reply('I looked.', 'idle', async () => {
+        vi.setSystemTime(clock + 3000)
+      }),
+      reply('Fine.\nResult: pass', 'idle', async () => {
+        vi.setSystemTime(clock + 5000)
+      }),
+    ])
+    const { run, input } = checkRun()
+    const outcome = await checks.attempt(task, input)
+    expect(requested).toEqual(['run-1', 'run-2'])
+    expect(outcome).toMatchObject({ kind: 'finished', state: 'passed', durationMs: 5000 })
+    expect(store.getCheckRun(run.id)?.checks[0]?.retried).toMatchObject({
+      reason: 'it ended without a result line',
+      durationMs: 3000,
+    })
+    await access(firstReportLog(log))
+  })
+
+  test('a Check already retried in this Check run isn’t retried again', async () => {
+    const { checks, requested } = setUp([reply('I looked.'), reply('I looked again.')])
+    const { run, input } = checkRun()
+    store.checkRetried(run.id, 0, { reason: 'it ended without a result line', durationMs: 1 })
+    const outcome = await checks.attempt(task, input)
+    expect(requested).toEqual(['run-1'])
+    expect(outcome).toMatchObject({ kind: 'missing', retryable: true })
+  })
+
+  test.each([
+    { case: 'a timeout', timeout: '1s', running: true, replies: [] },
+    { case: 'a stopped Run', replies: [reply('', 'stopped')] },
+    {
+      case: 'an explicit fail from a failed Run',
+      replies: [reply('Broken.\nResult: fail', 'failed')],
+    },
+  ])('$case isn’t retried', async ({ timeout, running, replies }) => {
+    const { checks, requested } = setUp(replies, { running: running === true })
+    const outcome = await checks.attempt(task, checkRun(timeout).input)
+    expect(requested).toEqual(['run-1'])
+    expect(outcome).toMatchObject({ kind: 'missing', retryable: false })
+  })
+
+  test('a report-only agent that changed the worktree isn’t retried', async () => {
+    const commit = async () => {
+      await writeFile(path.join(repo, 'b.txt'), 'b\n')
+      await git(repo, 'add', '.')
+      await git(repo, 'commit', '-q', '-m', 'agent edit')
+    }
+    const { checks, requested } = setUp([reply('I looked.', 'idle', commit)])
+    const outcome = await checks.attempt(task, checkRun().input)
+    expect(requested).toEqual(['run-1'])
+    expect(outcome).toMatchObject({ kind: 'missing', changed: true, retryable: false })
+  })
+
+  async function question(): Promise<Comment> {
+    return vi.waitFor(() => {
+      const found = store.listComments(task.id).find((c) => c.purpose?.kind === 'check-report')
+      if (!found) throw new Error('no question yet')
+      return found
+    })
+  }
+
+  test.each([
+    { choice: checkRetryChoice, result: 'retry' },
+    { choice: checkFailedChoice, result: 'failed' },
+  ])('$choice ends the wait with $result', async ({ choice, result }) => {
+    const { checks } = setUp([])
+    const { run, check } = checkRun()
+    const missing = { position: 0, check, reason: 'it ended without a result line', durationMs: 1 }
+    const asking = checks.ask(task.id, run.id, missing)
+    const asked = await question()
+    expect(asked).toMatchObject({
+      title: 'An instruction check didn’t report: Review',
+      choices: [checkRetryChoice, checkFailedChoice],
+    })
+    await checks.answer(task, asked, choice, '')
+    await expect(asking).resolves.toBe(result)
+    expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'answered', choice })
+    await expect(checks.answer(task, asked, choice, '')).rejects.toMatchObject({ status: 409 })
+  })
+
+  test('stopping the Task withdraws the open question', async () => {
+    const { checks } = setUp([])
+    const { run, check } = checkRun()
+    const missing = { position: 0, check, reason: 'it ended without a result line', durationMs: 1 }
+    const asking = checks.ask(task.id, run.id, missing)
+    const asked = await question()
+    checks.stop(task.id)
+    await expect(asking).resolves.toBe('interrupted')
+    expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'withdrawn' })
+    await expect(checks.answer(task, asked, checkRetryChoice, '')).rejects.toMatchObject({
+      status: 409,
+    })
   })
 })
