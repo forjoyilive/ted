@@ -177,7 +177,8 @@ describe('an instruction Check with no verdict', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  function setUp(replies: Reply[], options: { running?: boolean } = {}) {
+  function setUp(replies: Reply[], options: { running?: boolean; failedSaves?: number } = {}) {
+    let failedSaves = options.failedSaves ?? 0
     const requested: string[] = []
     const stopping = new AbortController()
     const checks = createInstructionChecks({
@@ -188,7 +189,11 @@ describe('an instruction Check with no verdict', () => {
         getCheckRun: (id) => store.getCheckRun(id),
         checkRetried: (id, position, missing) => store.checkRetried(id, position, missing),
         recordCheckChangeKey: (id, position, key) => store.recordCheckChangeKey(id, position, key),
-        persisted: () => store.persisted(),
+        persisted: () => {
+          if (failedSaves === 0) return store.persisted()
+          failedSaves -= 1
+          return Promise.reject(new Error('disk full'))
+        },
         postComment: (input) => store.postComment(input),
         getComment: (id) => store.getComment(id),
       },
@@ -306,16 +311,39 @@ describe('an instruction Check with no verdict', () => {
     const { checks } = setUp([])
     const { run, check } = checkRun()
     const missing = { position: 0, check, reason: 'it ended without a result line', durationMs: 1 }
+    const answered = new Promise<Comment>((resolve, reject) => {
+      const unsubscribe = store.subscribe((event) => {
+        if (event.type !== 'comment-posted' || event.comment.purpose?.kind !== 'check-report')
+          return
+        unsubscribe()
+        const posted = event.comment
+        queueMicrotask(() => {
+          checks.answer(task, posted, choice, '').then(resolve, reject)
+        })
+      })
+    })
     const asking = checks.ask(task.id, run.id, missing)
-    const asked = await question()
+    const asked = await answered
     expect(asked).toMatchObject({
       title: 'An instruction check didn’t report: Review',
       choices: [checkRetryChoice, checkFailedChoice],
     })
-    await vi.waitFor(() => checks.answer(task, asked, choice, ''))
     await expect(asking).resolves.toBe(result)
     expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'answered', choice })
     await expect(checks.answer(task, asked, choice, '')).rejects.toMatchObject({ status: 409 })
+  })
+
+  test('a question Ted couldn’t save is withdrawn and refuses a later answer', async () => {
+    const { checks } = setUp([], { failedSaves: 1 })
+    const { run, check } = checkRun()
+    const missing = { position: 0, check, reason: 'it ended without a result line', durationMs: 1 }
+    await expect(checks.ask(task.id, run.id, missing)).rejects.toThrow('disk full')
+    const asked = store.listComments(task.id).find((c) => c.purpose?.kind === 'check-report')
+    if (!asked) throw new Error('no question')
+    expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'withdrawn' })
+    await expect(checks.answer(task, asked, checkRetryChoice, '')).rejects.toMatchObject({
+      status: 409,
+    })
   })
 
   test('stopping the Task withdraws the open question', async () => {
