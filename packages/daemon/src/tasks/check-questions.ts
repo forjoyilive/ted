@@ -47,8 +47,19 @@ export function createCheckQuestions(deps: CheckQuestionDeps) {
   }
 
   async function post(create: () => Comment, signal: AbortSignal): Promise<CheckAnswer> {
-    const answered = wait(create(), signal)
-    await deps.store.persisted()
+    const question = create()
+    const answered = wait(question, signal)
+    const settled = answered.then(
+      () => undefined,
+      () => undefined,
+    )
+    try {
+      await deps.store.persisted()
+    } catch (error) {
+      waiting.get(question.id)?.(undefined)
+      await settled
+      throw error
+    }
     return answered
   }
 
