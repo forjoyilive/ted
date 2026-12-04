@@ -445,15 +445,7 @@ import {
   refuseAsanaRoot,
   refuseLinearList,
 } from './intake.ts'
-import {
-  type AdoptedBase,
-  type BaseMerge,
-  baseStep,
-  firstWorkEntry,
-  latestBaseNote,
-  mergedBaseNote,
-  returnedForCheck,
-} from './latest-base.ts'
+import { type BaseTarget, createLatestBase } from './latest-base.ts'
 import {
   atIdlePoint,
   continueMessage,
@@ -3272,7 +3264,7 @@ export function createTasks(options: {
       )
     }
     await requireObligations(task, undefined, 'validate', false, reads)
-    const conflict = await baseConflict(task)
+    const conflict = await latestBase.conflict(task)
     if (conflict) {
       store.recordBaseConflict(task.id, foundConflict(task, conflict))
       throw new RequestError(
@@ -3315,10 +3307,7 @@ export function createTasks(options: {
 
   const manyRepos = (task: StoredTask) => task.repos.filter((r) => !r.removed).length > 1
 
-  const baseTips = new Map<string, string>()
-  const baseNotes = new Map<string, string>()
   const repairHandOffs = new Map<string, string>()
-  const baseTipKey = (taskId: string, repo: string) => `${taskId}\n${repo}`
 
   function foundConflict(task: StoredTask, conflict: BaseConflict): FoundConflict {
     return {
@@ -3331,195 +3320,30 @@ export function createTasks(options: {
     }
   }
 
-  async function baseConflict(task: StoredTask): Promise<BaseConflict | undefined> {
-    await execution.local(task.id)
-    for (const target of await pullRequestTargets(task)) {
+  async function baseTargets(task: StoredTask): Promise<BaseTarget[]> {
+    const factory = factoryOf(task)
+    const { workflow } = await taskWorkflow(find(task.id), { fetch: false })
+    const entries = factoryRepos(workflow, factory)
+    return (await pullRequestTargets(task)).map((target) => {
       const repo = task.repos.find((r) => r.name === target.name)
-      if (repo?.pullRequest?.state === 'merged') continue
-      try {
-        const head = await git.headCommit(target.worktree)
-        const known = await git
-          .revParse(target.worktree, `origin/${target.base}`)
-          .catch(() => undefined)
-        const tip = await git.fetchBranch(target.worktree, {
-          url: target.url,
-          branch: target.base,
-          haves: [head, ...(known === undefined ? [] : [known])],
-          timeoutMs: baseCheckTimeoutMs,
-        })
-        baseTips.set(baseTipKey(task.id, target.name), tip)
-        const files = await git.mergeConflicts(target.worktree, { ours: head, theirs: tip })
-        if (files !== undefined && files.length > 0) {
-          return { name: target.name, base: target.base, tip, files }
-        }
-      } catch (error) {
-        console.error(
-          `couldn’t check ${task.displayId}’s ${target.name} against ${target.base}:`,
-          redactSecrets(textOf(error)),
-        )
+      const entry = repo && repoEntry(entries, repo)
+      return {
+        ...target,
+        pullRequest: repo?.pullRequest,
+        ...(entry && { clone: () => cloneFor(task, factory, entry) }),
       }
-    }
-    return undefined
+    })
   }
 
-  async function adoptLatestBase(task: StoredTask): Promise<string | undefined> {
-    const moved: AdoptedBase[] = []
-    try {
-      await execution.local(task.id)
-      const factory = factoryOf(task)
-      const { workflow } = await taskWorkflow(find(task.id), { fetch: false })
-      const entries = factoryRepos(workflow, factory)
-      for (const target of await pullRequestTargets(task)) {
-        try {
-          const repo = task.repos.find((r) => r.name === target.name)
-          const entry = repo && repoEntry(entries, repo)
-          if (!repo || !entry || repo.pullRequest !== undefined) continue
-          await worktreeFileScope(worktreesDir, target.worktree)
-          const head = await git.headCommit(target.worktree)
-          const tracked = () =>
-            git.revParse(target.worktree, `origin/${target.base}`).catch(() => undefined)
-          const known = await tracked()
-          const tip = await git.fetchBranch(target.worktree, {
-            url: target.url,
-            branch: target.base,
-            haves: [head, ...(known === undefined ? [] : [known])],
-            timeoutMs: baseCheckTimeoutMs,
-          })
-          if (tip === head) continue
-          const headInTip = await git.isAncestor(target.worktree, head, tip)
-          const inClone = async () => {
-            const at = await tracked()
-            return (
-              at !== undefined && (at === tip || (await git.isAncestor(target.worktree, tip, at)))
-            )
-          }
-          let tipInClone = headInTip && (await inClone())
-          if (headInTip && !tipInClone) {
-            await git.fetch(await cloneFor(task, factory, entry), baseCheckTimeoutMs)
-            tipInClone = await inClone()
-          }
-          const step = baseStep({ head, tip, headInTip, tipInClone })
-          if (step === 'clone-behind') {
-            console.error(
-              `left ${task.displayId}’s ${target.name} where it was: Ted’s clone doesn’t have the latest ${redactSecrets(clean(target.base, 200))}`,
-            )
-          }
-          if (step !== 'move') continue
-          await worktreeFileScope(worktreesDir, target.worktree)
-          if ((await git.headCommit(target.worktree)) !== head) continue
-          if (!(await git.moveBranchTo(target.worktree, tip, head))) continue
-          baseTips.set(baseTipKey(task.id, target.name), tip)
-          moved.push({ repo: target.name, base: clean(target.base, 200), from: head, to: tip })
-        } catch (error) {
-          console.error(
-            `couldn’t move ${task.displayId}’s ${target.name} to the latest ${redactSecrets(clean(target.base, 200))}:`,
-            redactSecrets(textOf(error)),
-          )
-        }
-      }
-      if (moved.length === 0) return undefined
-      store.baseAdopted(task.id, moved)
-      return latestBaseNote(moved, manyRepos(task))
-    } catch (error) {
-      console.error(
-        `couldn’t move ${task.displayId} to the latest base branch:`,
-        redactSecrets(textOf(error)),
-      )
-      return moved.length > 0 ? latestBaseNote(moved, manyRepos(task)) : undefined
-    }
-  }
-
-  async function mergeLatestBase(task: StoredTask): Promise<string | undefined> {
-    const results: BaseMerge[] = []
-    try {
-      await execution.local(task.id)
-      const factory = factoryOf(task)
-      const { workflow } = await taskWorkflow(find(task.id), { fetch: false })
-      const entries = factoryRepos(workflow, factory)
-      for (const target of await pullRequestTargets(task)) {
-        const base = clean(target.base, 200)
-        const failed = (outcome: 'conflict' | 'uncommitted' | 'failed') =>
-          results.push({ repo: target.name, base, outcome })
-        try {
-          const repo = task.repos.find((r) => r.name === target.name)
-          const entry = repo && repoEntry(entries, repo)
-          if (!repo || !entry || repo.pullRequest?.state === 'merged') continue
-          await worktreeFileScope(worktreesDir, target.worktree)
-          const head = await git.headCommit(target.worktree)
-          const tracked = () =>
-            git.revParse(target.worktree, `origin/${target.base}`).catch(() => undefined)
-          const known = await tracked()
-          const tip = await git.fetchBranch(target.worktree, {
-            url: target.url,
-            branch: target.base,
-            haves: [head, ...(known === undefined ? [] : [known])],
-            timeoutMs: baseCheckTimeoutMs,
-          })
-          if (tip === head || (await git.isAncestor(target.worktree, tip, head))) continue
-          const inClone = async () => {
-            const at = await tracked()
-            return (
-              at !== undefined && (at === tip || (await git.isAncestor(target.worktree, tip, at)))
-            )
-          }
-          if (!(await inClone())) {
-            await git.fetch(await cloneFor(task, factory, entry), baseCheckTimeoutMs)
-            if (!(await inClone())) {
-              failed('failed')
-              continue
-            }
-          }
-          const prepared = await git.prepareIncorporation(
-            target.worktree,
-            tip,
-            `Merge the latest ${base} after a failed check`,
-          )
-          if (prepared.commit === head) continue
-          await worktreeFileScope(worktreesDir, target.worktree)
-          if (
-            (await git.headCommit(target.worktree)) !== head ||
-            !(await git.moveBranchTo(target.worktree, prepared.commit, head))
-          ) {
-            failed('failed')
-            continue
-          }
-          baseTips.set(baseTipKey(task.id, target.name), tip)
-          results.push({
-            repo: target.name,
-            base,
-            outcome: 'merged',
-            from: head,
-            to: tip,
-            commit: prepared.commit,
-          })
-        } catch (error) {
-          if (error instanceof git.IncorporationConflictError) failed('conflict')
-          else if (error instanceof git.UncommittedChangesError) failed('uncommitted')
-          else {
-            failed('failed')
-            console.error(
-              `couldn’t merge the latest ${redactSecrets(base)} into ${task.displayId}’s ${target.name}:`,
-              redactSecrets(textOf(error)),
-            )
-          }
-        }
-      }
-    } catch (error) {
-      console.error(
-        `couldn’t merge the latest base branch into ${task.displayId}:`,
-        redactSecrets(textOf(error)),
-      )
-    }
-    store.baseMerged(
-      task.id,
-      results.flatMap((r) =>
-        r.outcome === 'merged'
-          ? [{ repo: r.repo, base: r.base, from: r.from, to: r.to, commit: r.commit }]
-          : [],
-      ),
-    )
-    return results.length > 0 ? mergedBaseNote(results, manyRepos(task)) : undefined
-  }
+  const latestBase = createLatestBase({
+    store,
+    local: async (taskId) => {
+      await execution.local(taskId)
+    },
+    targets: baseTargets,
+    worktreesDir,
+    timeoutMs: baseCheckTimeoutMs,
+  })
 
   function pullRequestTask(task: StoredTask): PullRequestTask {
     const brief = store.latestBrief(task.id)
@@ -4950,7 +4774,7 @@ export function createTasks(options: {
         ? taskWorkflow(find(id), { fetch: false })
         : undefined,
     afterLeadStart: (id) => {
-      baseNotes.delete(id)
+      latestBase.noteDelivered(id)
       scheduleRepairChecks(id)
     },
     workflow: (task) => taskWorkflow(task, { fetch: false }),
@@ -6317,7 +6141,7 @@ export function createTasks(options: {
     if (cwd === undefined) throw new Error(`${task.displayId} has no worktree`)
     const overnightMode = taskAutopilot(task)
     const pending = current.pendingLeadMessages
-    const baseNote = baseNotes.get(task.id)
+    const baseNote = latestBase.note(task.id)
     const round =
       resumeSession === undefined && validates(current.stage)
         ? await validateRound(current, resolution.workflow)
@@ -7493,11 +7317,7 @@ export function createTasks(options: {
       )
         throw new RequestError(409, 'Preparation must stop before Work')
     }
-    const baseNote = firstWorkEntry(next, store.listStageEntries(task.id))
-      ? await adoptLatestBase(task)
-      : returnedForCheck(task.stage, next, store.listSendBacks(task.id).at(-1), visitStart(task))
-        ? await mergeLatestBase(task)
-        : undefined
+    const baseNote = await latestBase.enteringWork(task, next, visitStart(task))
     const chosen = mergesHere(next) ? await mergeCommits(task, signedOff) : []
     const moved = store.changeStage(task.id, next, entryFor(resolution, next))
     if (handsOff(next)) refreshFailureCards(task.id)
@@ -7528,8 +7348,8 @@ export function createTasks(options: {
         baseNote === undefined ? message : `${message}\n\n${baseNote}`,
         waitForSlot,
       )
-      if (!told && baseNote !== undefined) baseNotes.set(task.id, baseNote)
-    } else if (baseNote !== undefined) baseNotes.set(task.id, baseNote)
+      if (!told && baseNote !== undefined) latestBase.keepNote(task.id, baseNote)
+    } else if (baseNote !== undefined) latestBase.keepNote(task.id, baseNote)
     if (mergesHere(next)) {
       const { workflow } = await signOffs.workflowFor(find(task.id), { fetch: false })
       if (tedMerges(moved, workflow)) startMerging(moved, workflow)
@@ -7876,7 +7696,7 @@ export function createTasks(options: {
     if (commits === undefined) return undefined
     const tips = [
       ...found.flatMap((c) => (c.repo === head.name ? [c.tip] : [])),
-      ...[baseTips.get(baseTipKey(task.id, head.name))].flatMap((tip) => tip ?? []),
+      ...[latestBase.fetchedTip(task.id, head.name)].flatMap((tip) => tip ?? []),
     ]
     const merges: MergedBase[] = []
     const files = new Set<string>()
@@ -8610,8 +8430,7 @@ export function createTasks(options: {
     autoStartFailures.delete(taskId)
     continuationFailures.delete(taskId)
     for (const key of runUploads) if (key.startsWith(`${taskId}:`)) runUploads.delete(key)
-    for (const key of baseTips.keys()) if (key.startsWith(`${taskId}\n`)) baseTips.delete(key)
-    baseNotes.delete(taskId)
+    latestBase.forget(taskId)
     signOffs.forget(taskId)
     mergeUrgent.delete(taskId)
     parentsChecked.delete(taskId)
@@ -9364,8 +9183,8 @@ export function createTasks(options: {
     if (isCleanup(task.stage) && (await cleanupStage.queued(task))) return
     if (task.repos.some((r) => !r.removed)) {
       if (handsOff(task.stage) && store.heldBeforeWork(task.id)) {
-        const note = await adoptLatestBase(task)
-        if (note !== undefined) baseNotes.set(task.id, note)
+        const note = await latestBase.adopt(task)
+        if (note !== undefined) latestBase.keepNote(task.id, note)
       }
       await leadLifecycle.prepare(task.id, { kind: 'existing' })
       store.dequeue(task.id)
@@ -12713,7 +12532,7 @@ export function createTasks(options: {
               handsOff(outcome.to) &&
               (validates(stage) || signsOffCode(stage))
             if (declared) checkBack(workflow, stage, outcome.to)
-            const conflict = declared ? await baseConflict(current) : undefined
+            const conflict = declared ? await latestBase.conflict(current) : undefined
             let failedCheck: string | undefined
             if (validates(stage)) {
               const blockers = conflict ? [] : (await failures.obligations(current)).blockers
@@ -12773,7 +12592,7 @@ export function createTasks(options: {
               workflow.stages.includes(stageWith('handOff')) &&
               workflow.order.indexOf(stageWith('handOff')) < workflow.order.indexOf(stage))
           ) {
-            const conflict = await baseConflict(current)
+            const conflict = await latestBase.conflict(current)
             reads.forget()
             if (conflict) {
               store.recordBaseConflict(task.id, foundConflict(current, conflict))
