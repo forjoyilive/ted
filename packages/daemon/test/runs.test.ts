@@ -60,7 +60,13 @@ beforeEach(async () => {
   trial = own
   own.ready = (async () => {
     ;({ home: own.home, cleanup: own.cleanup } = await makeTempHome())
+    if (own.ended.signal.aborted) {
+      await own.cleanup()
+      return
+    }
     own.cwd = await mkdtemp(path.join(tmpdir(), 'ted-run-cwd-'))
+    if (own.ended.signal.aborted)
+      await Promise.all([own.cleanup(), rm(own.cwd, { recursive: true, force: true })])
   })()
   await own.ready
 })
@@ -501,6 +507,7 @@ describe('Runs across daemon restarts', () => {
       if (typeof pid === 'number') process.kill(pid, 'SIGKILL')
     }
     await waitUntil(() => !isAlive(Number(start?.hostPid)) || undefined, 'the old host to exit')
+    ted.ended.signal.throwIfAborted()
     const unrelated = spawn('sleep', ['60'], { env: { ...process.env }, stdio: 'ignore' })
     ted.children.push(unrelated)
     const unrelatedPid = Number(unrelated.pid)
