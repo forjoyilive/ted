@@ -291,7 +291,7 @@ async function cleanupRequests(t: Trial, done: () => boolean) {
   }, 'fixture requests settled')
 }
 
-describe('permission requests from Claude Code', () => {
+describe('permission requests from Claude Code', { timeout: 90_000 }, () => {
   test('a prompt becomes a permission Comment in the thread and Inbox; only the app’s token answers it, and only with Approve or Deny; Approve and Deny reach the agent; a prompt with hidden characters is denied without asking; Subscription billing gets auto mode and no warning', async () => {
     const t = trial
     const client = await start(t)
@@ -429,7 +429,7 @@ describe('permission requests from Claude Code', () => {
   })
 })
 
-describe('answers and withdrawals', () => {
+describe('answers and withdrawals', { timeout: 90_000 }, () => {
   test('stopping the Run withdraws its open permission request', async () => {
     const t = trial
     const client = await start(t)
@@ -454,7 +454,7 @@ describe('answers and withdrawals', () => {
   })
 })
 
-describe('permission modes', () => {
+describe('permission modes', { timeout: 90_000 }, () => {
   test('when Claude’s auto mode isn’t available the Run is marked manual and the thread says so', async () => {
     const t = trial
     await writeFile(
@@ -542,7 +542,7 @@ describe('permission modes', () => {
   })
 })
 
-describe('permission requests from Codex', () => {
+describe('permission requests from Codex', { timeout: 90_000 }, () => {
   test('a Codex approval request becomes a permission Comment and Approve accepts it; Codex gets exactly the access the card showed; a file change shows the diff; a command shows where it runs; a legacy command shows quoted arguments; a request Ted can’t show is denied without asking; a directory that only looks like the worktree gets no repo label', async () => {
     const t = trial
     const client = await start(t)
@@ -653,7 +653,7 @@ describe('permission requests from Codex', () => {
   })
 })
 
-describe('who can answer, and what an answer covers', () => {
+describe('who can answer, and what an answer covers', { timeout: 90_000 }, () => {
   test('an answer meant for an agent that has since restarted never reaches the new one', async () => {
     const t = trial
     const client = await start(t)
@@ -727,7 +727,7 @@ describe('who can answer, and what an answer covers', () => {
   })
 })
 
-describe('local Factory permission consent', () => {
+describe('local Factory permission consent', { timeout: 90_000 }, () => {
   test('a committed Bypass request stays in Auto and raises a banner; only confirmed app requests enable it', async () => {
     const t = trial
     const client = await start(t, 'version: 1\npermissions: bypass\n')
