@@ -163,15 +163,10 @@ import {
   isTrackerGroupAsk,
   joinChoices,
   keepArchiveChoice,
-  keepMoveChoice,
-  type MoveAsk,
   maxAsanaIntakeTasks,
   maxGitHubIntakeTasks,
   maxLinearIntakeTasks,
-  moveChoice,
-  movePlanKey,
   moveRefusal,
-  moveRefusals,
   type OtherFactory,
   parseAsanaTaskUrl,
   parseGitHubIssueUrl,
@@ -187,9 +182,6 @@ import {
   sizeChoices,
   type TaskMoved,
   type TaskMovePlan,
-  type TaskMovePlanTask,
-  type TaskMovePullRequest,
-  type TaskMoveRef,
   tedPaths,
 } from '@ted/protocol'
 import { shortReference } from '@ted/protocol/reference'
@@ -281,7 +273,6 @@ import type { StorageLocations } from '../storage-locations.ts'
 import type {
   BlockersCleared,
   FoundConflict,
-  MoveTaskInput,
   NewTask,
   NewWorktree,
   RecordedSetup,
@@ -383,6 +374,7 @@ import { createCleanup } from './cleanup-stage.ts'
 import { coalesced } from './coalesced.ts'
 import type { CommandLaunch } from './command.ts'
 import { createTaskExecution } from './execution.ts'
+import { createFactoryMove, joinIds, openPullRequestsOf } from './factory-move.ts'
 import {
   acceptedResolution,
   ciFailureKey,
@@ -487,7 +479,6 @@ import {
   startMerging as startMergingFor,
 } from './merge-watcher.ts'
 import { placeBetween } from './order.ts'
-import { reposSection } from './other-factories.ts'
 import { overnightGuidance } from './overnight.ts'
 import { createPairedPreviews } from './paired-preview.ts'
 import { createPeers, type Peers } from './peers.ts'
@@ -1507,6 +1498,26 @@ export function createTasks(options: {
       inBackground('tell the Task Lead its hierarchy changed', async () => {
         await deliver(find(taskId), text)
       }),
+  })
+
+  const factoryMove = createFactoryMove({
+    store,
+    find,
+    publicTask,
+    holding,
+    untilFree,
+    inFlight,
+    requireIdle: (ids) => taskTree.requireIdle(ids),
+    resolveWorkflow,
+    openRequests,
+    taskLead,
+    discardStartedWork: (task) => discardStartedWork(task, 'moved'),
+    queueStart: (id) => queueStart(id, { keepRank: true }),
+    pump,
+    wake,
+    tellChat: async (chatId, text) => {
+      await options.chats?.()?.tellChat(chatId, text)
+    },
   })
   const mergePollMs = options.mergePollMs ?? 30_000
   const ciStuckMs = options.ciStuckMs ?? { noChecks: 10 * 60_000, pending: 60 * 60_000 }
@@ -6494,15 +6505,7 @@ export function createTasks(options: {
           archivePlan(task.id, chosen.hierarchyRevision, chosen.children === 'detach')
           return () => archiveHierarchy(task.id, chosen)
         },
-        movePlanKey: async (taskId, factoryId, requestId) => {
-          const { plan } = await planMove(taskId, factoryId, requestId)
-          return {
-            key: movePlanKey(plan),
-            ...(plan.refusal !== undefined && { refusal: plan.refusal }),
-          }
-        },
-        moveTask: (taskId, factoryId, planKey) =>
-          moveToFactory(taskId, factoryId, 'human', planKey),
+        factoryMove,
         tellChat: async (chatId, text) => {
           await options.chats?.()?.tellChat(chatId, text)
         },
@@ -7794,97 +7797,6 @@ export function createTasks(options: {
     })
   }
 
-  function factoryNamed(name: string): StoredFactory {
-    const factory =
-      store.getFactory(name) ??
-      store.listFactories().find((f) => f.key.toUpperCase() === name.toUpperCase())
-    if (!factory)
-      throw new RequestError(
-        404,
-        `No Factory with the key ${name}. Run \`ted factories\` to see them.`,
-      )
-    return factory
-  }
-
-  async function postMoveRequest(
-    task: StoredTask,
-    factoryName: string,
-    reason: string,
-    asker: { kind: 'task-lead'; runId: string } | { kind: 'coordinator'; chatId: string },
-  ): Promise<{ comment: Comment; factory: string }> {
-    const factory = factoryNamed(factoryName)
-    return holding(task, async () => {
-      const now = find(task.id)
-      if (openRequests(now.id).some((c) => c.move))
-        throw new RequestError(409, `${now.displayId} already has an open move request`)
-      const { plan } = await planMove(now.id, factory.id)
-      if (plan.refusal !== undefined) throw new RequestError(409, plan.refusal)
-      const move: MoveAsk = {
-        factoryId: factory.id,
-        reason: redactSecrets(reason),
-        askedBy: asker.kind,
-        ...(asker.kind === 'coordinator' && { chatId: asker.chatId }),
-      }
-      const comment = store.postComment({
-        taskId: now.id,
-        kind: 'question',
-        author: asker.kind === 'task-lead' ? { kind: 'run', runId: asker.runId } : { kind: 'ted' },
-        title: `Move ${now.displayId} to ${factory.name}?`,
-        body: move.reason,
-        choices: [moveChoice, keepMoveChoice],
-        move,
-      })
-      await store.persisted()
-      return { comment, factory: factory.name }
-    })
-  }
-
-  async function requestMove(
-    ref: string,
-    caller: Caller,
-    request: RequestMoveRequest,
-  ): Promise<Comment> {
-    const { task, runId } = taskLead(ref, caller, 'asks to move its Task')
-    const { comment } = await postMoveRequest(task, request.factory, request.reason, {
-      kind: 'task-lead',
-      runId,
-    })
-    return comment
-  }
-
-  function coordinatorAskMove(
-    ref: string,
-    request: RequestMoveRequest & { chatId: string },
-  ): Promise<{ comment: Comment; factory: string }> {
-    return postMoveRequest(find(ref), request.factory, request.reason, {
-      kind: 'coordinator',
-      chatId: request.chatId,
-    })
-  }
-
-  async function otherFactories(caller: Caller): Promise<OtherFactory[]> {
-    const taskId = caller.kind === 'run' ? store.getRun(caller.runId)?.taskId : undefined
-    if (taskId === undefined) throw new RequestError(403, 'only a Task Lead lists other Factories')
-    const { task } = taskLead(taskId, caller, 'lists other Factories')
-    const others = store.listFactories().filter((f) => f.id !== task.factoryId)
-    return Promise.all(
-      others.map(async (factory): Promise<OtherFactory> => {
-        const resolution = await resolveWorkflow(factory, { fetch: false }).catch(() => undefined)
-        const section = reposSection(resolution?.workflow.notes)
-        const names = resolution
-          ? factoryRepos(resolution.workflow, factory).map((entry) => entry.name)
-          : []
-        const repos = section ?? (names.length > 0 ? names.join(', ') : undefined)
-        return {
-          id: factory.id,
-          key: factory.key,
-          name: factory.name,
-          ...(repos !== undefined && { repos }),
-        }
-      }),
-    )
-  }
-
   function underToArchive(taskId: string): string[] {
     return taskTree.descendants(taskId).filter((id) => !find(id).archived)
   }
@@ -8309,148 +8221,6 @@ export function createTasks(options: {
     return publicTask(id)
   }
 
-  interface MovePlanned {
-    plan: TaskMovePlan
-    root: StoredTask
-    members: StoredTask[]
-    unlink: { taskId: string; blockerId: string }[]
-  }
-
-  function moveRef(task: Pick<Task, 'id' | 'displayId' | 'title'>): TaskMoveRef {
-    return { id: task.id, displayId: task.displayId, title: task.title }
-  }
-
-  function trackerName(task: Task): string | undefined {
-    if (!task.source) return undefined
-    if (task.source.asana) return 'Asana'
-    if (task.source.github) return 'GitHub'
-    return parseLinearUrl(task.source.url) ? 'Linear' : undefined
-  }
-
-  function openPullRequestsOf(task: StoredTask): TaskMovePullRequest[] {
-    return task.repos.flatMap((r) =>
-      r.pullRequest && r.pullRequest.state !== 'closed' && r.pullRequest.state !== 'merged'
-        ? [{ repo: r.repo, number: r.pullRequest.number }]
-        : [],
-    )
-  }
-
-  async function planMove(
-    ref: string,
-    factoryId: string,
-    answering?: string,
-  ): Promise<MovePlanned> {
-    const root = find(ref)
-    const target = store.getFactory(factoryId)
-    if (!target) throw new RequestError(404, `no Factory ${factoryId}`)
-    const members: StoredTask[] = []
-    const visit = (task: StoredTask) => {
-      members.push(task)
-      for (const child of store.childrenOf(task.id)) visit(find(child))
-    }
-    visit(root)
-    const inMove = new Set(members.map((m) => m.id))
-    const refusal = (): string | undefined => {
-      if (root.factoryId === target.id) return `${root.displayId} is already in ${target.name}`
-      for (const member of members) {
-        const refused = moveRefusal(publicTask(member.id))
-        if (refused === undefined) continue
-        return member.id === root.id
-          ? `${root.displayId} ${moveRefusals[refused]}, so it can’t move`
-          : `${member.displayId} is under ${root.displayId} and ${moveRefusals[refused]}, so it can’t move, and ${root.displayId} can’t move without it. Detach ${member.displayId} first, then try again.`
-      }
-      const everyTask = store.listTasks()
-      for (const member of members) {
-        if (!member.source) continue
-        const clash = sourceClash(everyTask, target.id, member.source.url)
-        if (clash) {
-          return `${target.name} already tracks ${member.displayId}’s source as ${clash.task.displayId}, so ${member.displayId} can’t move there`
-        }
-      }
-      return undefined
-    }
-    const refused = refusal()
-    const resolution = await resolveWorkflow(target)
-    const repos = factoryRepos(resolution.workflow, target).map((entry) => entry.name)
-    const lands = resolution.workflow.next('backlog') ?? 'backlog'
-    const first = store.nextTaskNumber(target.id)
-    const unlink: MovePlanned['unlink'] = []
-    const tasks = members.map((member, index): TaskMovePlanTask => {
-      const blockers = store
-        .blockers(member.id)
-        .filter((b) => b.kind === undefined && !inMove.has(b.blockerId))
-      const blocked = store.blockedBy(member.id).filter((id) => !inMove.has(id))
-      unlink.push(
-        ...blockers.map((b) => ({ taskId: member.id, blockerId: b.blockerId })),
-        ...blocked.map((id) => ({ taskId: id, blockerId: member.id })),
-      )
-      const started = member.stage !== 'backlog'
-      const tracker = trackerName(member)
-      return {
-        ...moveRef(member),
-        newDisplayId: `${target.key}-${first + index}`,
-        stage: member.stage,
-        lands: started ? lands : 'backlog',
-        startsLead: started,
-        worktrees: member.repos.filter((r) => !r.removed).length,
-        branches: [...new Set(member.repos.map((r) => r.branch))],
-        pullRequests: openPullRequestsOf(member),
-        openRequests: store
-          .listComments(member.id)
-          .filter((c) => c.kind !== 'note' && c.answer === undefined && c.id !== answering).length,
-        unlinked: [
-          ...blockers.map((b) => ({ ...moveRef(find(b.blockerId)), blocks: true })),
-          ...blocked.map((id) => ({ ...moveRef(find(id)), blocks: false })),
-        ],
-        ...(tracker !== undefined && { trackerSync: tracker }),
-      }
-    })
-    const parent = root.parentId === undefined ? undefined : store.getTask(root.parentId)
-    return {
-      root,
-      members,
-      unlink,
-      plan: {
-        factoryId: target.id,
-        factoryName: target.name,
-        repos,
-        tasks,
-        ...(parent && { leavesParent: moveRef(parent) }),
-        ...(refused !== undefined && { refusal: refused }),
-      },
-    }
-  }
-
-  async function movePlan(
-    ref: string,
-    factoryId: string,
-    requestId?: string,
-  ): Promise<TaskMovePlan> {
-    return (await planMove(ref, factoryId, requestId)).plan
-  }
-
-  function refuseBusyMove(task: StoredTask): void {
-    if (inFlight.is(task.id, 'checking')) {
-      throw new RequestError(
-        409,
-        `${task.displayId}’s checks are running; try again when they finish`,
-      )
-    }
-    if (inFlight.inHierarchyWork(task.id)) {
-      throw new RequestError(409, `${task.displayId} is being deleted, reset or moved`)
-    }
-  }
-
-  function holdingAll<T>(list: readonly StoredTask[], work: () => Promise<T>): Promise<T> {
-    const [first, ...rest] = list
-    return first ? holding(first, () => holdingAll(rest, work)) : work()
-  }
-
-  function sameMembers(a: readonly StoredTask[], b: readonly StoredTask[]): boolean {
-    const ids = new Set(a.map((t) => t.id))
-    return a.length === b.length && b.every((t) => ids.has(t.id))
-  }
-
   async function discardStartedWork(
     task: StoredTask,
     verb: 'reset' | 'moved',
@@ -8484,150 +8254,6 @@ export function createTasks(options: {
     await lifecycle.cleanFolders(await execution.local(id))
     forget(id)
     return last
-  }
-
-  async function discardForMove(task: StoredTask): Promise<void> {
-    const id = task.id
-    if (task.stage === 'backlog' && task.runs.length === 0 && task.repos.length === 0) return
-    const done = inFlight.mark(id, 'deleting')
-    try {
-      await discardStartedWork(find(id), 'moved')
-    } finally {
-      done()
-    }
-  }
-
-  async function moveToFactory(
-    ref: string,
-    factoryId: string,
-    by: 'human' | 'coordinator',
-    planKey?: string,
-  ): Promise<TaskMoved> {
-    const first = await planMove(ref, factoryId)
-    if (first.plan.refusal !== undefined) throw new RequestError(409, first.plan.refusal)
-    for (const member of first.members) refuseBusyMove(member)
-    for (const member of first.members) await untilFree(member.id)
-    const moved = await holdingAll(
-      first.members.map((m) => find(m.id)),
-      async () => {
-        const parentId = first.root.parentId
-        const affected = [
-          ...first.members.map((m) => m.id),
-          ...(parentId === undefined ? [] : [parentId]),
-        ]
-        taskTree.requireIdle(affected)
-        const hierarchyDone = inFlight.mark(affected, 'hierarchy')
-        try {
-          return await moveHeld(first, factoryId, by, planKey)
-        } finally {
-          hierarchyDone()
-        }
-      },
-    )
-    for (const member of moved.members) {
-      if (member.stage === 'backlog') continue
-      await queueStart(member.id, { keepRank: true })
-    }
-    await pump()
-    wake()
-    return { task: publicTask(first.root.id), moved: moved.moved }
-  }
-
-  async function moveHeld(
-    first: MovePlanned,
-    factoryId: string,
-    by: 'human' | 'coordinator',
-    planKey: string | undefined,
-  ): Promise<{ members: StoredTask[]; moved: TaskMoved['moved'] }> {
-    const changed = (planned: MovePlanned) =>
-      !sameMembers(planned.members, first.members) ||
-      (planKey !== undefined && movePlanKey(planned.plan) !== planKey)
-    const ready = await planMove(first.root.id, factoryId)
-    if (ready.plan.refusal !== undefined) throw new RequestError(409, ready.plan.refusal)
-    if (changed(ready)) {
-      throw new RequestError(
-        409,
-        `${first.root.displayId} or a Task under it changed since the move was shown, so nothing was moved. Look at the move again.`,
-      )
-    }
-    for (const member of ready.members) {
-      if (inFlight.is(member.id, 'checking')) {
-        throw new RequestError(
-          409,
-          `${member.displayId}’s checks are running; try again when they finish`,
-        )
-      }
-    }
-    for (const member of ready.members) await discardForMove(member)
-    const { plan, root, members, unlink } = await planMove(first.root.id, factoryId)
-    if (plan.refusal !== undefined) throw new RequestError(409, plan.refusal)
-    if (!sameMembers(members, first.members)) {
-      throw new RequestError(
-        409,
-        `The Tasks under ${root.displayId} changed during the move, so it stopped. They are stopped in their Factory; try the move again.`,
-      )
-    }
-    const name = plan.factoryName
-    const to = new Map(plan.tasks.map((t) => [t.id, t.newDisplayId]))
-    const notes: MoveTaskInput['notes'] = []
-    for (const planned of plan.tasks) {
-      if (planned.unlinked.length > 0) {
-        notes.push({
-          taskId: planned.id,
-          body: `Moving to ${name} removed the blocker links with ${joinIds(planned.unlinked.map((t) => t.displayId))}.`,
-        })
-      }
-    }
-    for (const { taskId, blockerId } of unlink) {
-      const moved = to.has(taskId) ? taskId : blockerId
-      const other = moved === taskId ? blockerId : taskId
-      const from = plan.tasks.find((t) => t.id === moved)
-      if (!from) continue
-      notes.push({
-        taskId: other,
-        body:
-          moved === blockerId
-            ? `${from.displayId} moved to ${name} as ${from.newDisplayId}, so it no longer blocks this Task.`
-            : `${from.displayId} moved to ${name} as ${from.newDisplayId}, so this Task no longer blocks it.`,
-      })
-    }
-    if (plan.leavesParent) {
-      notes.push(
-        {
-          taskId: root.id,
-          body: `Moving to ${name} took this Task out from under ${plan.leavesParent.displayId}.`,
-        },
-        {
-          taskId: plan.leavesParent.id,
-          body: `${root.displayId} moved to ${name} as ${to.get(root.id)}, so it is no longer under this Task and this Task doesn’t wait for it.`,
-        },
-      )
-    }
-    const withdrawn = members.flatMap((m) =>
-      openRequests(m.id).flatMap((c) =>
-        c.move?.askedBy === 'coordinator' && c.move.chatId !== undefined
-          ? [{ chatId: c.move.chatId, displayId: m.displayId }]
-          : [],
-      ),
-    )
-    const moved = store.moveTask({
-      moves: members.map((m) => ({ taskId: m.id, factoryId, started: m.stage !== 'backlog' })),
-      unlink,
-      ...(plan.leavesParent && { leaveParent: root.id }),
-      notes,
-      by,
-    })
-    await store.persisted()
-    for (const ask of withdrawn) {
-      const to = moved.find((m) => m.from === ask.displayId)?.to ?? ask.displayId
-      await options
-        .chats?.()
-        ?.tellChat(
-          ask.chatId,
-          `Your request to move ${ask.displayId} was withdrawn: the user moved it to ${name} as ${to} before answering it.`,
-        )
-    }
-    return { members, moved }
   }
 
   async function removeBranches(task: StoredTask, verb: 'reset' | 'moved'): Promise<void> {
@@ -9073,27 +8699,9 @@ export function createTasks(options: {
     if (request?.kind !== 'moved' || !request.pending) return undefined
     const run = store.taskRunList(task.id).find((r) => r.parentRunId === undefined)
     const conversation = run ? await carriedConversation(task, run, 'the new Task Lead') : []
-    return [fromTheBrief(task, movedReason(task, request.from)), ...conversation].join('\n\n')
-  }
-
-  function movedReason(task: StoredTask, from: string) {
-    const asked = store
-      .listComments(task.id)
-      .findLast(
-        (c) =>
-          c.move &&
-          c.title?.startsWith(`Move ${from} to `) &&
-          c.answer?.kind === 'answered' &&
-          c.answer.choice === moveChoice,
-      )
-    const who = asked?.move?.askedBy === 'coordinator' ? 'A Coordinator' : 'The previous Task Lead'
-    const approved = asked?.move
-      ? ` ${who} asked for the move and the user approved it. The reason given: “${asked.move.reason}”`
-      : ''
-    return {
-      heading: 'Picking up after a move to another Factory',
-      why: `This Task moved from ${from} to ${task.displayId}, in the ${factoryOf(task).name} Factory.${approved} Ted removed the old worktree, branch and pull requests, so the work starts again from this Factory’s repos. Anything the brief or the conversation says about files, commits or pull requests refers to the old Factory.`,
-    }
+    return [fromTheBrief(task, factoryMove.pickUpReason(task, request.from)), ...conversation].join(
+      '\n\n',
+    )
   }
 
   function pendingPickUp(task: StoredTask): string | undefined {
@@ -9110,7 +8718,7 @@ export function createTasks(options: {
     if (last?.kind === 'retried' || last?.kind === 'failure') {
       return fromTheBrief(task, freshAfterFailure(last))
     }
-    if (last?.kind === 'moved') return fromTheBrief(task, movedReason(task, last.from))
+    if (last?.kind === 'moved') return fromTheBrief(task, factoryMove.pickUpReason(task, last.from))
     if (last?.kind === 'unarchived') {
       return fromTheBrief(task, {
         heading: 'Picking up after unarchiving',
@@ -11762,15 +11370,15 @@ export function createTasks(options: {
       publicTask(taskTree.setParent(find(ref), input.parentId, input.revision)),
     archive: archiveHierarchy,
     requestArchive,
-    requestMove,
-    coordinatorAskMove,
-    otherFactories,
+    requestMove: factoryMove.requestMove,
+    coordinatorAskMove: factoryMove.coordinatorAskMove,
+    otherFactories: factoryMove.otherFactories,
 
     unarchive,
     delete: remove,
     reset,
-    movePlan,
-    moveToFactory,
+    movePlan: factoryMove.movePlan,
+    moveToFactory: factoryMove.moveToFactory,
     removeFactoryTasks,
     async removeFactoryCaches(factoryId) {
       await seeds.remove(factoryId)
@@ -13449,11 +13057,6 @@ function firstLine(text: string): string {
       .map((line) => line.trim())
       .find((line) => line !== '') ?? ''
   )
-}
-
-function joinIds(ids: readonly string[]): string {
-  if (ids.length <= 1) return ids[0] ?? ''
-  return `${ids.slice(0, -1).join(', ')} and ${ids.at(-1)}`
 }
 
 function oneLine(text: string, max = 200): string {

@@ -8,6 +8,7 @@ import {
   type RequestPurpose,
   sizeChoices,
 } from '@ted/protocol'
+import { movePlanKey, type TaskMovePlan } from '@ted/protocol/task-move'
 import { afterEach, beforeEach, expect, expectTypeOf, test, vi } from 'vitest'
 import { systemClock } from '../src/clock.ts'
 import { RequestError } from '../src/errors.ts'
@@ -21,6 +22,16 @@ import { roundAnswerMessage } from '../src/tasks/rounds.ts'
 import { createTrackerConsent } from '../src/tasks/tracker-sync/consent.ts'
 import { StaleCoverageError } from '../src/tasks/validation.ts'
 import { resolveWorkflow } from '../src/workflow/resolve.ts'
+
+function planFor(factoryId: string): TaskMovePlan {
+  return {
+    factoryId,
+    factoryName: factoryId,
+    repos: [],
+    tasks: [],
+    ...(factoryId === 'refused' && { refusal: 'TED-1 is Done, so it can’t move' }),
+  }
+}
 
 expectTypeOf<TedStore>().toExtend<RequestsArea>()
 
@@ -126,15 +137,18 @@ beforeEach(async () => {
         return port.find(taskId)
       }
     },
-    movePlanKey: async (_taskId, factoryId) => {
-      effects.push(`move-checked:${factoryId}`)
-      return factoryId === 'refused'
-        ? { key: 'k', refusal: 'TED-1 is Done, so it can’t move' }
-        : { key: `plan:${factoryId}` }
-    },
-    moveTask: async (id, factoryId, planKey) => {
-      effects.push(`moved:${factoryId}:${planKey}:${store.getComment(archiveId)?.answer?.kind}`)
-      return { task: port.find(id), moved: [{ id, from: 'TED-1', to: 'WEB-4' }] }
+    factoryMove: {
+      movePlan: async (_taskId, factoryId) => {
+        effects.push(`move-checked:${factoryId}`)
+        return planFor(factoryId)
+      },
+      moveToFactory: async (id, factoryId, by, planKey) => {
+        const shown = planKey === movePlanKey(planFor(factoryId)) ? 'shown-plan' : planKey
+        effects.push(
+          `moved:${factoryId}:${by}:${shown}:${store.getComment(archiveId)?.answer?.kind}`,
+        )
+        return { task: port.find(id), moved: [{ id, from: 'TED-1', to: 'WEB-4' }] }
+      },
     },
     tellChat: async (chatId, text) => {
       effects.push(`chat:${chatId}:${text}`)
@@ -276,10 +290,10 @@ test('a move request moves only on Move with the plan the user saw, after record
     await answer(lead, {
       action: 'answer',
       choice: 'Move',
-      move: { factoryId: 'mobile', planKey: 'plan:mobile' },
+      move: { factoryId: 'mobile', planKey: movePlanKey(planFor('mobile')) },
     }),
   ).toMatchObject({ answer: { kind: 'answered', choice: 'Move' } })
-  expect(effects).toEqual(['move-checked:mobile', 'moved:mobile:plan:mobile:answered'])
+  expect(effects).toEqual(['move-checked:mobile', 'moved:mobile:human:shown-plan:answered'])
 
   effects = []
   const coordinator = ask('coordinator')
@@ -287,11 +301,11 @@ test('a move request moves only on Move with the plan the user saw, after record
   await answer(coordinator, {
     action: 'answer',
     choice: 'Move',
-    move: { factoryId: 'web', planKey: 'plan:web' },
+    move: { factoryId: 'web', planKey: movePlanKey(planFor('web')) },
   })
   expect(effects).toEqual([
     'move-checked:web',
-    'moved:web:plan:web:answered',
+    'moved:web:human:shown-plan:answered',
     expect.stringMatching(
       /^chat:chat-1:The user approved your request: \S+ moved to the other Factory as WEB-4\.$/,
     ),
