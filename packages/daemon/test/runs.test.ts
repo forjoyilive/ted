@@ -29,51 +29,110 @@ import {
 } from './helpers.ts'
 import { insideTedSandbox } from './support/ted-sandbox.ts'
 
-let home: string
-let cleanup: () => Promise<void>
-let cwd: string
-let daemon: RunningDaemon | undefined
-let starting: Promise<RunningDaemon> | undefined
+type Trial = {
+  home: string
+  cleanup: () => Promise<void>
+  cwd: string
+  ready: Promise<void>
+  ended: AbortController
+  daemon: RunningDaemon | undefined
+  starting: Promise<RunningDaemon> | undefined
+  closing: Promise<void> | undefined
+  children: ChildProcess[]
+}
+
+// Each test body takes `trial` on its first line and uses only that afterwards: Vitest starts
+// the next test while a timed-out one keeps running, so a later read would get the next test's.
+let trial: Trial
 
 beforeEach(async () => {
-  ;({ home, cleanup } = await makeTempHome())
-  cwd = await mkdtemp(path.join(tmpdir(), 'ted-run-cwd-'))
+  const own: Trial = {
+    home: '',
+    cleanup: async () => {},
+    cwd: '',
+    ready: Promise.resolve(),
+    ended: new AbortController(),
+    daemon: undefined,
+    starting: undefined,
+    closing: undefined,
+    children: [],
+  }
+  trial = own
+  own.ready = (async () => {
+    ;({ home: own.home, cleanup: own.cleanup } = await makeTempHome())
+    own.cwd = await mkdtemp(path.join(tmpdir(), 'ted-run-cwd-'))
+  })()
+  await own.ready
 })
 
 afterEach(async () => {
-  const [stopping, opening, testHome, removeTestHome, testCwd] = [
-    daemon,
-    starting,
-    home,
-    cleanup,
-    cwd,
-  ]
-  daemon = undefined
-  starting = undefined
+  const ending = trial
+  ending.ended.abort(new Error('the test ended'))
+  const { daemon, starting, closing } = ending
+  ending.daemon = undefined
   await cleanUpAll([
-    ['stopping the daemon', () => stopDaemonWithin(stopping)],
+    ['finishing setup', () => ending.ready.catch(() => undefined)],
+    ['killing daemon processes', () => killChildren(ending)],
     [
-      'stopping a daemon that finished starting after the test ended',
-      async () => stopDaemonWithin(await opening?.catch(() => undefined)),
+      'stopping the daemon',
+      async () => {
+        await closing?.catch(() => undefined)
+        await stopDaemonWithin(daemon ?? (await starting?.catch(() => undefined)))
+      },
     ],
-    ['killing Run hosts', () => killRunHosts(testHome, { waitForStart: true })],
-    ['removing the home', removeTestHome],
-    ['removing the Run folder', () => rm(testCwd, { recursive: true, force: true })],
+    [
+      'killing Run hosts',
+      async () => {
+        if (ending.home) await killRunHosts(ending.home, { waitForStart: true })
+      },
+    ],
+    ['removing the home', () => ending.cleanup()],
+    [
+      'removing the Run folder',
+      async () => {
+        if (ending.cwd) await rm(ending.cwd, { recursive: true, force: true })
+      },
+    ],
   ])
 })
 
-async function openDaemon(options: Parameters<typeof startDaemon>[0]): Promise<RunningDaemon> {
-  const opening = startDaemon(options)
-  starting = opening
-  const started = await opening
-  if (starting !== opening) throw new Error('the test ended before its daemon started')
-  starting = undefined
+const running = (child: ChildProcess) => child.exitCode === null && child.signalCode === null
+
+async function killChild(child: ChildProcess) {
+  if (!running(child)) return
+  const exited = once(child, 'exit')
+  child.kill('SIGKILL')
+  await exited
+}
+
+async function killChildren(ted: Trial) {
+  await Promise.all(ted.children.map(killChild))
+}
+
+async function startTed(
+  ted: Trial,
+  options: Omit<Parameters<typeof startDaemon>[0], 'home' | 'version'> = {},
+): Promise<RunningDaemon> {
+  ted.ended.signal.throwIfAborted()
+  const starting = startDaemon({ home: ted.home, version: '9.9.9', ...options })
+  ted.starting = starting
+  const started = await starting
+  ted.ended.signal.throwIfAborted()
+  ted.starting = undefined
+  ted.daemon = started
   return started
 }
 
-async function startWithStub() {
-  daemon = await openDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
-  return api(daemon.port, { appKey: daemon.appToken })
+async function stopTed(ted: Trial) {
+  const stopping = ted.daemon
+  ted.daemon = undefined
+  ted.closing = stopping?.stop()
+  await ted.closing
+}
+
+async function startWithStub(ted: Trial) {
+  const started = await startTed(ted, { claudeBin: stubClaudePath })
+  return api(started.port, { appKey: started.appToken })
 }
 
 interface StubRecord {
@@ -81,7 +140,7 @@ interface StubRecord {
   env: Record<string, string | undefined>
 }
 
-const stubRecord = () =>
+const stubRecord = (cwd: string) =>
   waitUntil(
     () =>
       readFile(path.join(cwd, 'stub-record.json'), 'utf8')
@@ -92,7 +151,9 @@ const stubRecord = () =>
 
 describe('Runs', () => {
   test('a dev Run’s output lands in the store as its Conversation, with the session ID', async () => {
-    const client = await startWithStub()
+    const ted = trial
+    const { cwd } = ted
+    const client = await startWithStub(ted)
 
     const run = await client.startRun([{ say: 'hello' }, { say: 'world' }, { endTurn: true }], cwd)
 
@@ -105,13 +166,15 @@ describe('Runs', () => {
     expect(types[0]).toBe('user')
     expect(types.at(-1)).toBe('result')
 
-    const { argv } = await stubRecord()
+    const { argv } = await stubRecord(cwd)
     expect(done.run.sessionId).toMatch(/^[0-9a-f-]{36}$/)
     expect(argv[argv.indexOf('--session-id') + 1]).toBe(done.run.sessionId)
   })
 
   test('hook events move the Run between working, waiting, idle and finished', async () => {
-    const client = await startWithStub()
+    const ted = trial
+    const { cwd } = ted
+    const client = await startWithStub(ted)
     const gate = (name: string) => path.join(cwd, name)
     const stateOf = async (id: string) => (await client.getRun(id)).run.state
     const reaches = (id: string, state: string) =>
@@ -143,6 +206,8 @@ describe('Runs', () => {
   })
 
   test('starts claude with per-Run flags only, no API keys, its own temp folder, and nothing in ~/.claude', async () => {
+    const ted = trial
+    const { home, cwd } = ted
     const saved = { ...process.env }
     const fakeHome = await mkdtemp(path.join(tmpdir(), 'ted-user-home-'))
     process.env.HOME = fakeHome
@@ -150,12 +215,12 @@ describe('Runs', () => {
     process.env.ANTHROPIC_AUTH_TOKEN = 'stray-token'
     process.env.ELECTRON_RUN_AS_NODE = '1'
     try {
-      const client = await startWithStub()
+      const client = await startWithStub(ted)
       const writeBrief = (text: string) => ({
         run: ['sh', '-c', `printf ${text} > "$TMPDIR/brief.md"`],
       })
       const run = await client.startRun([writeBrief('first'), { endTurn: true }], cwd)
-      const { argv, env } = await stubRecord()
+      const { argv, env } = await stubRecord(cwd)
       await waitUntil(
         async () => (await client.getRun(run.id)).run.state === 'idle' || undefined,
         'idle',
@@ -218,7 +283,9 @@ describe('Runs', () => {
   })
 
   test('a Run token may read Tasks but not start a Run, over HTTP and through ted', async () => {
-    const client = await startWithStub()
+    const ted = trial
+    const { cwd } = ted
+    const client = await startWithStub(ted)
     const run = await client.startRun(
       [
         { run: ['ted', 'task', 'list'] },
@@ -239,19 +306,22 @@ describe('Runs', () => {
     expect(start?.code).toBe(1)
     expect(start?.stderr).toContain('Not allowed from inside a Run')
 
-    const runToken = (await stubRecord()).env.TED_RUN_CAPABILITY ?? ''
-    const asRun = api(daemon?.port ?? 0, runToken)
+    const runToken = (await stubRecord(cwd)).env.TED_RUN_CAPABILITY ?? ''
+    const asRun = api(ted.daemon?.port ?? 0, runToken)
     expect((await asRun.call('GET', '/tasks')).status).toBe(200)
     const refused = await asRun.call('POST', '/dev/runs', { prompt: 'x', cwd })
     expect(refused).toEqual({ status: 403, body: { error: 'Not allowed from inside a Run' } })
     expect((await asRun.call('GET', `/runs/${run.id}`)).status).toBe(403)
     expect(
-      (await api(daemon?.port ?? 0, `${run.id}.${'0'.repeat(64)}`).call('GET', '/tasks')).status,
+      (await api(ted.daemon?.port ?? 0, `${run.id}.${'0'.repeat(64)}`).call('GET', '/tasks'))
+        .status,
     ).toBe(401)
   })
 
   test('a Run whose host disappears without an exit record is marked finished', async () => {
-    const client = await startWithStub()
+    const ted = trial
+    const { home, cwd } = ted
+    const client = await startWithStub(ted)
     const run = await client.startRun([{ waitFor: path.join(cwd, 'never') }], cwd)
     const start = await waitUntil(
       async () => (await hostRecords(home, run.id)).find((r) => r.t === 'start'),
@@ -267,14 +337,15 @@ describe('Runs', () => {
     )
   })
   test('a host whose Run folder is deleted stops its agent and exits', async () => {
-    const client = await startWithStub()
+    const ted = trial
+    const { home, cwd } = ted
+    const client = await startWithStub(ted)
     const run = await client.startRun([{ waitFor: path.join(cwd, 'never') }], cwd)
     const start = await waitUntil(
       async () => (await hostRecords(home, run.id)).find((r) => r.t === 'start'),
       'the host to start',
     )
-    await daemon?.stop()
-    daemon = undefined
+    await stopTed(ted)
 
     await rm(path.join(home, 'runs', run.id), { recursive: true, force: true })
 
@@ -284,7 +355,9 @@ describe('Runs', () => {
     )
   })
   test('a host that exits while the daemon is stopped keeps its whole backlog', async () => {
-    let client = await startWithStub()
+    const ted = trial
+    const { home, cwd } = ted
+    let client = await startWithStub(ted)
     const gate = path.join(cwd, 'go')
     const lines = 1_500
     const run = await client.startRun(
@@ -296,8 +369,7 @@ describe('Runs', () => {
         assistantTexts((await client.getRun(run.id)).conversation).includes('ready') || undefined,
       'the daemon to read the first line',
     )
-    await daemon?.stop()
-    daemon = undefined
+    await stopTed(ted)
 
     await writeFile(gate, '')
     await waitUntil(
@@ -306,7 +378,7 @@ describe('Runs', () => {
       20_000,
     )
 
-    client = await startWithStub()
+    client = await startWithStub(ted)
     const done = await waitUntil(async () => {
       const r = await client.getRun(run.id)
       return r.run.state === 'finished' ? r : undefined
@@ -316,31 +388,25 @@ describe('Runs', () => {
 })
 
 describe('Runs across daemon restarts', () => {
-  const _mainPath = fileURLToPath(new URL('../src/main.ts', import.meta.url))
-  let child: ChildProcess | undefined
-
-  afterEach(async () => {
-    if (child && child.exitCode === null) {
-      child.kill('SIGKILL')
-      await once(child, 'exit')
-    }
-    child = undefined
-  })
-
-  async function startDaemonProcess() {
-    await rm(path.join(home, 'daemon.json'), { force: true })
-    child = spawnDaemonProcess([], {
-      ...process.env,
-      TED_HOME: home,
-      TED_CLAUDE_BIN: stubClaudePath,
-    })
-    const info = await waitUntil(() => readDaemonInfo(home), 'daemon.json')
+  async function startDaemonProcess(ted: Trial) {
+    await rm(path.join(ted.home, 'daemon.json'), { force: true })
+    ted.ended.signal.throwIfAborted()
+    ted.children.push(
+      spawnDaemonProcess([], {
+        ...process.env,
+        TED_HOME: ted.home,
+        TED_CLAUDE_BIN: stubClaudePath,
+      }),
+    )
+    const info = await waitUntil(() => readDaemonInfo(ted.home), 'daemon.json')
     return api(info.port, { appKey: testAppToken })
   }
 
   test('killing and restarting the daemon mid-turn loses no output and the Run keeps going', async () => {
+    const ted = trial
+    const { home, cwd } = ted
     const release = path.join(cwd, 'release')
-    let client = await startDaemonProcess()
+    let client = await startDaemonProcess(ted)
     const run = await client.startRun(
       [
         { lines: 40, everyMs: 50 },
@@ -356,13 +422,11 @@ describe('Runs across daemon restarts', () => {
       'some output',
     )
 
-    const killed = child
-    killed?.kill('SIGKILL')
-    if (killed) await once(killed, 'exit')
+    await killChildren(ted)
     await sleep(1_000)
     const agentPid = (await hostRecords(home, run.id)).find((r) => r.t === 'start')?.agentPid
 
-    client = await startDaemonProcess()
+    client = await startDaemonProcess(ted)
     await writeFile(release, '')
 
     const done = await waitUntil(async () => {
@@ -378,25 +442,22 @@ describe('Runs across daemon restarts', () => {
   })
 
   test('a host too old for the new daemon is replaced at its next idle point, resuming the same Run', async () => {
-    const before = await startDaemonProcess()
+    const ted = trial
+    const { home, cwd } = ted
+    const before = await startDaemonProcess(ted)
     const run = await before.startRun([{ say: 'before the update' }, { endTurn: true }], cwd)
     await waitUntil(
       async () => ((await before.getRun(run.id)).run.state === 'idle' ? true : undefined),
       'the Run to go idle',
     )
-    const killed = child
-    killed?.kill('SIGKILL')
-    if (killed) await once(killed, 'exit')
-    child = undefined
+    await killChildren(ted)
     const oldHost = Number((await hostRecords(home, run.id)).find((r) => r.t === 'start')?.hostPid)
 
-    daemon = await openDaemon({
-      home,
-      version: '9.9.9',
+    const started = await startTed(ted, {
       claudeBin: stubClaudePath,
       oldestHost: hostProtocol + 1,
     })
-    const client = api(daemon.port, { appKey: daemon.appToken })
+    const client = api(started.port, { appKey: started.appToken })
 
     const starts = await waitUntil(async () => {
       const found = (await hostRecords(home, run.id)).filter((r) => r.t === 'start')
@@ -426,32 +487,30 @@ describe('Runs across daemon restarts', () => {
   })
 
   test('replacing an old host whose pid now belongs to another process leaves that process alone', async () => {
-    const before = await startDaemonProcess()
+    const ted = trial
+    const { home, cwd } = ted
+    const before = await startDaemonProcess(ted)
     const run = await before.startRun([{ say: 'before the restart' }, { endTurn: true }], cwd)
     await waitUntil(
       async () => ((await before.getRun(run.id)).run.state === 'idle' ? true : undefined),
       'the Run to go idle',
     )
-    const killed = child
-    killed?.kill('SIGKILL')
-    if (killed) await once(killed, 'exit')
-    child = undefined
+    await killChildren(ted)
     const start = (await hostRecords(home, run.id)).find((r) => r.t === 'start')
     for (const pid of [start?.agentPid, start?.hostPid]) {
       if (typeof pid === 'number') process.kill(pid, 'SIGKILL')
     }
     await waitUntil(() => !isAlive(Number(start?.hostPid)) || undefined, 'the old host to exit')
     const unrelated = spawn('sleep', ['60'], { env: { ...process.env }, stdio: 'ignore' })
+    ted.children.push(unrelated)
     const unrelatedPid = Number(unrelated.pid)
     await writeFile(path.join(home, 'runs', run.id, 'host.pid'), String(unrelatedPid))
 
-    daemon = await openDaemon({
-      home,
-      version: '9.9.9',
+    const started = await startTed(ted, {
       claudeBin: stubClaudePath,
       oldestHost: hostProtocol + 1,
     })
-    const client = api(daemon.port, { appKey: daemon.appToken })
+    const client = api(started.port, { appKey: started.appToken })
     const settled = await waitUntil(async () => {
       const { run: now } = await client.getRun(run.id)
       return now.state !== 'idle' ? now.state : undefined
@@ -466,12 +525,12 @@ describe('Runs across daemon restarts', () => {
 })
 
 test('the host passes the Task workspace to new and resumed Antigravity sessions', async () => {
-  daemon = await openDaemon({
-    home,
-    version: '9.9.9',
+  const ted = trial
+  const { home, cwd } = ted
+  const started = await startTed(ted, {
     antigravityBin: fileURLToPath(new URL('./fixtures/stub-antigravity.ts', import.meta.url)),
   })
-  const client = api(daemon.port, { appKey: daemon.appToken })
+  const client = api(started.port, { appKey: started.appToken })
   await expect(client.startRun([], cwd, 'antigravity')).rejects.toThrow('Google’s terms')
   expect((await client.call('PATCH', '/settings', { antigravityPlanAccepted: true })).status).toBe(
     200,
@@ -504,14 +563,14 @@ test('the host passes the Task workspace to new and resumed Antigravity sessions
   ])
 })
 
-async function startPiFactory(piBin: string, { bypass = true } = {}) {
-  daemon = await openDaemon({ home, version: '9.9.9', piBin, nudgeAfterMs: 600_000 })
-  const info = await readDaemonInfo(home)
+async function startPiFactory(ted: Trial, piBin: string, { bypass = true } = {}) {
+  const started = await startTed(ted, { piBin, nudgeAfterMs: 600_000 })
+  const info = await readDaemonInfo(ted.home)
   if (!info) throw new Error('Missing daemon info')
-  const client = appClient(info, daemon.appToken)
-  const factory = await client.addFactory({ repo: await makeOriginRepo(cwd), key: 'NB' })
+  const client = appClient(info, started.appToken)
+  const factory = await client.addFactory({ repo: await makeOriginRepo(ted.cwd), key: 'NB' })
   if (bypass) await client.setFactoryPermissions(factory.id, 'bypass', true)
-  return { client, raw: api(daemon.port, { appKey: daemon.appToken }) }
+  return { client, raw: api(started.port, { appKey: started.appToken }) }
 }
 
 const piLeadOf = (client: DaemonClient, taskId: string, timeoutMs?: number) =>
@@ -522,7 +581,9 @@ const piLeadOf = (client: DaemonClient, taskId: string, timeoutMs?: number) =>
   )
 
 test('a Pi Task Lead in a Bypass Factory streams its chat, takes a follow-up, stops a turn, resumes its session and counts tokens', async () => {
-  const { client, raw } = await startPiFactory(stubPiPath)
+  const ted = trial
+  const { home } = ted
+  const { client, raw } = await startPiFactory(ted, stubPiPath)
   const task = await client.createTask({
     factory: 'NB',
     title: 'Talk with Pi',
@@ -605,7 +666,9 @@ test('a Pi Task Lead in a Bypass Factory streams its chat, takes a follow-up, st
 }, 90_000)
 
 test('a Pi side chat starts Pi without tools and shows its thinking without stopping the reply', async () => {
-  const { client } = await startPiFactory(stubPiPath)
+  const ted = trial
+  const { home } = ted
+  const { client } = await startPiFactory(ted, stubPiPath)
   const task = await client.createTask({
     factory: 'NB',
     title: 'Talk with Pi',
@@ -657,6 +720,8 @@ test('a Pi side chat starts Pi without tools and shows its thinking without stop
 const realSandbox = process.platform === 'darwin' && !insideTedSandbox
 
 test(`a Pi Task Lead in an Auto Factory starts in the sandbox with the Task’s scope${realSandbox ? ', writes only its own folders and still reaches Ted' : ''}`, async () => {
+  const ted = trial
+  const { home, cwd } = ted
   const before = {
     sandbox: process.env.TED_SANDBOX_BIN,
     agentDir: process.env.PI_CODING_AGENT_DIR,
@@ -667,7 +732,7 @@ test(`a Pi Task Lead in an Auto Factory starts in the sandbox with the Task’s 
   process.env.PI_CODING_AGENT_DIR = agentDir
   if (realSandbox) process.env.TED_SANDBOX_BIN = '/usr/bin/sandbox-exec'
   try {
-    const { client, raw } = await startPiFactory(stubPiPath, { bypass: false })
+    const { client, raw } = await startPiFactory(ted, stubPiPath, { bypass: false })
     const brief = await client.uploadAttachment(
       { name: 'brief.txt', mediaType: 'text/plain' },
       new TextEncoder().encode('the Task’s brief'),
@@ -806,11 +871,13 @@ const realPi = process.env.TED_REAL_PI_BIN
 test.skipIf(!realPi)(
   'a real Pi side chat in a Bypass Factory answers, takes a follow-up and resumes its session after a restart',
   async () => {
+    const ted = trial
+    const { home } = ted
     if (!realPi) throw new Error('Missing Pi path')
     const before = process.env.PI_CODING_AGENT_DIR
     process.env.PI_CODING_AGENT_DIR = path.join(homedir(), '.pi', 'agent')
     try {
-      const started = await startPiFactory(realPi)
+      const started = await startPiFactory(ted, realPi)
       let client = started.client
       const task = await client.createTask({
         factory: 'NB',
@@ -844,12 +911,11 @@ test.skipIf(!realPi)(
       const sessionId = (await client.getRun(opened.id)).run.sessionId
       expect(sessionId).toBeDefined()
 
-      await daemon?.stop()
-      daemon = undefined
-      daemon = await openDaemon({ home, version: '9.9.9', piBin: realPi, nudgeAfterMs: 600_000 })
+      await stopTed(ted)
+      const restarted = await startTed(ted, { piBin: realPi, nudgeAfterMs: 600_000 })
       const info = await readDaemonInfo(home)
       if (!info) throw new Error('Missing daemon info')
-      client = appClient(info, daemon.appToken)
+      client = appClient(info, restarted.appToken)
       await client.sendSideChat(leadId, 'And now in German.')
       await answered(3, 'Pi to answer after the restart')
       expect((await client.getRun(opened.id)).run.sessionId).toBe(sessionId)
