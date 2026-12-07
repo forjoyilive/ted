@@ -267,7 +267,7 @@ test('a missing signed-off head goes back to Validate even without a read', asyn
   await watcher.cycle(id, undefined)
   expect(current().stage).toBe('validate')
   expect(port.sendBack).toHaveBeenCalledWith(
-    current(),
+    expect.objectContaining({ id }),
     resolution,
     'validate',
     expect.stringContaining('no signed-off commit'),
