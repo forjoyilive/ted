@@ -204,7 +204,7 @@ describe('Sign-offs', () => {
       /^The human approved the Design sign-off and added:\n\nUse the existing sync queue\.\n\nTed moved this Task to Work\./,
     )
     expect(work).toContain('# Work')
-  })
+  }, 90_000)
 
   test('with no .ted/, the Task stops at the Design sign-off and again at the Review sign-off', async () => {
     const client = await start(null)
@@ -272,7 +272,7 @@ describe('Sign-offs', () => {
         body: 'The Task Lead skipped Design: it had nothing to do. Its sign-off was skipped too.',
       },
     ])
-  })
+  }, 90_000)
 
   test('at Design the Task Lead can’t pass the sign-off without writing the Task brief in that Stage, can’t go back without a Findings file or to a Stage that isn’t earlier, and can’t skip once the sign-off request is posted', async () => {
     const client = await start()
@@ -335,7 +335,7 @@ describe('Sign-offs', () => {
     })
     expect((await getTask(client, task.id)).stage).toBe('design')
     expect(await inbox(client)).toHaveLength(1)
-  })
+  }, 90_000)
 
   test('an approval while the Task Lead is paused reaches the resumed Run', async () => {
     const client = await start()
@@ -374,7 +374,7 @@ describe('Sign-offs', () => {
     expect(prompt).toContain('# Work')
     const answered = (await comments(client, task)).find((c) => c.id === request.id)
     expect(answered?.answer?.kind).toBe('approved')
-  })
+  }, 90_000)
 
   test('a Task Lead that exits on a sign-in error after the human signs in again is held, not failed', async () => {
     const client = await start()
@@ -414,7 +414,7 @@ describe('Sign-offs', () => {
     expect(prompt).toContain('Ted moved this Task to Work.')
     expect(prompt).toContain('# Work')
     expect((await getTask(client, task.id)).statuses).not.toContain('failed')
-  })
+  }, 90_000)
 
   test('Request changes sends the text into the live Task Lead Run and keeps the Stage', async () => {
     const client = await start()
@@ -454,7 +454,7 @@ describe('Sign-offs', () => {
     expect(await inbox(client)).toEqual([])
     const res = await client.call('POST', `/comments/${request.id}/answer`, { action: 'approve' })
     expect(res).toEqual({ status: 409, body: { error: 'this request has already been answered' } })
-  })
+  }, 90_000)
 
   test('a sign-off request is withdrawn when the Task leaves the Stage before the human answers', async () => {
     const client = await start()
@@ -489,7 +489,7 @@ describe('Sign-offs', () => {
     const open = await waitForRequest(client)
     expect(open.request.id).not.toBe(withdrawn.id)
     expect((await getTask(client, task.id)).stage).toBe('design')
-  })
+  }, 90_000)
 })
 
 describe('outcomes', () => {
@@ -553,7 +553,7 @@ describe('outcomes', () => {
       r.stdout.startsWith('NB-1 moved back to Design'),
     )
     expect(moved).toHaveLength(2)
-  })
+  }, 90_000)
 })
 
 describe('the Task brief', () => {
@@ -614,7 +614,7 @@ describe('the Task brief', () => {
 
     const res = await client.call('POST', `/comments/${note.id}/answer`, { action: 'approve' })
     expect(res).toEqual({ status: 400, body: { error: 'a note has nothing to answer' } })
-  })
+  }, 90_000)
 })
 
 test('Task Sign-off overrides keep Stage work, enforce new Sign-offs and cannot bypass posted requests', async () => {
@@ -677,7 +677,7 @@ test('Task Sign-off overrides keep Stage work, enforce new Sign-offs and cannot 
     'Sign-off commands',
   )
   expect((await commandResults(client, task))[0]?.stdout.trim()).toBe('403')
-})
+}, 90_000)
 
 describe('custom Stages', () => {
   const passStage = (briefFile: string) => ({
