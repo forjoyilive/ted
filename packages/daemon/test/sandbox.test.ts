@@ -875,14 +875,19 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
     expect(result.stdout.trim()).toBe('refused')
   })
 
-  test('with ios-xcode it writes the per-user Clang module cache, xcodebuild’s result bundles and SwiftPM’s locks for its own folders, but no links', async () => {
+  test('with ios-xcode it writes the per-user Clang module cache, xcodebuild’s result bundles and SwiftPM’s locks for its own folders, but no links', async (context) => {
     const { stdout } = await execFileAsync('/usr/bin/getconf', ['DARWIN_USER_CACHE_DIR'])
     const modules = path.join(await realpath(stdout.trim()), 'clang', 'ModuleCache')
     const id = randomUUID().replaceAll('-', '').slice(0, 13).toUpperCase()
     const hashed = path.join(modules, `TED${id}`)
     const swiftModule = path.join(modules, `Swift-TED${id}.swiftmodule`)
     const digits = String(Math.floor(Math.random() * 10000)).padStart(4, '0')
-    const bundle = path.join(userTemp, `ResultBundle_2026-07-12_12-20-${digits}.xcresult`)
+    const bundle = path.join(userTemp, `ResultBundle_1999-01-01_00-00-${digits}.xcresult`)
+    const existed = await stat(bundle).then(
+      () => true,
+      () => false,
+    )
+    context.skip(existed, `${bundle} already exists, so this run leaves it alone`)
     const nearBundle = path.join(userTemp, `ResultBundle_${id}.xcresult`)
     const lock = path.join(
       userTemp,
@@ -931,6 +936,23 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
         await rm(item, { recursive: true, force: true })
       for (const name of [`linked-${id}`, `hard-${id}.pcm`])
         await rm(path.join(modules, name), { force: true })
+    }
+  })
+
+  test('a Ted home with a double quote in its path still runs ios-xcode commands, with no lock grant for its folders', async () => {
+    const parent = await mkdtemp(path.join(userTemp, 'ted-quote"-'))
+    await rm(tedHome, { recursive: true, force: true })
+    await makeHome(parent)
+    const lock = path.join(
+      userTemp,
+      `${worktree.replaceAll('/', '_')}_sp_workspace-state.json.lock`,
+    )
+    try {
+      const result = await inSandbox(['echo ran', tryWrite(lock)].join('; '), { groups: xcode })
+      expect(result.stdout.trim().split('\n')).toEqual(['ran', 'refused'])
+    } finally {
+      await rm(lock, { force: true })
+      await rm(parent, { recursive: true, force: true })
     }
   })
 

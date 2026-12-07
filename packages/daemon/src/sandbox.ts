@@ -493,9 +493,12 @@ function actoolTempRules(userTemp: string, pipeMode: number | undefined): string
 function packageLockRules(userTemp: string, folders: string[]): string[] {
   const at = (name: string) => `^${escapeRegex(userTemp)}/${name}_[^/]+\\.lock$`
   return [
-    ...folders.map(
-      (dir) =>
-        `(allow ${ownTemp} (require-all (regex #"${at(escapeRegex(dir.replaceAll('/', '_')))}") (vnode-type REGULAR-FILE)))`,
+    ...folders.flatMap((dir) =>
+      /["\n\r]/.test(dir)
+        ? []
+        : [
+            `(allow ${ownTemp} (require-all (regex #"${at(escapeRegex(dir.replaceAll('/', '_')))}") (vnode-type REGULAR-FILE)))`,
+          ],
     ),
     `(deny file-link (regex #"${at('_[^/]*')}"))`,
   ]
