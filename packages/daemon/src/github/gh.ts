@@ -33,6 +33,10 @@ export interface Gh {
   ): Promise<unknown>
 }
 
+export interface GhRunner extends Gh {
+  close(): Promise<void>
+}
+
 export interface RateLimitWatch {
   limited(host: string, since: Date, retryAt: Date): void
   cleared(host: string): void
@@ -50,9 +54,11 @@ const firstBackoffMs = 60_000
 const maxBackoffMs = 15 * 60_000
 const maxOutput = 32 * 1024 * 1024
 
-export function createGh(options: GhOptions): Gh {
+export function createGh(options: GhOptions): GhRunner {
   const now = options.now ?? (() => new Date())
   const limits = new Map<string, { since: Date; retryAt: Date; backoffMs: number }>()
+  const running = new Set<Promise<string>>()
+  let closed = false
 
   async function run(args: readonly string[], runOptions: GhRunOptions = {}): Promise<string> {
     checkAllowed(args)
@@ -63,8 +69,9 @@ export function createGh(options: GhOptions): Gh {
       throw new GhError('rate-limit', `GitHub rate limit on ${host}`)
     }
     const { bin, env } = await options.locate()
+    if (closed) throw new GhError('failed', `gh ${args[0]} not run: Ted is shutting down`)
     try {
-      const stdout = await runFile(bin, args, {
+      const child = runFile(bin, args, {
         env: {
           ...ghEnv(env),
           ...(runOptions.host !== undefined && { GH_HOST: runOptions.host }),
@@ -73,6 +80,8 @@ export function createGh(options: GhOptions): Gh {
         ...(runOptions.input !== undefined && { input: runOptions.input }),
         timeoutMs: runOptions.timeoutMs ?? 60_000,
       })
+      running.add(child)
+      const stdout = await child.finally(() => running.delete(child))
       if (usesApi && limits.delete(host)) options.rateLimit?.cleared(host)
       return stdout
     } catch (error) {
@@ -94,6 +103,10 @@ export function createGh(options: GhOptions): Gh {
 
   return {
     run,
+    async close() {
+      closed = true
+      await Promise.allSettled([...running])
+    },
     async api(path, { host, method = 'GET', body } = {}) {
       const args = ['api', '--method', method, path]
       const out = await run(body === undefined ? args : [...args, '--input', '-'], {
