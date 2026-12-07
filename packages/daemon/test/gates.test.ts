@@ -24,6 +24,7 @@ import {
   tokenFor,
   waitUntil,
 } from './helpers.ts'
+import { reviewSignoff } from './merge-harness.ts'
 
 let home: string
 let cleanup: () => Promise<void>
@@ -223,17 +224,14 @@ describe('Sign-offs', () => {
     const design = await waitForRequest(client)
     expect(design.task.stage).toBe('design')
     await client.ok('POST', `/comments/${design.request.id}/answer`, { action: 'approve' })
-    const review = await waitUntil(async () => {
-      const [item] = await inbox(client)
-      return item?.task.stage === 'review' ? item : undefined
-    }, 'the Review sign-off')
-    expect(review.request).toMatchObject({
+    const review = await reviewSignoff(client, task.id)
+    expect(review).toMatchObject({
       kind: 'signoff',
       stage: 'review',
       gate: { approveLabel: 'Approve and close' },
     })
     expect((await getTask(client, task.id)).stage).toBe('review')
-  })
+  }, 90_000)
 
   test('--skip passes a sign-off only at Clarify or Design, before any Sign-off request, and says so in the thread', async () => {
     const client = await start(

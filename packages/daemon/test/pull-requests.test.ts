@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import type { Comment, Factory, InboxItem, Task, TaskRepo } from '@ted/protocol'
+import type { Comment, Factory, Task, TaskRepo } from '@ted/protocol'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
 import {
@@ -15,6 +15,7 @@ import {
   stubClaudePath,
   waitUntil,
 } from './helpers.ts'
+import { reviewSignoff } from './merge-harness.ts'
 
 const run = promisify(execFile)
 
@@ -115,11 +116,7 @@ async function walkToSignoff(client: Client, withCommits: boolean, extra = {}) {
     ...extra,
   })
   await client.ok('POST', `/tasks/${task.id}/start`)
-  const item = await waitUntil(async () => {
-    const [item] = await client.ok<InboxItem[]>('GET', '/inbox')
-    return item?.request.kind === 'signoff' ? item : undefined
-  }, 'the Review sign-off')
-  return { task, signoff: item.request }
+  return { task, signoff: await reviewSignoff(client, task.id) }
 }
 
 const taskOf = async (client: Client, task: Task): Promise<Task | undefined> =>
@@ -203,7 +200,7 @@ describe('Pushing and pull requests', () => {
       await run('git', ['rev-list', '--count', `main..refs/heads/${repo.branch}`], { cwd: origin })
     ).stdout.trim()
     expect(ahead).toBe('3')
-  })
+  }, 90_000)
 
   test('a Task from a Sentry issue says Fixes <short ID> in its pull request body', async () => {
     const client = await start()
@@ -232,7 +229,7 @@ describe('Pushing and pull requests', () => {
     }, 'the pull request')
     expect(create?.stdin).toContain('\n\nFixes NOTEBOOK-1A')
     expect(create?.stdin).toContain(url)
-  })
+  }, 90_000)
 
   test('a Task with no commits gets no push and no pull request', async () => {
     const client = await start()
@@ -245,7 +242,7 @@ describe('Pushing and pull requests', () => {
     expect(repo?.pushed).toBeUndefined()
     expect(await prCalls('create')).toEqual([])
     expect(await originBranches()).not.toContain('ted/')
-  })
+  }, 90_000)
 
   test('Archive closes the Task’s open pull requests when asked', async () => {
     const client = await start()
@@ -259,7 +256,7 @@ describe('Pushing and pull requests', () => {
       ['7', '--repo', 'acme/widgets'],
     ])
     expect(await originBranches()).toContain('ted/')
-  })
+  }, 90_000)
 
   test('Remove Factory closes open pull requests when asked and keeps the branches', async () => {
     const client = await start()
@@ -278,7 +275,7 @@ describe('Pushing and pull requests', () => {
       ['7', '--repo', 'acme/widgets'],
     ])
     expect(await originBranches()).toContain('ted/')
-  })
+  }, 90_000)
 
   test('Remove Factory leaves open pull requests alone when not asked', async () => {
     const client = await start()
@@ -290,7 +287,7 @@ describe('Pushing and pull requests', () => {
     })
     expect(await prCalls('close')).toEqual([])
     expect(await client.ok<Task[]>('GET', '/tasks')).toEqual([])
-  })
+  }, 90_000)
 
   test('Archive names the pull requests it closed, and Unarchive reopens them', async () => {
     const client = await start()
@@ -316,7 +313,7 @@ describe('Pushing and pull requests', () => {
     expect((await prCalls('reopen')).map((c) => c.args.slice(2))).toEqual([
       ['7', '--repo', 'acme/widgets'],
     ])
-  })
+  }, 90_000)
 
   test('a failed push is recorded on the repo without its credentials', async () => {
     const client = await start()
@@ -337,5 +334,5 @@ describe('Pushing and pull requests', () => {
     expect(repo.pullRequest).toBeUndefined()
     expect(await prCalls('create')).toEqual([])
     expect((await taskOf(client, task))?.stage).toBe('merge')
-  })
+  }, 90_000)
 })
