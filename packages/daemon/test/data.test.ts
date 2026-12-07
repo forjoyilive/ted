@@ -398,4 +398,39 @@ describe('daily backups', () => {
     const later = await start('1.0.0')
     expect((await later.call('GET', '/banners')).body).toEqual([])
   })
+
+  test('requests are answered while the startup backup is still being taken; the backup list waits for it', async () => {
+    const exporting = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const starting = startDaemon({
+      home,
+      version: '1.0.0',
+      claudeBin: stubClaudePath,
+      wrap: {
+        store: (store) => {
+          const exportEventlog = store.exportEventlog.bind(store)
+          store.exportEventlog = async () => {
+            exporting.resolve()
+            await release.promise
+            return exportEventlog()
+          }
+          return store
+        },
+      },
+    })
+    try {
+      await exporting.promise
+      const info = await waitUntil(() => readDaemonInfo(home), 'daemon.json')
+      const ted = api(info.port, info.token)
+
+      expect(await ted.call('GET', '/tasks')).toEqual({ status: 200, body: [] })
+      const listing = ted.call('GET', '/backups')
+      release.resolve()
+      const { body } = (await listing) as { body: BackupsSummary }
+      expect(body.backups.map((b) => b.kind)).toEqual(['daily'])
+    } finally {
+      release.resolve()
+      daemon = await starting
+    }
+  })
 })

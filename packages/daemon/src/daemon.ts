@@ -904,7 +904,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         volumeName: diskOptions.volumeName ?? (() => volumeName(paths.home)),
         locations,
         async changeFolder(change) {
-          const releaseData = data.beginStorageChange()
+          const releaseData = await data.beginStorageChange()
           changingStorage = true
           store.holdNewWork('changing storage location')
           try {
