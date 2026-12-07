@@ -215,11 +215,14 @@ test('direct and Comment failure resolutions deliver attached line comments to t
   }
 })
 
-test('a binary change, a new HEAD, changed Check definitions and a changed Check environment each invalidate acceptance; returning to old content never revives consent', async () => {
+async function accepted() {
   const s = await setup()
   const worktree = s.task.repos[0]?.worktree ?? ''
   const stored = () =>
     s.client.ok<FailureCase[]>('GET', `${s.root}/failures`).then((v) => v[0] as FailureCase)
+  const context = await s.capture()
+  const decision = await s.request(await s.record(context.id))
+  expect((await s.resolve(decision)).status).toBe(200)
   const acceptAgain = async (contextId: string) => {
     await s.ok(`/failures/${decision.id}/evidence`, {
       evidence: 'Reproduced again in the changed context',
@@ -231,11 +234,12 @@ test('a binary change, a new HEAD, changed Check definitions and a changed Check
       { disposition: 'accepted', context: 'current' },
     ])
   }
-  const context = await s.capture()
-  const decision = await s.request(await s.record(context.id))
-  expect((await s.resolve(decision)).status).toBe(200)
+  return { ...s, worktree, stored, context, decision, acceptAgain }
+}
 
-  const file = path.join(worktree, 'new.bin')
+test('a binary change invalidates acceptance and returning to old content never revives consent', async () => {
+  const s = await accepted()
+  const file = path.join(s.worktree, 'new.bin')
   await writeFile(file, new Uint8Array([0, 1, 2, 255]))
   expect((await s.obligations()).cases[0]?.disposition).toBe('invalidated')
   await rm(file)
@@ -243,11 +247,14 @@ test('a binary change, a new HEAD, changed Check definitions and a changed Check
     disposition: 'invalidated',
     context: 'current',
   })
-  expect((await s.resolve(decision)).status).toBe(409)
-  const fresh = await s.request(await stored())
+  expect((await s.resolve(s.decision)).status).toBe(409)
+  const fresh = await s.request(await s.stored())
   expect((await s.resolve(fresh)).status).toBe(200)
-  expect((await stored()).invalidations).toHaveLength(1)
+  expect((await s.stored()).invalidations).toHaveLength(1)
+})
 
+test('a new HEAD with the same tree invalidates acceptance', async () => {
+  const s = await accepted()
   await run(
     'git',
     [
@@ -260,30 +267,34 @@ test('a binary change, a new HEAD, changed Check definitions and a changed Check
       '-qm',
       'New ancestry',
     ],
-    { cwd: worktree },
+    { cwd: s.worktree },
   )
   const moved = await s.capture()
-  expect(moved.repos[0]?.tree).toBe(context.repos[0]?.tree)
-  expect(moved.repos[0]?.head).not.toBe(context.repos[0]?.head)
+  expect(moved.repos[0]?.tree).toBe(s.context.repos[0]?.tree)
+  expect(moved.repos[0]?.head).not.toBe(s.context.repos[0]?.head)
   expect((await s.obligations()).cases[0]?.disposition).toBe('invalidated')
-  expect((await stored()).invalidations).toHaveLength(2)
-  await acceptAgain(moved.id)
+  expect((await s.stored()).invalidations).toHaveLength(1)
+  await s.acceptAgain(moved.id)
+})
 
+test('changed Check definitions invalidate acceptance', async () => {
+  const s = await accepted()
   await commitToOrigin(ctx.scratch, {
     '.ted/workflow.yaml':
       'version: 1\norder: [intake, work, merge]\nstages:\n  validate:\n    checks:\n      - { name: Verify, run: "echo changed", timeout: 2m }\n',
   })
   await s.client.ok('GET', `/factories/${s.task.factoryId}/settings?refresh=first`)
   const changed = await s.capture()
-  expect(changed.repos[0]?.tree).toBe(context.repos[0]?.tree)
-  expect(changed.repos[0]?.tree).toBe(moved.repos[0]?.tree)
-  expect(changed.repos[0]?.head).toBe(moved.repos[0]?.head)
-  expect(changed.checks).not.toBe(context.checks)
-  expect(changed.checks).not.toBe(moved.checks)
+  expect(changed.repos[0]?.tree).toBe(s.context.repos[0]?.tree)
+  expect(changed.repos[0]?.head).toBe(s.context.repos[0]?.head)
+  expect(changed.checks).not.toBe(s.context.checks)
   expect((await s.obligations()).cases[0]?.disposition).toBe('invalidated')
-  expect((await stored()).invalidations).toHaveLength(3)
-  await acceptAgain(changed.id)
+  expect((await s.stored()).invalidations).toHaveLength(1)
+  await s.acceptAgain(changed.id)
+})
 
+test('a changed Check environment invalidates acceptance across a restart without storing the value', async () => {
+  const s = await accepted()
   await ctx.daemon?.stop()
   process.env.FAILURE_TEST_ENV = 'changed-sensitive-environment'
   try {
@@ -292,7 +303,7 @@ test('a binary change, a new HEAD, changed Check definitions and a changed Check
     const result = await client.call('GET', `${s.root}/validation-obligations`)
     expect(result.body).toMatchObject({ satisfied: false, cases: [{ disposition: 'invalidated' }] })
     const failures = await client.call('GET', `${s.root}/failures`)
-    expect((failures.body as FailureCase[])[0]?.invalidations).toHaveLength(4)
+    expect((failures.body as FailureCase[])[0]?.invalidations).toHaveLength(1)
     expect(JSON.stringify(failures.body)).not.toContain('changed-sensitive-environment')
   } finally {
     delete process.env.FAILURE_TEST_ENV
