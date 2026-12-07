@@ -875,6 +875,65 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
     expect(result.stdout.trim()).toBe('refused')
   })
 
+  test('with ios-xcode it writes the per-user Clang module cache, xcodebuild’s result bundles and SwiftPM’s locks for its own folders, but no links', async () => {
+    const { stdout } = await execFileAsync('/usr/bin/getconf', ['DARWIN_USER_CACHE_DIR'])
+    const modules = path.join(await realpath(stdout.trim()), 'clang', 'ModuleCache')
+    const id = randomUUID().replaceAll('-', '').slice(0, 13).toUpperCase()
+    const hashed = path.join(modules, `TED${id}`)
+    const swiftModule = path.join(modules, `Swift-TED${id}.swiftmodule`)
+    const digits = String(Math.floor(Math.random() * 10000)).padStart(4, '0')
+    const bundle = path.join(userTemp, `ResultBundle_2026-07-12_12-20-${digits}.xcresult`)
+    const nearBundle = path.join(userTemp, `ResultBundle_${id}.xcresult`)
+    const lock = path.join(
+      userTemp,
+      `${worktree.replaceAll('/', '_')}_sp_workspace-state.json.lock`,
+    )
+    const otherLock = path.join(userTemp, `_TED${id}_sp_workspace-state.json.lock`)
+    const target = path.join(worktree, 'target.txt')
+    await writeFile(target, 'keep')
+    const script = [
+      tryWrite(lock),
+      tryWrite(otherLock),
+      `mkdir '${hashed}' 2>/dev/null && echo x > '${hashed}/Foundation-${id}.pcm' && echo wrote || echo refused`,
+      tryWrite(swiftModule),
+      `mkdir '${bundle}' 2>/dev/null && echo x > '${bundle}/Info.plist' && echo wrote || echo refused`,
+      `mkdir '${nearBundle}' 2>/dev/null && echo wrote || echo refused`,
+      `ln -s '${target}' '${path.join(modules, `linked-${id}`)}' 2>/dev/null && echo wrote || echo refused`,
+      `ln '${target}' '${path.join(modules, `hard-${id}.pcm`)}' 2>/dev/null && echo wrote || echo refused`,
+    ].join('; ')
+    try {
+      const without = await inSandbox(script)
+      expect(without.stdout.trim().split('\n')).toEqual([
+        'refused',
+        'refused',
+        'refused',
+        'refused',
+        'refused',
+        'refused',
+        'refused',
+        'refused',
+      ])
+      const granted = await inSandbox(script, { groups: xcode })
+      expect(granted.stdout.trim().split('\n')).toEqual([
+        'wrote',
+        'refused',
+        'wrote',
+        'wrote',
+        'wrote',
+        'refused',
+        'refused',
+        'refused',
+      ])
+      expect(await readFile(path.join(hashed, `Foundation-${id}.pcm`), 'utf8')).toBe('x\n')
+      expect(await readFile(target, 'utf8')).toBe('keep')
+    } finally {
+      for (const item of [hashed, swiftModule, bundle, nearBundle, lock, otherLock])
+        await rm(item, { recursive: true, force: true })
+      for (const name of [`linked-${id}`, `hard-${id}.pcm`])
+        await rm(path.join(modules, name), { force: true })
+    }
+  })
+
   test('a scope limited to its own temp folder gets no SwiftPM ManifestLoading grant', async () => {
     const home = await realpath(outside)
     const logs = path.join(
