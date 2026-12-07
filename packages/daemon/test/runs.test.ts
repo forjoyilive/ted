@@ -13,6 +13,7 @@ import {
   api,
   appClient,
   assistantTexts,
+  cleanUpAll,
   hostRecords,
   hostsStarted,
   isAlive,
@@ -20,6 +21,7 @@ import {
   makeOriginRepo,
   makeTempHome,
   spawnDaemonProcess,
+  stopDaemonWithin,
   stubClaudePath,
   stubPiPath,
   testAppToken,
@@ -31,6 +33,7 @@ let home: string
 let cleanup: () => Promise<void>
 let cwd: string
 let daemon: RunningDaemon | undefined
+let starting: Promise<RunningDaemon> | undefined
 
 beforeEach(async () => {
   ;({ home, cleanup } = await makeTempHome())
@@ -38,15 +41,38 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  await daemon?.stop()
+  const [stopping, opening, testHome, removeTestHome, testCwd] = [
+    daemon,
+    starting,
+    home,
+    cleanup,
+    cwd,
+  ]
   daemon = undefined
-  await killRunHosts(home)
-  await cleanup()
-  await rm(cwd, { recursive: true, force: true })
+  starting = undefined
+  await cleanUpAll([
+    ['stopping the daemon', () => stopDaemonWithin(stopping)],
+    [
+      'stopping a daemon that finished starting after the test ended',
+      async () => stopDaemonWithin(await opening?.catch(() => undefined)),
+    ],
+    ['killing Run hosts', () => killRunHosts(testHome, { waitForStart: true })],
+    ['removing the home', removeTestHome],
+    ['removing the Run folder', () => rm(testCwd, { recursive: true, force: true })],
+  ])
 })
 
+async function openDaemon(options: Parameters<typeof startDaemon>[0]): Promise<RunningDaemon> {
+  const opening = startDaemon(options)
+  starting = opening
+  const started = await opening
+  if (starting !== opening) throw new Error('the test ended before its daemon started')
+  starting = undefined
+  return started
+}
+
 async function startWithStub() {
-  daemon = await startDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
+  daemon = await openDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
   return api(daemon.port, { appKey: daemon.appToken })
 }
 
@@ -364,7 +390,7 @@ describe('Runs across daemon restarts', () => {
     child = undefined
     const oldHost = Number((await hostRecords(home, run.id)).find((r) => r.t === 'start')?.hostPid)
 
-    daemon = await startDaemon({
+    daemon = await openDaemon({
       home,
       version: '9.9.9',
       claudeBin: stubClaudePath,
@@ -419,7 +445,7 @@ describe('Runs across daemon restarts', () => {
     const unrelatedPid = Number(unrelated.pid)
     await writeFile(path.join(home, 'runs', run.id, 'host.pid'), String(unrelatedPid))
 
-    daemon = await startDaemon({
+    daemon = await openDaemon({
       home,
       version: '9.9.9',
       claudeBin: stubClaudePath,
@@ -440,7 +466,7 @@ describe('Runs across daemon restarts', () => {
 })
 
 test('the host passes the Task workspace to new and resumed Antigravity sessions', async () => {
-  daemon = await startDaemon({
+  daemon = await openDaemon({
     home,
     version: '9.9.9',
     antigravityBin: fileURLToPath(new URL('./fixtures/stub-antigravity.ts', import.meta.url)),
@@ -479,7 +505,7 @@ test('the host passes the Task workspace to new and resumed Antigravity sessions
 })
 
 async function startPiFactory(piBin: string, { bypass = true } = {}) {
-  daemon = await startDaemon({ home, version: '9.9.9', piBin, nudgeAfterMs: 600_000 })
+  daemon = await openDaemon({ home, version: '9.9.9', piBin, nudgeAfterMs: 600_000 })
   const info = await readDaemonInfo(home)
   if (!info) throw new Error('Missing daemon info')
   const client = appClient(info, daemon.appToken)
@@ -819,7 +845,8 @@ test.skipIf(!realPi)(
       expect(sessionId).toBeDefined()
 
       await daemon?.stop()
-      daemon = await startDaemon({ home, version: '9.9.9', piBin: realPi, nudgeAfterMs: 600_000 })
+      daemon = undefined
+      daemon = await openDaemon({ home, version: '9.9.9', piBin: realPi, nudgeAfterMs: 600_000 })
       const info = await readDaemonInfo(home)
       if (!info) throw new Error('Missing daemon info')
       client = appClient(info, daemon.appToken)
