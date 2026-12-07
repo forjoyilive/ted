@@ -12,6 +12,7 @@ import {
 } from '@ted/protocol'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { displayPath } from '../src/backups.ts'
+import { createData } from '../src/data.ts'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
 import { loadRunTokens } from '../src/run-token.ts'
 import {
@@ -28,12 +29,15 @@ import {
 let home: string
 let cleanup: () => Promise<void>
 let daemon: RunningDaemon | undefined
+let closeData: (() => Promise<void>) | undefined
 
 beforeEach(async () => {
   ;({ home, cleanup } = await makeTempHome())
 })
 
 afterEach(async () => {
+  await closeData?.()
+  closeData = undefined
   await daemon?.stop()
   daemon = undefined
   await killRunHosts(home)
@@ -397,5 +401,50 @@ describe('daily backups', () => {
     await rm(path.join(home, 'backups'))
     const later = await start('1.0.0')
     expect((await later.call('GET', '/banners')).body).toEqual([])
+  })
+
+  test('a request that waits while the store opens is answered before the startup backup ends; the backup list waits for it', async () => {
+    const startingServices = Promise.withResolvers<void>()
+    const servicesMayStart = Promise.withResolvers<void>()
+    const exporting = Promise.withResolvers<void>()
+    const exportMayEnd = Promise.withResolvers<void>()
+    const data = createData({
+      home,
+      version: '1.0.0',
+      async startServices(store) {
+        const exportEventlog = store.exportEventlog.bind(store)
+        store.exportEventlog = async () => {
+          exporting.resolve()
+          await exportMayEnd.promise
+          return exportEventlog()
+        }
+        startingServices.resolve()
+        await servicesMayStart.promise
+        return {
+          tasks: { subscribe: () => () => undefined },
+          banners: { clear: () => undefined, raise: () => undefined },
+          close: async () => undefined,
+        } as never
+      },
+    })
+    const opened = data.open()
+    closeData = async () => {
+      servicesMayStart.resolve()
+      exportMayEnd.resolve()
+      await opened
+      await data.close()
+    }
+
+    await startingServices.promise
+    expect(data.status().state).toBe('opening')
+    const services = data.services()
+    servicesMayStart.resolve()
+    await exporting.promise
+    await services
+
+    const summary = data.summary()
+    exportMayEnd.resolve()
+    expect((await summary).backups.map((b) => b.kind)).toEqual(['daily'])
+    await opened
   })
 })

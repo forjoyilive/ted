@@ -102,7 +102,7 @@ export interface DataOptions {
 export interface Data {
   status(): DataStatus
   services(): Promise<Services>
-  beginStorageChange(): () => void
+  beginStorageChange(): Promise<() => void>
   summary(): Promise<BackupsSummary>
   restore(request: RestoreBackupRequest): Promise<RestoreBackupResult>
   subscribe(listener: (event: DaemonEvent) => void): () => void
@@ -270,7 +270,13 @@ export function createData(options: DataOptions): Data {
       },
     }
     setStatus({ state: 'ready' })
-    await takeDaily()
+  }
+
+  function startDaily(): Promise<void> {
+    daily ??= takeDaily().finally(() => {
+      daily = undefined
+    })
+    return daily
   }
 
   async function alreadyBackedUp(dataFrom: string | undefined): Promise<boolean> {
@@ -333,7 +339,8 @@ export function createData(options: DataOptions): Data {
       if (!services) throw unavailable()
       return services
     },
-    beginStorageChange() {
+    async beginStorageChange() {
+      await daily
       if (busy || changingStorage || status.state !== 'ready') {
         throw new RequestError(409, 'Ted is busy with its data. Try again in a moment.')
       }
@@ -343,6 +350,7 @@ export function createData(options: DataOptions): Data {
       }
     },
     async summary() {
+      await daily
       return {
         backups: await backups.list(),
         activeRuns: (await activeRuns()).length,
@@ -409,13 +417,12 @@ export function createData(options: DataOptions): Data {
       firstOpen.resolve()
       dailyTimer = setInterval(
         () => {
-          daily ??= takeDaily().finally(() => {
-            daily = undefined
-          })
+          void startDaily()
         },
         options.dailyCheckMs ?? 60 * 60_000,
       )
       dailyTimer.unref()
+      await startDaily()
     },
     async close(onStep) {
       clearInterval(dailyTimer)
