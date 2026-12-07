@@ -24,20 +24,15 @@ afterEach(async () => {
   await cleanup()
 })
 
-test('a second daemon on the same Ted home is refused while the first runs', async () => {
+test('a second daemon on the same Ted home is refused while the first runs, and stopping the first twice releases its lock once', async () => {
   daemon = await startDaemon({ home, version: '9.9.9' })
 
   await expect(startDaemon({ home, version: '9.9.9' })).rejects.toBeInstanceOf(
     DaemonAlreadyRunningError,
   )
-})
-
-test('stopping a daemon twice, even while the first stop is still running, releases its lock once', async () => {
-  daemon = await startDaemon({ home, version: '9.9.9' })
 
   await Promise.all([daemon.stop(), daemon.stop()])
   await daemon.stop()
-
   const next = tryLock(tedPaths(home).daemonLock)
   expect(next).toBeDefined()
   next?.release()
