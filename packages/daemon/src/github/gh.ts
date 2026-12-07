@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { type ChildProcess, execFile } from 'node:child_process'
 import { ghEnv } from '../command-env.ts'
 import { redactSecrets } from '../redact.ts'
 
@@ -47,17 +47,19 @@ export interface GhOptions {
   onAuthError?: (host: string) => void
   rateLimit?: RateLimitWatch
   now?: () => Date
+  closeGraceMs?: number
 }
 
 const defaultHost = 'github.com'
 const firstBackoffMs = 60_000
 const maxBackoffMs = 15 * 60_000
 const maxOutput = 32 * 1024 * 1024
+const closeGraceMs = 5_000
 
 export function createGh(options: GhOptions): GhRunner {
   const now = options.now ?? (() => new Date())
   const limits = new Map<string, { since: Date; retryAt: Date; backoffMs: number }>()
-  const running = new Set<Promise<string>>()
+  const running = new Map<Promise<string>, ChildProcess>()
   let closed = false
 
   async function run(args: readonly string[], runOptions: GhRunOptions = {}): Promise<string> {
@@ -71,7 +73,7 @@ export function createGh(options: GhOptions): GhRunner {
     const { bin, env } = await options.locate()
     if (closed) throw new GhError('failed', `gh ${args[0]} not run: Ted is shutting down`)
     try {
-      const child = runFile(bin, args, {
+      const { done, child } = runFile(bin, args, {
         env: {
           ...ghEnv(env),
           ...(runOptions.host !== undefined && { GH_HOST: runOptions.host }),
@@ -80,8 +82,8 @@ export function createGh(options: GhOptions): GhRunner {
         ...(runOptions.input !== undefined && { input: runOptions.input }),
         timeoutMs: runOptions.timeoutMs ?? 60_000,
       })
-      running.add(child)
-      const stdout = await child.finally(() => running.delete(child))
+      running.set(done, child)
+      const stdout = await done.finally(() => running.delete(done))
       if (usesApi && limits.delete(host)) options.rateLimit?.cleared(host)
       return stdout
     } catch (error) {
@@ -105,7 +107,16 @@ export function createGh(options: GhOptions): GhRunner {
     run,
     async close() {
       closed = true
-      await Promise.allSettled([...running])
+      const settled = Promise.allSettled([...running.keys()])
+      let timer: NodeJS.Timeout | undefined
+      const graceOver = new Promise<'grace-over'>((resolve) => {
+        timer = setTimeout(() => resolve('grace-over'), options.closeGraceMs ?? closeGraceMs)
+      })
+      const first = await Promise.race([settled, graceOver])
+      clearTimeout(timer)
+      if (first !== 'grace-over') return
+      for (const child of running.values()) child.kill('SIGKILL')
+      await settled
     },
     async api(path, { host, method = 'GET', body } = {}) {
       const args = ['api', '--method', method, path]
@@ -137,13 +148,19 @@ function checkAllowed(args: readonly string[]): void {
   }
 }
 
+interface RunningGh {
+  done: Promise<string>
+  child: ChildProcess
+}
+
 function runFile(
   bin: string,
   args: readonly string[],
   options: { env: NodeJS.ProcessEnv; cwd?: string; input?: string; timeoutMs: number },
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
+): RunningGh {
+  let child: ChildProcess | undefined
+  const done = new Promise<string>((resolve, reject) => {
+    child = execFile(
       bin,
       [...args],
       {
@@ -160,6 +177,8 @@ function runFile(
     child.stdin?.on('error', () => {})
     child.stdin?.end(options.input)
   })
+  if (!child) throw new Error('execFile returned no child process')
+  return { done, child }
 }
 
 function classify(error: unknown, args: readonly string[]): GhError {

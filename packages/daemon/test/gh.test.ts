@@ -39,3 +39,21 @@ test('close waits for running gh processes and refuses new ones', async () => {
   expect(await first).toBe('ok\n')
   expect((await readFile(log, 'utf8')).trim().split('\n')).toEqual(['pr'])
 })
+
+test('close kills a gh process that outlasts the grace period', async () => {
+  const bin = path.join(dir, 'gh')
+  const entered = path.join(dir, 'entered')
+  await writeFile(
+    bin,
+    `#!/bin/sh\ntrap '' TERM\ntouch "${entered}"\nwhile true; do sleep 0.01; done\n`,
+    { mode: 0o755 },
+  )
+  const gh = createGh({ locate: async () => ({ bin, env: process.env }), closeGraceMs: 50 })
+  const stuck = gh.run(['pr', 'list'])
+  const rejected = expect(stuck).rejects.toBeInstanceOf(GhError)
+  await waitUntil(async () => existsSync(entered), 'gh to start')
+
+  await gh.close()
+
+  await rejected
+})
