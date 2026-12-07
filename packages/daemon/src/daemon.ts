@@ -1386,6 +1386,23 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
   await writePublicDaemonInfo(paths, { port, pid: process.pid, version: options.version })
   await data.open()
 
+  let stopping: Promise<void> | undefined
+  const stop = async (onStep?: (step: DaemonCloseStep) => void) => {
+    await asana.close()
+    idle?.cancel()
+    slow.close()
+    profiler.close()
+    await rm(paths.daemonInfo, { force: true })
+    await rm(paths.publicDaemonInfo, { force: true })
+    onStep?.('connections')
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    await data.close(onStep)
+    lock.release()
+  }
+
   return {
     port,
     appToken,
@@ -1396,20 +1413,9 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         return false
       }
     },
-    async stop(onStep) {
-      await asana.close()
-      idle?.cancel()
-      slow.close()
-      profiler.close()
-      await rm(paths.daemonInfo, { force: true })
-      await rm(paths.publicDaemonInfo, { force: true })
-      onStep?.('connections')
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve())
-        server.closeAllConnections()
-      })
-      await data.close(onStep)
-      lock.release()
+    stop(onStep) {
+      stopping ??= stop(onStep)
+      return stopping
     },
   }
 }

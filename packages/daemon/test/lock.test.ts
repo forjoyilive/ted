@@ -32,6 +32,17 @@ test('a second daemon on the same Ted home is refused while the first runs', asy
   )
 })
 
+test('stopping a daemon twice, even while the first stop is still running, releases its lock once', async () => {
+  daemon = await startDaemon({ home, version: '9.9.9' })
+
+  await Promise.all([daemon.stop(), daemon.stop()])
+  await daemon.stop()
+
+  const next = tryLock(tedPaths(home).daemonLock)
+  expect(next).toBeDefined()
+  next?.release()
+})
+
 test('the lock is released when the daemon process is killed', async () => {
   const child = spawn(process.execPath, [mainPath], {
     env: { ...process.env, TED_HOME: home },
