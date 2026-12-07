@@ -64,7 +64,6 @@ import type {
   LinearIssue,
   LineComment,
   MachineSettings,
-  MergeMethod,
   MergeRow,
   MoveTaskRequest,
   OutcomeResult,
@@ -159,7 +158,6 @@ import {
   defaultInstructionCheckTimeout,
   isChat,
   isLoopbackUrl,
-  isTrackerClosedQuestion,
   isTrackerGroupAsk,
   joinChoices,
   keepArchiveChoice,
@@ -472,17 +470,16 @@ import {
   nextStep,
   type PullRequestRead,
   type PullRequestRef,
-  type RemoteCheck,
   type RemotePullRequest,
   reviewMissing,
 } from './merge.ts'
 import {
+  commitTitlesOn,
   createMergeWatcher,
-  isCiStuck,
   leadPending,
-  type MergeCycle,
   type MergeWork,
   mergeMode as mergeModeFor,
+  mergeSplit,
   openMergeFailures,
   startMerging as startMergingFor,
 } from './merge-watcher.ts'
@@ -548,7 +545,12 @@ import {
 import { createSendBackHold, reviewReturn } from './send-back-hold.ts'
 import { approvedApps, approvedChecks, setupWorktreeDifferences } from './setup-access.ts'
 import { setupAgentDifferences } from './setup-agents.ts'
-import { accessDetails, createSignOffs } from './sign-offs.ts'
+import {
+  accessDetails,
+  createSignOffs,
+  lastApproval as lastApprovalOf,
+  visitStart as visitStartOf,
+} from './sign-offs.ts'
 import { clashMessage, sourceClash, sourceKey } from './sources.ts'
 import {
   afterPlanningWhy,
@@ -569,7 +571,6 @@ import { titleFromText } from './task-title.ts'
 import { taskThreadEvents } from './thread.ts'
 import { createTrackerConsent, type TrackerConsent } from './tracker-sync/consent.ts'
 import type { TrackerTaskActions } from './tracker-sync/sync.ts'
-import { lostFindings, type UnsignedChanges } from './unsigned-changes.ts'
 import {
   noEarlierFindingRefusal,
   p1OnlyAt,
@@ -1121,8 +1122,6 @@ export function createTasks(options: {
   const stageSettings = new Map<string, WorkflowSettings['stages']>()
   const leadModels = new Map<string, string | undefined>()
   const listeners = new Set<(event: DaemonEvent) => void>()
-  const mergeWaits = new Map<string, AbortController>()
-  const mergeUrgent = new Set<string>()
   const checkWaits = new Map<string, AbortController>()
   const memoryWaits = new Map<string, AbortController>()
   options.checkSlots.watch((places) => store.setChecksWaiting(places))
@@ -1131,8 +1130,7 @@ export function createTasks(options: {
     if (on) inFlight.mark(taskId, 'checking')
     else {
       inFlight.unmark(taskId, 'checking')
-      mergeWaits.get(taskId)?.abort()
-      if (inFlight.is(taskId, 'merging')) watch?.kick()
+      mergeWatcher.wake(taskId, { urgent: false })
       const waiting = checksIdle.get(taskId)
       checksIdle.delete(taskId)
       for (const resolve of waiting ?? []) resolve()
@@ -1521,6 +1519,46 @@ export function createTasks(options: {
       onRead: reactToGitHub,
       inBackground: (what, work) => inBackground(what, work),
     })
+  const mergeWatcher = createMergeWatcher({
+    store,
+    gh: options.gh,
+    clock,
+    ciStuckMs,
+    pollMs: mergePollMs,
+    humanWaitMs,
+    inFlight,
+    watch,
+    pullRequestWork: pullRequestQueue,
+    signal: stopping.signal,
+    inBackground: (what, work) => inBackground(what, work),
+    beforeMerge: options.beforeMerge,
+    port: {
+      find,
+      workflow: (task) => taskWorkflow(task, { fetch: false }),
+      resolve: (task) => signOffs.workflowFor(task, { fetch: false }),
+      targets: pullRequestTargets,
+      checks: (id) => validation.merge(id),
+      pendingRepair: (task) => validation.pendingRepair(task),
+      sendBack: (task, resolution, to, findings, checkRunId, sendOptions) =>
+        sendBack(
+          task,
+          resolution,
+          stageWith('merges'),
+          { outcome: 'back', to, findings },
+          checkRunId,
+          sendOptions,
+        ),
+      moveToDone: async (task, resolution) => {
+        await move(task, resolution, 'done', undefined)
+      },
+      postGate: postMergeGate,
+      recordPullRequests,
+      requireObligations,
+      ciFailures: reconcileCi,
+      acceptedCi,
+      publish: (id) => pullRequestWork(id, 'publish'),
+    },
+  })
   const trackerActions: TrackerTaskActions = {
     gone: (taskId) => inFlight.is(taskId, 'deleting'),
     liveRun: (task) => hasLiveRun(find(task.id)),
@@ -2958,7 +2996,7 @@ export function createTasks(options: {
       const current = find(task.id)
       const mode = mergeMode(current, (await taskWorkflow(current, { fetch: false })).workflow)
       if (current.stopped || mode === undefined || mode === 'off' || mode === 'canceled') return
-      await mergeSendBack(
+      await mergeWatcher.sendBack(
         task.id,
         failureCaseFindings(value),
         value.source.kind === 'post-rebase-check' ? value.source.checkRunId : undefined,
@@ -3198,9 +3236,7 @@ export function createTasks(options: {
       recordSignOff(taskId)
       const published = find(taskId).repos.filter((r) => targets.some((t) => t.name === r.name))
       if (published.some((r) => r.pushFailed)) return
-      mergeUrgent.add(taskId)
-      mergeWaits.get(taskId)?.abort()
-      if (inFlight.is(taskId, 'merging')) watch?.kick()
+      mergeWatcher.wake(taskId, { urgent: true })
     }
     const next = (pullRequestQueue.get(taskId) ?? Promise.resolve()).then(work)
     const settled = next.catch(() => undefined)
@@ -3251,28 +3287,6 @@ export function createTasks(options: {
 
   const startMerging = (task: Task, workflow: ResolvedWorkflow) =>
     startMergingFor(store, task, workflow)
-
-  function openPullRequests(task: Task) {
-    return task.repos.filter(
-      (r) =>
-        !r.removed &&
-        r.pullRequest !== undefined &&
-        r.pullRequest.state !== 'merged' &&
-        r.pullRequest.state !== 'closed',
-    )
-  }
-
-  function watched(task: StoredTask | undefined): task is StoredTask {
-    if (!task || task.archived) return false
-    if (mergesHere(task.stage)) return true
-    return task.stage === 'done' && openPullRequests(task).length > 0
-  }
-
-  function holdsMerge(taskId: string): boolean {
-    return openRequests(taskId).some(
-      (c) => !isCiStuck(c) && !isTrackerClosedQuestion(c) && !isTrackerGroupAsk(c),
-    )
-  }
 
   function hostOfPullRequest(url: string): string {
     try {
@@ -3528,20 +3542,22 @@ export function createTasks(options: {
     const recording =
       merging && !task.stopped && (mode === 'merge' || mode === 'gate' || mode === 'lead')
     const accepted = acceptedCi(taskId)
-    const pulls = (merging ? await mergeTargets(task, resolution) : []).flatMap((target) => {
-      const pr = read.pulls.get(`${taskId}:${target.name}`)
-      if (!pr) return []
-      const step = nextStep(target, pr, { accepted })
-      return [
-        {
-          repo: target.repo,
-          number: target.number,
-          pr,
-          record: recording && step.kind === 'ci-failed',
-          host: read.hostOf.get(`${taskId}:${target.name}`) ?? defaultHost,
-        },
-      ]
-    })
+    const pulls = (merging ? await mergeWatcher.targets(task, resolution) : []).flatMap(
+      (target) => {
+        const pr = read.pulls.get(`${taskId}:${target.name}`)
+        if (!pr) return []
+        const step = nextStep(target, pr, { accepted })
+        return [
+          {
+            repo: target.repo,
+            number: target.number,
+            pr,
+            record: recording && step.kind === 'ci-failed',
+            host: read.hostOf.get(`${taskId}:${target.name}`) ?? defaultHost,
+          },
+        ]
+      },
+    )
     const complete = task.repos.every((repo) => {
       if (repo.removed || !repo.pullRequest) return true
       const pr = read.pulls.get(`${taskId}:${repo.name}`)
@@ -3622,194 +3638,6 @@ export function createTasks(options: {
     )
   }
 
-  async function ciBlocked(
-    taskId: string,
-    target: MergeWork,
-    _pr: RemotePullRequest,
-    checks: readonly RemoteCheck[],
-  ): Promise<void> {
-    const keys = new Set(checks.map((check) => check.identity))
-    const cases = store.failures
-      .list(taskId)
-      .filter(acceptedCiCase)
-      .filter((value) => keys.has(value.source.attempt))
-    if (cases.length === 0) return
-    const body = `You accepted ${cases.length === 1 ? 'a failed CI check' : `${cases.length} failed CI checks`} on ${target.repo}#${target.number} (${cases.map((value) => `failure ${shortReference(value.id)}`).join(', ')}), but GitHub still won’t merge the pull request. Accepting a failure in Ted never overrides GitHub’s own rules. Ted merges once GitHub allows it: rerun the check on GitHub so it passes, or change the branch rule that requires it. Until then the Task waits at Merge.`
-    if (
-      store
-        .listComments(taskId)
-        .some((comment) => comment.author.kind === 'ted' && comment.body === body)
-    )
-      return
-    store.postComment({
-      taskId,
-      author: { kind: 'ted' },
-      title: 'GitHub still blocks this merge',
-      body,
-    })
-    await store.persisted()
-  }
-
-  const mergeWatcher = createMergeWatcher({
-    store,
-    gh: options.gh,
-    clock,
-    ciStuckMs,
-    port: {
-      find,
-      busy: (id) => inFlight.is(id, 'transition'),
-      held: holdsMerge,
-      untilFree,
-      holding,
-      resolve: (task) => signOffs.workflowFor(task, { fetch: false }),
-      targets: mergeTargets,
-      checks: mergeChecks,
-      sendBack: mergeSendBack,
-      finish: finishMerge,
-      postGate: postMergeGate,
-      recordPullRequests,
-      requireObligations,
-      read: () => watch?.next({ now: true }) ?? Promise.resolve(undefined),
-      ciFailures: reconcileCi,
-      acceptedCi,
-      ciBlocked,
-      beforeMerge: options.beforeMerge,
-    },
-  })
-
-  function watchMerge(taskId: string): void {
-    if (inFlight.is(taskId, 'merging') || closed) return
-    const watchDone = inFlight.mark(taskId, 'merging')
-    const name = find(taskId).displayId
-    const canWatch = () => {
-      const current = taskNow(taskId)
-      return (
-        !current?.stopped &&
-        !inFlight.busy(taskId, ['checking', 'hierarchy']) &&
-        !unfinishedChildren(taskId)
-      )
-    }
-    const canAct = () => canWatch() && !holdsMerge(taskId)
-    inBackground(`merge ${name}’s pull requests`, async () => {
-      try {
-        let urgent = true
-        let busy = 0
-        while (!closed) {
-          if (!watched(taskNow(taskId))) return
-          await pullRequestQueue.get(taskId)
-          let next: MergeCycle = 'wait'
-          let read: PullRequestRead | undefined
-          if (canWatch() && watch) {
-            read = await watch.next({ now: mergeUrgent.delete(taskId) || urgent })
-            if (closed || !watched(taskNow(taskId))) return
-          }
-          const current = taskNow(taskId)
-          const repair =
-            current &&
-            !current.stopped &&
-            !inFlight.is(taskId, 'checking') &&
-            validation.pendingRepair(current)
-          const onlyMergedOutside = !canAct() && !repair
-          const publishing = await unpublished(taskId)
-          if (publishing !== undefined) {
-            if (publishing.kind === 'lost' && canAct()) {
-              next = await mergeSendBack(taskId, publishing.findings, undefined, true)
-            } else if (publishing.kind === 'publish' && canWatch()) {
-              pullRequestWork(taskId, 'publish')
-            }
-          } else if (canWatch() || repair) {
-            next = await mergeWatcher
-              .cycle(taskId, read, { onlyMergedOutside })
-              .catch((error: unknown) => {
-                if (error instanceof RequestError && error.status === 409) return 'busy' as const
-                console.error(
-                  `couldn’t merge ${name}’s pull requests:`,
-                  redactSecrets(textOf(error)),
-                )
-                return 'wait' as const
-              })
-          }
-          if (next === 'done') return
-          busy = next === 'busy' ? busy + 1 : 0
-          // A Task that stays busy is tried again a little later each time and, after the
-          // third try, with the next scheduled read, so it can’t ask GitHub in a tight loop.
-          urgent = busy > 0 && busy <= 3
-          if (next === 'busy' || read === undefined) {
-            const wait =
-              next === 'busy' ? Math.min(100 * 2 ** (busy - 1), mergePollMs) : mergePollMs
-            const wake = new AbortController()
-            mergeWaits.set(taskId, wake)
-            try {
-              await clockWait(clock, wait, AbortSignal.any([stopping.signal, wake.signal]))
-            } finally {
-              mergeWaits.delete(taskId)
-            }
-          }
-        }
-      } finally {
-        watchDone()
-      }
-    })
-  }
-
-  async function unpublished(
-    taskId: string,
-  ): Promise<{ kind: 'publish' } | { kind: 'lost'; findings: string } | undefined> {
-    const task = taskNow(taskId)
-    if (!pullRequests || !task || !mergesHere(task.stage)) return undefined
-    const since = visitStart(task)
-    const chosenAny = task.repos.some(
-      (r) => !r.removed && store.chosenMergeCommit(task.id, r.name, since) !== undefined,
-    )
-    if (!chosenAny) return undefined
-    const targets = await pullRequestTargets(task)
-    let pending = false
-    for (const target of targets) {
-      const repo = task.repos.find((r) => r.name === target.name)
-      if (!repo || repo.pullRequest?.state === 'merged') continue
-      const chosen = store.chosenMergeCommit(task.id, repo.name, since)
-      if (chosen === undefined) continue
-      if (chosen === null) {
-        return {
-          kind: 'lost',
-          findings: lostFindings(repo.repo, await unsignedChanges(task, repo, target.base)),
-        }
-      }
-      const published =
-        repo.pushed !== undefined &&
-        repo.pushed.at >= since &&
-        !repo.pushFailed &&
-        repo.pullRequest?.state === 'ready'
-      if (published) continue
-      const ahead = await git
-        .commitsAhead(repo.worktree, `origin/${target.base}`, chosen)
-        .catch(() => 1)
-      if (ahead > 0) pending = true
-    }
-    return pending ? { kind: 'publish' } : undefined
-  }
-
-  async function unsignedChanges(
-    task: StoredTask,
-    repo: TaskRepo,
-    base: string,
-  ): Promise<UnsignedChanges> {
-    const approval = lastApproval(task)
-    const signedOff = approval && store.gateRequestCommit(task.id, approval.id, repo.name)
-    const commits =
-      signedOff === undefined
-        ? []
-        : await git
-            .headCommit(repo.worktree)
-            .then((head) => git.commitSubjects(repo.worktree, signedOff, head))
-            .catch(() => [])
-    const files = await git
-      .workingChanges(repo.worktree, `origin/${base}`, { untracked: false })
-      .then((changes) => changes.files.filter((f) => f.uncommitted).map((f) => f.path))
-      .catch(() => [])
-    return { signedOff, commits, files }
-  }
-
   async function mergeApprovalDetails(
     task: StoredTask,
     resolution: WorkflowResolution,
@@ -3846,124 +3674,8 @@ export function createTasks(options: {
     return { nothingToMerge, noCi }
   }
 
-  async function mergeTargets(
-    task: StoredTask,
-    resolution: WorkflowResolution,
-  ): Promise<MergeWork[]> {
-    const open = task.repos.filter(
-      (r) => !r.removed && r.pullRequest !== undefined && r.pullRequest.state !== 'merged',
-    )
-    if (open.length === 0) return []
-    const methods = resolution.workflow.settings.repos ?? []
-    const order = factoryRepos(resolution.workflow, factoryOf(task))
-    const rank = (repo: string) => {
-      const i = order.findIndex((e) => sameRepo(e.repo, repo))
-      return i === -1 ? order.length : i
-    }
-    const targets = (await pullRequestTargets(task)).sort((a, b) => rank(a.repo) - rank(b.repo))
-    const written = commitTitlesOn(resolution.workflow)
-      ? store.pullRequestTitle(task.id)
-      : undefined
-    const message = written && {
-      subject: written.title,
-      ...(written.body !== undefined && { body: written.body }),
-    }
-    return targets.flatMap((target) => {
-      const repo = open.find((r) => r.name === target.name)
-      const pr = repo?.pullRequest
-      if (!repo || !pr) return []
-      const method = methods.find((m) => m.name === target.name)?.merge_method ?? 'squash'
-      return [
-        {
-          ...target,
-          number: pr.number,
-          expectedHead: pr.signedOff ?? '',
-          hasCi: expectsCi(repoEntry(order, repo)?.pullRequestCi, repo.pushed),
-          method: method as MergeMethod,
-          ...(message && { message }),
-        },
-      ]
-    })
-  }
-
-  function commitTitlesOn(workflow: ResolvedWorkflow): boolean {
-    return workflow.settings.stages.merge?.commit_titles !== false
-  }
-
-  async function mergeChecks(taskId: string): Promise<boolean> {
-    return validation.merge(taskId)
-  }
-
-  async function mergeSendBack(
-    taskId: string,
-    findings: string,
-    checkRunId?: string,
-    toValidate = false,
-    options: { counted?: boolean; cause?: SendBackCause } = {},
-  ): Promise<MergeCycle> {
-    const task = find(taskId)
-    if (!mergesHere(task.stage)) return 'done'
-    const split = mergeSplit(task)
-    if (split && !task.statuses.includes('partly-merged')) {
-      store.mergeStoppedPartway(taskId, split)
-    }
-    const told = split ? `${findings}\n\n${partwayFindings(split)}` : findings
-    const resolution = await taskWorkflow(find(task.id), { fetch: false })
-    const { stages } = resolution.workflow
-    const to =
-      toValidate && stages.includes(stageWith('validates'))
-        ? stageWith('validates')
-        : stageWith('handOff')
-    if (!stages.includes(to)) {
-      console.error(`couldn’t send ${task.displayId} back to ${stageTitle(to)}: it’s off`)
-      return 'wait'
-    }
-    if (inFlight.is(taskId, 'transition')) return 'busy'
-    const outcome = await holding(task, () =>
-      sendBack(
-        find(taskId),
-        resolution,
-        stageWith('merges'),
-        { outcome: 'back', to, findings: told },
-        checkRunId,
-        options,
-      ),
-    )
-    return outcome.request ? 'wait' : 'done'
-  }
-
-  function mergeSplit(task: StoredTask): { merged: string[]; open: string[] } | undefined {
-    const opened = task.repos.filter((r) => !r.removed && r.pullRequest !== undefined)
-    const merged = opened.filter((r) => r.pullRequest?.state === 'merged').map((r) => r.name)
-    const open = opened.filter((r) => r.pullRequest?.state !== 'merged').map((r) => r.name)
-    return merged.length > 0 && open.length > 0 ? { merged, open } : undefined
-  }
-
-  async function finishMerge(taskId: string): Promise<MergeCycle> {
-    const task = find(taskId)
-    if (!mergesHere(task.stage)) return 'done'
-    if (inFlight.is(taskId, 'transition')) return 'busy'
-    const resolution = await taskWorkflow(find(task.id), { fetch: false })
-    await holding(task, async () => {
-      const current = find(taskId)
-      if (mergesHere(current.stage)) await move(current, resolution, 'done', undefined)
-    })
-    return 'done'
-  }
-
-  const partwayFindings = ({ merged, open }: { merged: string[]; open: string[] }) =>
-    `The merge stopped partway: ${joinAnd(merged)} already merged and Ted doesn’t revert it. Fix only ${joinAnd(open)}; don’t change ${joinAnd(merged)}. The Task comes back through Validate for a short re-sign-off, then Ted merges the rest.`
-
   function lastApproval(task: Task): Comment | undefined {
-    return store
-      .listComments(task.id)
-      .findLast(
-        (c) =>
-          c.kind === 'signoff' &&
-          c.gate !== undefined &&
-          !mergesHere(c.stage ?? '') &&
-          c.answer?.kind === 'approved',
-      )
+    return lastApprovalOf(store, task)
   }
 
   async function signOffChanges(
@@ -4098,10 +3810,8 @@ export function createTasks(options: {
     const advanced = find(task.id)
     const mode = mergeMode(advanced, workflow)
     if (mode === 'merge') startMerging(advanced, workflow)
-    mergeUrgent.add(task.id)
-    mergeWaits.get(task.id)?.abort()
-    if (inFlight.is(task.id, 'merging')) watch?.kick()
-    watchMerge(task.id)
+    mergeWatcher.wake(task.id, { urgent: true })
+    mergeWatcher.watch(task.id)
     const held =
       openRequests(task.id).length > 0
         ? ' Ted holds the merge while a request on the Task is open.'
@@ -4144,7 +3854,7 @@ export function createTasks(options: {
     })
     await mergeWatcher.settled(task.id)
     const stillOn = await mergeWatcher.disableAutoMerge(task.id)
-    watchMerge(task.id)
+    mergeWatcher.watch(task.id)
     for (const repo of find(task.id).repos) {
       if (repo.pullRequest?.waiting !== undefined && repo.pullRequest.state !== 'merged') {
         store.pullRequestWaiting(task.id, repo.name, undefined)
@@ -6039,7 +5749,7 @@ export function createTasks(options: {
         const current = find(taskId)
         if (current.archived || current.stopped || current.waitsForBlockers) return
         if (validates(current.stage)) await validation.enter(taskId)
-        else if (mergesHere(current.stage)) watchMerge(taskId)
+        else if (mergesHere(current.stage)) mergeWatcher.watch(taskId)
       } finally {
         setChecking(taskId, false)
       }
@@ -6469,7 +6179,7 @@ export function createTasks(options: {
         requireSetupAgents,
         liveLead,
         startMerging,
-        watchMerge,
+        watchMerge: (id) => mergeWatcher.watch(id),
         deliver: (task, text) => deliver(task, text, 'answer'),
         move: (task, resolution, next, message, options) =>
           move(task, resolution, next, message, { ...options, waitForSlot: 'answer' }),
@@ -6520,7 +6230,7 @@ export function createTasks(options: {
         answerCheckReport: instructionChecks.answer,
         withSimulatorRequest: (comment, work) => apps.withSimulatorRequest(comment, work),
         mergeSendBack: (id, findings) =>
-          mergeSendBack(id, findings, undefined, false, { counted: false }),
+          mergeWatcher.sendBack(id, findings, undefined, false, { counted: false }),
         startTask: (id) => start(id),
         planOutside,
         stopLeadForChildren,
@@ -7179,7 +6889,7 @@ export function createTasks(options: {
     if (mergesHere(next)) {
       const { workflow } = await signOffs.workflowFor(find(task.id), { fetch: false })
       if (tedMerges(moved, workflow)) startMerging(moved, workflow)
-      watchMerge(task.id)
+      mergeWatcher.watch(task.id)
     }
     return moved
   }
@@ -7256,7 +6966,7 @@ export function createTasks(options: {
   }
 
   function visitStart(task: Task): string {
-    return store.listStageEntries(task.id).findLast((e) => e.stage === task.stage)?.at ?? ''
+    return visitStartOf(store, task)
   }
 
   function lastChangesRequested(task: Task): string {
@@ -8229,7 +7939,7 @@ export function createTasks(options: {
     for (const key of runUploads) if (key.startsWith(`${taskId}:`)) runUploads.delete(key)
     latestBase.forget(taskId)
     signOffs.forget(taskId)
-    mergeUrgent.delete(taskId)
+    mergeWatcher.forget(taskId)
     parentsChecked.delete(taskId)
     repairHandOffs.delete(taskId)
   }
@@ -10247,7 +9957,7 @@ export function createTasks(options: {
   }
 
   for (const task of store.listTasks()) {
-    if (watched(store.getTask(task.id))) watchMerge(task.id)
+    if (mergeWatcher.watched(store.getTask(task.id))) mergeWatcher.watch(task.id)
   }
 
   const heldAtStart = new Set(store.heldRuns().map((h) => h.taskId))
@@ -12990,6 +12700,7 @@ export function createTasks(options: {
 
     async close() {
       closed = true
+      mergeWatcher.close()
       browser.close()
       browserApps.clear()
       runBrowsers.closeAll()
@@ -13503,11 +13214,6 @@ function slug(title: string): string {
   const cut = words.slice(0, slugLength + 1)
   const boundary = cut.lastIndexOf('-')
   return `-${boundary > 0 ? cut.slice(0, boundary) : words.slice(0, slugLength)}`
-}
-
-function joinAnd(items: readonly string[]): string {
-  if (items.length < 2) return items.join('')
-  return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
 }
 
 const setupProblem = 'setup-unfinished'

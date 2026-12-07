@@ -52,6 +52,25 @@ export function accessDetails(
   return access.length > 0 ? { sandboxAccess: access } : {}
 }
 
+export function visitStart(store: Pick<TedStore, 'listStageEntries'>, task: Task): string {
+  return store.listStageEntries(task.id).findLast((e) => e.stage === task.stage)?.at ?? ''
+}
+
+export function lastApproval(
+  store: Pick<TedStore, 'listComments'>,
+  task: Pick<Task, 'id'>,
+): Comment | undefined {
+  return store
+    .listComments(task.id)
+    .findLast(
+      (c) =>
+        c.kind === 'signoff' &&
+        c.gate !== undefined &&
+        !mergesHere(c.stage ?? '') &&
+        c.answer?.kind === 'approved',
+    )
+}
+
 export function recordSkipped(store: TedStore, taskId: string, stage: AgentStageId): void {
   store.gateSkippedOvernight(taskId, stage)
 }
