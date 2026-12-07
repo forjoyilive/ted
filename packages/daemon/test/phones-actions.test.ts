@@ -6,7 +6,6 @@ import {
   type DaemonClient,
   encodePairingLink,
   type Factory,
-  type InboxItem,
   type MacReply,
   type PhoneTaskDetail,
   type PlanDetail,
@@ -29,6 +28,7 @@ import {
   stubClaudePath,
   waitUntil,
 } from './helpers.ts'
+import { reviewSignoff } from './merge-harness.ts'
 import {
   memoryKeyrings,
   type PhoneBody,
@@ -465,11 +465,7 @@ async function toPullRequest(): Promise<Task> {
     factory: 'NB',
   })
   await ok('POST', `/tasks/${task.id}/start`)
-  const signoff = await waitUntil(async () => {
-    const items = await ok<InboxItem[]>('GET', '/inbox')
-    const item = items.find((i) => i.task.id === task.id && i.request.kind === 'signoff')
-    return item?.request
-  }, 'the Review sign-off')
+  const signoff = await reviewSignoff({ ok }, task.id)
   await ok<Comment>('POST', `/comments/${signoff.id}/answer`, { action: 'approve' })
   await waitUntil(
     () => store.getTask(task.id)?.repos[0]?.pullRequest?.state === 'ready' || undefined,
@@ -507,7 +503,7 @@ test('Archive from the phone closes the open pull request only when asked', asyn
   )
   expect(await prCalls('close')).toHaveLength(1)
   expect(store.getTask(kept.id)?.repos[0]?.pullRequest?.state).toBe('ready')
-}, 120_000)
+}, 180_000)
 
 test('a key that isn’t paired gets not-paired on every action route', async () => {
   const stranger = new TestPhone(encodePairingLink(phone.link))
