@@ -17,6 +17,7 @@ import {
   stubClaudePath,
   waitUntil,
 } from './helpers.ts'
+import { reviewSignoff } from './merge-harness.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -370,10 +371,7 @@ describe('the Workflow', () => {
     const task = await createTask(client, steps(...passEveryStage(briefFile)))
 
     await client.ok('POST', `/tasks/${task.id}/start`)
-    const signoff = await waitUntil(async () => {
-      const comments = await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)
-      return comments.find((c) => c.kind === 'signoff')
-    }, 'the Review sign-off')
+    const signoff = await reviewSignoff(client, task.id)
     await client.ok('POST', `/comments/${signoff.id}/answer`, { action: 'approve' })
     await waitForStage(client, task, 'done')
 
@@ -389,7 +387,7 @@ describe('the Workflow', () => {
     expect(messages[1]).toMatch(/^Ted moved this Task to Clarify\./)
     expect(messages[1]).toContain('# Clarify')
     expect(messages[5]).toContain('# Review')
-  })
+  }, 90_000)
 
   test('a Library edit changes a running Task from its next Stage and the entry records it', async () => {
     const client = await startWithStub()

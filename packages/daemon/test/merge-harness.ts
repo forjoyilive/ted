@@ -282,7 +282,7 @@ export async function toSignoff(
 }
 
 export async function reviewSignoff(
-  client: Client,
+  client: { ok: <T>(method: string, route: string) => Promise<T> },
   taskId: string,
   clock?: ManualClock,
   pollMs = 100,
