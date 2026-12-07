@@ -26,7 +26,7 @@ import type {
 } from '@ted/protocol'
 import { readDaemonInfo, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
-import { type RunningDaemon, startDaemon } from '../src/index.ts'
+import { type DaemonOptions, type RunningDaemon, startDaemon } from '../src/index.ts'
 import { isLockHeld } from '../src/lock.ts'
 import { nodeEntry } from '../src/node-entry.ts'
 import { loadRunTokens } from '../src/run-token.ts'
@@ -34,12 +34,14 @@ import { forGeneration, hostProtocol } from '../src/runs/host-files.ts'
 import {
   api,
   assistantTexts,
+  cleanUpAll,
   commitToOrigin,
   hostRecords,
   killRunHosts,
   makeOriginRepo,
   makeTempHome,
   spawnDaemonProcess,
+  stopDaemonWithin,
   stubClaudePath,
   stubCodexPath,
   testAppToken,
@@ -47,65 +49,161 @@ import {
   waitUntil,
 } from './helpers.ts'
 
-let home: string
-let cleanup: () => Promise<void>
-let scratch: string
-let origin: string
-let daemon: RunningDaemon | undefined
-let daemonChild: ChildProcess | undefined
+type Trial = {
+  home: string
+  cleanup: () => Promise<void>
+  scratch: string
+  origin: string
+  ready: Promise<void>
+  ended: AbortController
+  daemon: RunningDaemon | undefined
+  starting: Promise<RunningDaemon> | undefined
+  child: ChildProcess | undefined
+}
+
+// Each test body takes `trial` on its first line and uses only that afterwards: Vitest starts
+// the next test while a timed-out one keeps running, so a later read would get the next test's.
+let trial: Trial
 
 beforeEach(async () => {
-  ;({ home, cleanup } = await makeTempHome())
-  scratch = await mkdtemp(path.join(tmpdir(), 'ted-permissions-'))
-  origin = await makeOriginRepo(scratch)
+  const own: Trial = {
+    home: '',
+    cleanup: async () => {},
+    scratch: '',
+    origin: '',
+    ready: Promise.resolve(),
+    ended: new AbortController(),
+    daemon: undefined,
+    starting: undefined,
+    child: undefined,
+  }
+  trial = own
+  own.ready = (async () => {
+    ;({ home: own.home, cleanup: own.cleanup } = await makeTempHome())
+    own.scratch = await mkdtemp(path.join(tmpdir(), 'ted-permissions-'))
+    own.origin = await makeOriginRepo(own.scratch)
+  })()
+  await own.ready
 })
 
 afterEach(async () => {
-  if (daemonChild) {
-    daemonChild.kill('SIGKILL')
-    await once(daemonChild, 'exit')
-    daemonChild = undefined
-  }
-  await daemon?.stop()
-  daemon = undefined
-  await killRunHosts(home)
-  await cleanup()
-  await rm(scratch, { recursive: true, force: true })
+  const ending = trial
+  ending.ended.abort(new Error('the test ended'))
+  const { daemon, starting, child } = ending
+  ending.daemon = undefined
+  ending.child = undefined
+  await cleanUpAll([
+    ['finishing setup', () => ending.ready.catch(() => undefined)],
+    ['stopping the daemon process', () => killChild(child)],
+    [
+      'stopping the daemon',
+      async () => stopDaemonWithin(daemon ?? (await starting?.catch(() => undefined))),
+    ],
+    [
+      'killing Run hosts',
+      async () => {
+        if (ending.home) await killRunHosts(ending.home)
+      },
+    ],
+    ['removing the home', () => ending.cleanup()],
+    [
+      'removing the scratch folder',
+      async () => {
+        if (ending.scratch) await rm(ending.scratch, { recursive: true, force: true })
+      },
+    ],
+  ])
 })
 
-async function start(workflow = 'version: 1\n', detached = false, runs?: { stopGraceMs: number }) {
-  await commitToOrigin(scratch, { '.ted/workflow.yaml': workflow })
+// A wait lasts as long as the test may, and ends with the test: Vitest doesn't stop a test
+// that timed out, so a late result would act on what the next test made.
+const testMs = 180_000
+const wait = <T>(t: Trial, check: () => Promise<T | undefined> | T | undefined, what: string) => {
+  const ended = t.ended.signal
+  return waitUntil(
+    async () => {
+      ended.throwIfAborted()
+      const value = await check()
+      ended.throwIfAborted()
+      return value
+    },
+    what,
+    testMs,
+  )
+}
+
+async function killChild(child: ChildProcess | undefined) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return
+  const exited = once(child, 'exit')
+  child.kill('SIGKILL')
+  await exited
+}
+
+async function killDaemonProcess(t: Trial) {
+  const child = t.child
+  t.child = undefined
+  await killChild(child)
+}
+
+async function startIn(
+  t: Trial,
+  options: Omit<DaemonOptions, 'home' | 'version'> = {},
+): Promise<RunningDaemon> {
+  t.ended.signal.throwIfAborted()
+  const starting = startDaemon({
+    home: t.home,
+    version: '9.9.9',
+    claudeBin: stubClaudePath,
+    codexBin: stubCodexPath,
+    ...options,
+  })
+  t.starting = starting
+  const started = await starting
+  t.ended.signal.throwIfAborted()
+  t.starting = undefined
+  t.daemon = started
+  return started
+}
+
+async function stopIn(t: Trial) {
+  const running = t.daemon
+  t.daemon = undefined
+  await running?.stop()
+}
+
+async function start(
+  t: Trial,
+  workflow = 'version: 1\n',
+  detached = false,
+  runs?: { stopGraceMs: number },
+) {
+  await commitToOrigin(t.scratch, { '.ted/workflow.yaml': workflow })
   let port: number
   let appKey: string
   if (detached) {
-    daemonChild = spawnDaemonProcess([], {
+    t.ended.signal.throwIfAborted()
+    t.child = spawnDaemonProcess([], {
       ...process.env,
-      TED_HOME: home,
+      TED_HOME: t.home,
       TED_CLAUDE_BIN: stubClaudePath,
       TED_CODEX_BIN: stubCodexPath,
     })
-    port = (await waitUntil(() => readDaemonInfo(home), 'daemon.json')).port
+    port = (await wait(t, () => readDaemonInfo(t.home), 'daemon.json')).port
     appKey = testAppToken
   } else {
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      codexBin: stubCodexPath,
-      ...(runs && { runs }),
-    })
-    port = daemon.port
-    appKey = daemon.appToken
+    const started = await startIn(t, runs && { runs })
+    port = started.port
+    appKey = started.appToken
   }
   const client = api(port, { appKey })
-  const fileToken = api(port, await tokenFor(home))
+  const fileToken = api(port, await tokenFor(t.home))
   const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
     const res = await client.call(method, route, body)
     if (res.status >= 300) throw new Error(`${method} ${route}: ${JSON.stringify(res.body)}`)
     return res.body as T
   }
-  await ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'NB' })
-  return { ...client, ok, fileToken }
+  await ok<Factory>('POST', '/dev/factories', { repo: t.origin, key: 'NB' })
+  return { ...client, ok, fileToken, trial: t }
 }
 
 type Client = Awaited<ReturnType<typeof start>>
@@ -136,7 +234,8 @@ const comments = (client: Client, task: Task) =>
   client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)
 
 const permissionOf = (client: Client, task: Task) =>
-  waitUntil(
+  wait(
+    client.trial,
     async () => (await comments(client, task)).find((c) => c.kind === 'permission'),
     'a permission request',
   )
@@ -145,10 +244,15 @@ const permissions = async (client: Client, task: Task) =>
   (await comments(client, task)).filter((c) => c.kind === 'permission')
 
 const permissionAt = (client: Client, task: Task, index: number) =>
-  waitUntil(async () => (await permissions(client, task))[index], `permission request ${index + 1}`)
+  wait(
+    client.trial,
+    async () => (await permissions(client, task))[index],
+    `permission request ${index + 1}`,
+  )
 
 const leadRun = async (client: Client, task: Task): Promise<Run> => {
-  const id = await waitUntil(
+  const id = await wait(
+    client.trial,
     async () => (await getTask(client, task.id)).leadRunId,
     'a Task Lead Run',
   )
@@ -162,8 +266,8 @@ const bash = (command: string, description: string) => ({
   permission: { tool: 'Bash', input: { command, description }, description },
 })
 
-async function waitingLegacyRun() {
-  const initial = await start('version: 1\n', true)
+async function waitingLegacyRun(t: Trial) {
+  const initial = await start(t, 'version: 1\n', true)
   const [factory] = await initial.ok<Factory[]>('GET', '/factories')
   const route = `/factories/${factory?.id}/permissions`
   const task = await startTask(initial, [
@@ -171,55 +275,56 @@ async function waitingLegacyRun() {
     { endTurn: true },
   ])
   const run = await leadRun(initial, task)
-  await waitUntil(async () => (await initial.getRun(run.id)).run.state === 'waiting', 'waiting Run')
-  daemonChild?.kill('SIGKILL')
-  if (daemonChild) await once(daemonChild, 'exit')
-  daemonChild = undefined
-  await killRunHosts(home)
+  await wait(t, async () => (await initial.getRun(run.id)).run.state === 'waiting', 'waiting Run')
+  await killDaemonProcess(t)
+  await killRunHosts(t.home)
   const entry = nodeEntry(path.resolve('packages/daemon/test/fixtures/legacy-host.ts'), [
-    path.join(home, 'runs', run.id),
+    path.join(t.home, 'runs', run.id),
   ])
   spawn(entry.command, entry.args, {
     cwd: run.cwd,
-    env: { ...process.env, TED_HOME: home, TED_RUN: run.id, ELECTRON_RUN_AS_NODE: '1' },
+    env: { ...process.env, TED_HOME: t.home, TED_RUN: run.id, ELECTRON_RUN_AS_NODE: '1' },
     stdio: 'ignore',
     detached: true,
   })
-  await waitUntil(
-    async () => (await hostRecords(home, run.id)).some((r) => r.t === 'start' && r.v === 3),
+  await wait(
+    t,
+    async () => (await hostRecords(t.home, run.id)).some((r) => r.t === 'start' && r.v === 3),
     'legacy host',
   )
-  daemon = await startDaemon({
-    home,
-    version: '9.9.9',
-    claudeBin: stubClaudePath,
-    codexBin: stubCodexPath,
-  })
-  const raw = api(daemon.port, { appKey: daemon.appToken })
+  const reopenedDaemon = await startIn(t)
+  const raw = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
   const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
     const res = await raw.call(method, route, body)
     if (res.status >= 300) throw new Error(`${method} ${route}: ${JSON.stringify(res.body)}`)
     return res.body as T
   }
-  const client: Client = { ...raw, ok, fileToken: api(daemon.port, await tokenFor(home)) }
-  await waitUntil(
-    async () => (await client.getRun(run.id)).run.state === 'waiting',
-    'legacy waiting',
-  )
+  const client: Client = {
+    ...raw,
+    ok,
+    trial: t,
+    fileToken: api(reopenedDaemon.port, await tokenFor(t.home)),
+  }
+  await wait(t, async () => (await client.getRun(run.id)).run.state === 'waiting', 'legacy waiting')
   await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
   return { client, route, task, run }
 }
 
-async function cleanupRequests(done: () => boolean) {
-  await waitUntil(async () => {
-    await killRunHosts(home)
-    return done()
-  }, 'fixture requests settled')
+async function cleanupRequests(t: Trial, done: () => boolean) {
+  await wait(
+    t,
+    async () => {
+      await killRunHosts(t.home)
+      return done()
+    },
+    'fixture requests settled',
+  )
 }
 
-describe('permission requests from Claude Code', () => {
+describe('permission requests from Claude Code', { timeout: testMs }, () => {
   test('a prompt becomes a permission Comment in the thread and Inbox; only the app’s token answers it, and only with Approve or Deny; Approve and Deny reach the agent; a prompt with hidden characters is denied without asking; Subscription billing gets auto mode and no warning', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const task = await startTask(client, [
       bash('npm install --save yjs@13.6.27', 'Install the CRDT library'),
       bash('rm -rf ~/.ssh', 'Clean up keys'),
@@ -229,7 +334,8 @@ describe('permission requests from Claude Code', () => {
       { endTurn: true },
     ])
     const replyAt = (index: number) =>
-      waitUntil(
+      wait(
+        t,
         async () => (await said(client, run.id)).filter((t) => t.includes('behavior'))[index],
         `the agent to get answer ${index + 1}`,
       )
@@ -249,7 +355,8 @@ describe('permission requests from Claude Code', () => {
     expect(inbox.map((i) => i.request.id)).toContain(request.id)
 
     const run = await leadRun(client, task)
-    const { env } = await waitUntil(
+    const { env } = await wait(
+      t,
       () =>
         readFile(path.join(run.cwd, 'stub-record.json'), 'utf8')
           .then((s) => JSON.parse(s) as { env: Record<string, string> })
@@ -257,7 +364,8 @@ describe('permission requests from Claude Code', () => {
       'the stub to start',
     )
     expect(env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined()
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(run.id)).run.state === 'waiting' || undefined,
       'the Run to wait',
     )
@@ -271,8 +379,8 @@ describe('permission requests from Claude Code', () => {
     }
     expect(await stillOpen(request.id)).toBeUndefined()
 
-    const token = (await loadRunTokens(tedPaths(home).runTokenKey)).issue(run.id)
-    const asRun = api(daemon?.port ?? 0, token)
+    const token = (await loadRunTokens(tedPaths(t.home).runTokenKey)).issue(run.id)
+    const asRun = api(t.daemon?.port ?? 0, token)
     const fromRun = await asRun.call('POST', `/comments/${request.id}/answer`, {
       action: 'approve',
     })
@@ -338,10 +446,7 @@ describe('permission requests from Claude Code', () => {
     ])
 
     await client.ok('POST', `/comments/${fourth.id}/answer`, { action: 'approve' })
-    await waitUntil(
-      async () => (await client.getRun(run.id)).run.state === 'idle',
-      'the turn to end',
-    )
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'the turn to end')
     expect((await permissions(client, task)).map((c) => c.id)).toEqual([
       request.id,
       second.id,
@@ -354,9 +459,10 @@ describe('permission requests from Claude Code', () => {
   })
 })
 
-describe('answers and withdrawals', () => {
+describe('answers and withdrawals', { timeout: testMs }, () => {
   test('stopping the Run withdraws its open permission request', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const task = await startTask(client, [bash('rm -rf .cache', 'Clear the cache')])
     const request = await permissionOf(client, task)
     const run = await leadRun(client, task)
@@ -366,10 +472,14 @@ describe('answers and withdrawals', () => {
     }
     process.kill(pid, 'SIGTERM')
 
-    const withdrawn = await waitUntil(async () => {
-      const c = (await comments(client, task)).find((x) => x.id === request.id)
-      return c?.answer ? c : undefined
-    }, 'the request to be withdrawn')
+    const withdrawn = await wait(
+      t,
+      async () => {
+        const c = (await comments(client, task)).find((x) => x.id === request.id)
+        return c?.answer ? c : undefined
+      },
+      'the request to be withdrawn',
+    )
     expect(withdrawn.answer).toMatchObject({ kind: 'withdrawn', runStopped: true })
     const inbox = await client.ok<InboxItem[]>('GET', '/inbox')
     expect(inbox.map((i) => i.request.id)).not.toContain(request.id)
@@ -378,23 +488,32 @@ describe('answers and withdrawals', () => {
   })
 })
 
-describe('permission modes', () => {
+describe('permission modes', { timeout: testMs }, () => {
   test('when Claude’s auto mode isn’t available the Run is marked manual and the thread says so', async () => {
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ autoUnavailable: true }))
-    const client = await start()
+    const t = trial
+    await writeFile(
+      path.join(t.home, 'stub-claude.json'),
+      JSON.stringify({ autoUnavailable: true }),
+    )
+    const client = await start(t)
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
 
-    const marked = await waitUntil(async () => {
-      const r = (await client.getRun(run.id)).run
-      return r.manualPermissions ? r : undefined
-    }, 'the Run to be marked manual')
+    const marked = await wait(
+      t,
+      async () => {
+        const r = (await client.getRun(run.id)).run
+        return r.manualPermissions ? r : undefined
+      },
+      'the Run to be marked manual',
+    )
     expect(marked.permissions).toBe('auto')
     const lines = await client.ok<ThreadEvent[]>('GET', `/tasks/${task.id}/events`)
     expect(lines.map((l) => l.text)).toContain(
       'Claude Code’s auto mode isn’t available, so every permission prompt comes to you',
     )
-    const banner = await waitUntil(
+    const banner = await wait(
+      t,
       async () =>
         (await client.ok<Banner[]>('GET', '/banners')).find(
           (b) => b.problem === 'auto-mode-unavailable',
@@ -407,9 +526,10 @@ describe('permission modes', () => {
       text: 'Claude Code’s auto mode isn’t available · every permission prompt comes to the Inbox',
     })
 
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({}))
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({}))
     await startTask(client, [{ endTurn: true }])
-    await waitUntil(
+    await wait(
+      t,
       async () =>
         !(await client.ok<Banner[]>('GET', '/banners')).some(
           (b) => b.problem === 'auto-mode-unavailable',
@@ -419,15 +539,18 @@ describe('permission modes', () => {
   })
 
   test('under API key billing Claude Code scrubs credentials, which turns off auto mode; the warning says so', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     await client.ok('PATCH', '/settings', { billing: { claude: 'api-key', codex: 'subscription' } })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(run.id)).run.manualPermissions,
       'the Run to be marked manual',
     )
-    const banner = await waitUntil(
+    const banner = await wait(
+      t,
       async () =>
         (await client.ok<Banner[]>('GET', '/banners')).find(
           (b) => b.problem === 'auto-mode-unavailable',
@@ -440,7 +563,8 @@ describe('permission modes', () => {
   })
 
   test('local consent starts Claude Code with bypassPermissions even when the repo says Auto', async () => {
-    const client = await start('version: 1\npermissions: auto\n')
+    const t = trial
+    const client = await start(t, 'version: 1\npermissions: auto\n')
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     await client.ok('PUT', `/factories/${factory?.id}/permissions`, {
       mode: 'bypass',
@@ -449,7 +573,8 @@ describe('permission modes', () => {
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
     expect(run.permissions).toBe('bypass')
-    const { argv } = await waitUntil(
+    const { argv } = await wait(
+      t,
       () =>
         readFile(path.join(run.cwd, 'stub-record.json'), 'utf8')
           .then((s) => JSON.parse(s) as { argv: string[] })
@@ -460,11 +585,12 @@ describe('permission modes', () => {
   })
 })
 
-describe('permission requests from Codex', () => {
+describe('permission requests from Codex', { timeout: testMs }, () => {
   test('a Codex approval request becomes a permission Comment and Approve accepts it; Codex gets exactly the access the card showed; a file change shows the diff; a command shows where it runs; a legacy command shows quoted arguments; a request Ted can’t show is denied without asking; a directory that only looks like the worktree gets no repo label', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const diff = '@@ -1 +1 @@\n-old\n+new\n'
-    const outside = `${home}/worktrees/NB-1/widgets/../../../evil`
+    const outside = `${t.home}/worktrees/NB-1/widgets/../../../evil`
     const task = await startTask(
       client,
       [
@@ -496,10 +622,14 @@ describe('permission requests from Codex', () => {
     const nextReplies = async (count: number, marker: string) => {
       const from = heard
       heard += count
-      const texts = await waitUntil(async () => {
-        const all = await said(client, run.id)
-        return all.length >= heard ? all : undefined
-      }, `Codex to get ${count} more answers`)
+      const texts = await wait(
+        t,
+        async () => {
+          const all = await said(client, run.id)
+          return all.length >= heard ? all : undefined
+        },
+        `Codex to get ${count} more answers`,
+      )
       const fresh = texts.slice(from, heard)
       expect(fresh.every((t) => t.includes(marker))).toBe(true)
       return fresh.map((t) => JSON.parse(t))
@@ -570,13 +700,14 @@ describe('permission requests from Codex', () => {
   })
 })
 
-describe('who can answer, and what an answer covers', () => {
+describe('who can answer, and what an answer covers', { timeout: testMs }, () => {
   test('an answer meant for an agent that has since restarted never reaches the new one', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const task = await startTask(client, [bash('npm test', 'Run the tests'), { endTurn: true }])
     const first = await permissionOf(client, task)
     const run = await leadRun(client, task)
-    const runDir = path.join(home, 'runs', run.id)
+    const runDir = path.join(t.home, 'runs', run.id)
     const { hostPid } = JSON.parse(
       (await readFile(path.join(runDir, 'host.log'), 'utf8')).split('\n')[0] ?? '{}',
     ) as { hostPid: number }
@@ -588,7 +719,8 @@ describe('who can answer, and what an answer covers', () => {
     )
     process.kill(hostPid, 'SIGHUP')
 
-    const second = await waitUntil(
+    const second = await wait(
+      t,
       async () =>
         (await comments(client, task)).find((c) => c.kind === 'permission' && c.id !== first.id),
       'the restarted agent to ask again',
@@ -607,20 +739,26 @@ describe('who can answer, and what an answer covers', () => {
     await appendFile(path.join(runDir, 'input.jsonl'), `${forGeneration(1, stale)}\n`)
     await client.ok('POST', `/comments/${second.id}/answer`, { action: 'deny' })
 
-    const reply = await waitUntil(async () => {
-      const texts = await said(client, run.id)
-      return texts.find((t) => t.includes('behavior'))
-    }, 'the agent to get an answer')
+    const reply = await wait(
+      t,
+      async () => {
+        const texts = await said(client, run.id)
+        return texts.find((t) => t.includes('behavior'))
+      },
+      'the agent to get an answer',
+    )
     expect(JSON.parse(reply)).toMatchObject({ behavior: 'deny' })
   })
 
   test('a request and the Run’s exit in one batch leave the request withdrawn, not open', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const task = await startTask(client, [
       { ...bash('make deploy', 'Deploy'), noWait: true },
       { exit: 0 },
     ])
-    const request = await waitUntil(
+    const request = await wait(
+      t,
       async () => (await comments(client, task)).find((c) => c.kind === 'permission' && c.answer),
       'the request to be withdrawn',
     )
@@ -629,21 +767,27 @@ describe('who can answer, and what an answer covers', () => {
   })
 
   test('Stop Task withdraws the Task Lead’s open permission request', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const task = await startTask(client, [bash('npm publish', 'Publish the package')])
     const request = await permissionOf(client, task)
     await client.ok('POST', `/tasks/${task.id}/stop`)
-    const withdrawn = await waitUntil(async () => {
-      const c = (await comments(client, task)).find((x) => x.id === request.id)
-      return c?.answer ? c : undefined
-    }, 'the request to be withdrawn')
+    const withdrawn = await wait(
+      t,
+      async () => {
+        const c = (await comments(client, task)).find((x) => x.id === request.id)
+        return c?.answer ? c : undefined
+      },
+      'the request to be withdrawn',
+    )
     expect(withdrawn.answer).toMatchObject({ kind: 'withdrawn', runStopped: true })
   })
 })
 
-describe('local Factory permission consent', () => {
+describe('local Factory permission consent', { timeout: testMs }, () => {
   test('a committed Bypass request stays in Auto and raises a banner; only confirmed app requests enable it', async () => {
-    const client = await start('version: 1\npermissions: bypass\n')
+    const t = trial
+    const client = await start(t, 'version: 1\npermissions: bypass\n')
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
     expect(run.permissions).toBe('auto')
@@ -653,8 +797,8 @@ describe('local Factory permission consent', () => {
       expect.objectContaining({ problem: 'repo-requests-bypass', factoryId: task.factoryId }),
     )
     const asRun = api(
-      daemon?.port ?? 0,
-      (await loadRunTokens(tedPaths(home).runTokenKey)).issue(run.id),
+      t.daemon?.port ?? 0,
+      (await loadRunTokens(tedPaths(t.home).runTokenKey)).issue(run.id),
     )
     const subAgent = async (expected: 'auto' | 'bypass') => {
       const response = await asRun.call('POST', `/tasks/${task.id}/sub-agents`, {
@@ -663,10 +807,14 @@ describe('local Factory permission consent', () => {
       })
       expect(response.status).toBe(201)
       const child = response.body as SubAgent
-      const started = await waitUntil(async () => {
-        const found = await client.call('GET', `/runs/${child.id}`)
-        return found.status === 200 ? (found.body as { run: Run }).run : undefined
-      }, 'the sub-agent to start')
+      const started = await wait(
+        t,
+        async () => {
+          const found = await client.call('GET', `/runs/${child.id}`)
+          return found.status === 200 ? (found.body as { run: Run }).run : undefined
+        },
+        'the sub-agent to start',
+      )
       expect(started.permissions).toBe(expected)
     }
     await subAgent('auto')
@@ -714,7 +862,8 @@ describe('local Factory permission consent', () => {
       await startTask(client, [{ endTurn: true }], { agent: 'codex' }),
     )
     expect(next.permissions).toBe('bypass')
-    const record = await waitUntil(
+    const record = await wait(
+      t,
       () =>
         readFile(path.join(next.cwd, 'stub-record.json'), 'utf8')
           .then((s) => (s.includes('danger-full-access') ? s : undefined))
@@ -729,17 +878,19 @@ describe('local Factory permission consent', () => {
   })
 
   test('revoking consent takes effect on restart and on recovery after an unprepared host restart', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
     await client.ok('PUT', route, { mode: 'auto' })
     await client.ok('POST', `/runs/${run.id}/restart`)
-    await waitUntil(
-      async () => (await hostRecords(home, run.id)).filter((r) => r.t === 'start').length >= 2,
+    await wait(
+      t,
+      async () => (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').length >= 2,
       'restart',
     )
     expect((await client.getRun(run.id)).run.permissions).toBe('auto')
@@ -747,43 +898,49 @@ describe('local Factory permission consent', () => {
       argv: string[]
     }
     expect(record.argv[record.argv.indexOf('--permission-mode') + 1]).toBe('auto')
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(run.id)).run.state === 'idle',
       'idle after restart',
     )
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const recoveringTask = await startTask(client, [{ endTurn: true }])
     const recovering = await leadRun(client, recoveringTask)
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(recovering.id)).run.state === 'idle',
       'second idle Run',
     )
     await client.ok('PUT', route, { mode: 'auto' })
-    const starts = (await hostRecords(home, recovering.id)).filter((r) => r.t === 'start')
+    const starts = (await hostRecords(t.home, recovering.id)).filter((r) => r.t === 'start')
     process.kill(Number(starts.at(-1)?.hostPid), 'SIGHUP')
-    await waitUntil(
+    await wait(
+      t,
       async () =>
-        (await hostRecords(home, recovering.id)).filter((r) => r.t === 'start').length >= 2,
+        (await hostRecords(t.home, recovering.id)).filter((r) => r.t === 'start').length >= 2,
       'daemon recovery',
     )
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(recovering.id)).run.permissions === 'auto',
       'recovered process mode recorded',
     )
   })
 
   test('a permission save waits for a pending agent handoff before it takes effect', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
-    const gate = path.join(scratch, 'shutdown')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    const gate = path.join(t.scratch, 'shutdown')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     const restarting = client.ok('POST', `/runs/${run.id}/restart`)
-    await waitUntil(
+    await wait(
+      t,
       () =>
         readFile(`${gate}.waiting`)
           .then(() => true)
@@ -801,16 +958,22 @@ describe('local Factory permission consent', () => {
       await writeFile(gate, '')
       await Promise.all([restarting, saving])
     }
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'restarted Run')
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'restarted Run')
     await client.ok('POST', `/runs/${run.id}/restart`)
-    const started = (await hostRecords(home, run.id)).filter((r) => r.t === 'start').at(-1)
-    const record = await waitUntil(async () => {
-      const latest = JSON.parse(await readFile(path.join(run.cwd, 'stub-record.json'), 'utf8')) as {
-        pid: number
-        argv: string[]
-      }
-      return latest.pid === started?.agentPid ? latest : undefined
-    }, 'restarted agent arguments')
+    const started = (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').at(-1)
+    const record = await wait(
+      t,
+      async () => {
+        const latest = JSON.parse(
+          await readFile(path.join(run.cwd, 'stub-record.json'), 'utf8'),
+        ) as {
+          pid: number
+          argv: string[]
+        }
+        return latest.pid === started?.agentPid ? latest : undefined
+      },
+      'restarted agent arguments',
+    )
     expect(record.argv[record.argv.indexOf('--permission-mode') + 1]).toBe('auto')
     expect((await client.getRun(run.id)).run.permissions).toBe('auto')
   })
@@ -818,7 +981,8 @@ describe('local Factory permission consent', () => {
   test.each(['auto', 'bypass'] as const)(
     'a waiting legacy %s host restarts with current consent and recorded mode',
     async (previous) => {
-      const client = await start('version: 1\n', true)
+      const t = trial
+      const client = await start(t, 'version: 1\n', true)
       const [factory] = await client.ok<Factory[]>('GET', '/factories')
       const route = `/factories/${factory?.id}/permissions`
       if (previous === 'bypass')
@@ -828,36 +992,32 @@ describe('local Factory permission consent', () => {
         { endTurn: true },
       ])
       const run = await leadRun(client, task)
-      await waitUntil(
+      await wait(
+        t,
         async () => (await client.getRun(run.id)).run.state === 'waiting',
         'waiting Run',
       )
-      daemonChild?.kill('SIGKILL')
-      if (daemonChild) await once(daemonChild, 'exit')
-      daemonChild = undefined
-      await killRunHosts(home)
+      await killDaemonProcess(t)
+      await killRunHosts(t.home)
       const entry = nodeEntry(path.resolve('packages/daemon/test/fixtures/legacy-host.ts'), [
-        path.join(home, 'runs', run.id),
+        path.join(t.home, 'runs', run.id),
       ])
       const legacy = spawn(entry.command, entry.args, {
         cwd: run.cwd,
-        env: { ...process.env, TED_HOME: home, TED_RUN: run.id, ELECTRON_RUN_AS_NODE: '1' },
+        env: { ...process.env, TED_HOME: t.home, TED_RUN: run.id, ELECTRON_RUN_AS_NODE: '1' },
         stdio: 'ignore',
         detached: true,
       })
       try {
-        await waitUntil(
-          async () => (await hostRecords(home, run.id)).some((r) => r.t === 'start' && r.v === 3),
+        await wait(
+          t,
+          async () => (await hostRecords(t.home, run.id)).some((r) => r.t === 'start' && r.v === 3),
           'legacy host started',
         )
-        daemon = await startDaemon({
-          home,
-          version: '9.9.9',
-          claudeBin: stubClaudePath,
-          codexBin: stubCodexPath,
-        })
-        const reopened = api(daemon.port, { appKey: daemon.appToken })
-        await waitUntil(
+        const reopenedDaemon = await startIn(t)
+        const reopened = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
+        await wait(
+          t,
           async () => (await reopened.getRun(run.id)).run.state === 'waiting',
           'legacy host waiting',
         )
@@ -865,15 +1025,16 @@ describe('local Factory permission consent', () => {
         expect(
           (await reopened.call('PUT', route, { mode: next, confirmBypass: true })).status,
         ).toBe(200)
-        const gate = path.join(scratch, 'resumed-legacy')
+        const gate = path.join(t.scratch, 'resumed-legacy')
         await writeFile(
-          path.join(home, 'stub-claude.json'),
+          path.join(t.home, 'stub-claude.json'),
           JSON.stringify({ resumeWaitsFor: gate }),
         )
         try {
           expect((await reopened.call('POST', `/runs/${run.id}/restart`)).status).toBe(200)
           expect((await reopened.getRun(run.id)).run.permissions).toBe(next)
-          const record = await waitUntil(
+          const record = await wait(
+            t,
             () =>
               readFile(path.join(run.cwd, 'stub-record.json'), 'utf8').then((s) => {
                 const r = JSON.parse(s) as { argv: string[] }
@@ -884,7 +1045,7 @@ describe('local Factory permission consent', () => {
           expect(record.argv[record.argv.indexOf('--permission-mode') + 1]).toBe(
             next === 'bypass' ? 'bypassPermissions' : 'auto',
           )
-          const last = (await hostRecords(home, run.id)).filter((r) => r.t === 'start').at(-1)
+          const last = (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').at(-1)
           expect(last).toMatchObject({ v: hostProtocol, permissions: next })
           expect(last?.hostPid).not.toBe(legacy.pid)
         } finally {
@@ -899,10 +1060,11 @@ describe('local Factory permission consent', () => {
   test.each(['legacy', 'current'] as const)(
     'Stop cancels a %s restart during delayed shutdown',
     async (kind) => {
+      const t = trial
       let setup: { client: Client; task: Task; run: Run }
-      if (kind === 'legacy') setup = await waitingLegacyRun()
+      if (kind === 'legacy') setup = await waitingLegacyRun(t)
       else {
-        const client = await start()
+        const client = await start(t)
         const [factory] = await client.ok<Factory[]>('GET', '/factories')
         await client.ok('PUT', `/factories/${factory?.id}/permissions`, {
           mode: 'bypass',
@@ -910,38 +1072,55 @@ describe('local Factory permission consent', () => {
         })
         const task = await startTask(client, [{ endTurn: true }])
         const run = await leadRun(client, task)
-        await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+        await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
         setup = { client, task, run }
       }
       const { client, task, run } = setup
-      const before = (await hostRecords(home, run.id)).filter((r) => r.t === 'start')
-      const gate = path.join(scratch, 'stop-during-shutdown')
-      await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+      const before = (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')
+      const gate = path.join(t.scratch, 'stop-during-shutdown')
+      await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
       let restarted = false
       const restarting = client.call('POST', `/runs/${run.id}/restart`).finally(() => {
         restarted = true
       })
-      await waitUntil(() => stat(`${gate}.waiting`).catch(() => undefined), 'shutdown started')
+      await wait(t, () => stat(`${gate}.waiting`).catch(() => undefined), 'shutdown started')
       const mtime = (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs
       let stopped = false
       const stopping = client.call('POST', `/tasks/${task.id}/stop`).finally(() => {
         stopped = true
       })
+      const oldAgent = Number(before.at(-1)?.agentPid)
+      const running = (pid: number) => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
       try {
-        await waitUntil(
-          async () => (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs > mtime,
+        // Stop's SIGTERM races the canceled restart, which kills the old host group itself,
+        // so the old agent either hears Stop or is already gone.
+        await wait(
+          t,
+          async () =>
+            !running(oldAgent) || (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs > mtime,
           'Stop reached old agent',
         )
-        if (kind === 'current') process.kill(Number(before.at(-1)?.hostPid), 'SIGHUP')
+        if (kind === 'current') {
+          try {
+            process.kill(Number(before.at(-1)?.hostPid), 'SIGHUP')
+          } catch {}
+        }
         await writeFile(gate, '')
-        await waitUntil(() => stopped && restarted, 'Stop and restart settled', 3_000)
+        await wait(t, () => stopped && restarted, 'Stop and restart settled')
         expect((await stopping).status).toBe(200)
         expect((await restarting).status).toBe(409)
         expect((await client.getRun(run.id)).run).toMatchObject({
           state: 'finished',
           ended: { how: 'stopped' },
         })
-        expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start')).toHaveLength(
+        expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')).toHaveLength(
           before.length,
         )
         for (const start of before) {
@@ -950,27 +1129,25 @@ describe('local Factory permission consent', () => {
         }
       } finally {
         await writeFile(gate, '')
-        await cleanupRequests(() => stopped && restarted)
+        await cleanupRequests(t, () => stopped && restarted)
       }
     },
   )
 
   test('Stop keeps consent protected while its host lookup is delayed', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     const task = await startTask(client, [bash('echo waiting', 'Wait'), { endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(
-      async () => (await client.getRun(run.id)).run.state === 'waiting',
-      'waiting Run',
-    )
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'waiting', 'waiting Run')
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
-    const gate = path.join(scratch, 'stop-consent')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    const gate = path.join(t.scratch, 'stop-consent')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     const restarting = client.call('POST', `/runs/${run.id}/restart`)
-    await waitUntil(() => stat(`${gate}.waiting`).catch(() => undefined), 'restart shutdown')
-    const pidFile = path.join(home, 'runs', run.id, 'host.pid')
+    await wait(t, () => stat(`${gate}.waiting`).catch(() => undefined), 'restart shutdown')
+    const pidFile = path.join(t.home, 'runs', run.id, 'host.pid')
     const pid = await readFile(pidFile)
     await rename(pidFile, `${pidFile}.saved`)
     execFileSync('mkfifo', [pidFile])
@@ -979,12 +1156,14 @@ describe('local Factory permission consent', () => {
     try {
       expect((await restarting).status).toBe(409)
       expect((await client.call('PUT', route, { mode: 'auto' })).status).toBe(200)
-      const starts = (await hostRecords(home, run.id)).filter((r) => r.t === 'start').length
+      const starts = (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').length
       await writeFile(gate, '')
       await new Promise((resolve) => setTimeout(resolve, 500))
-      expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start')).toHaveLength(starts)
+      expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')).toHaveLength(
+        starts,
+      )
       expect(starts).toBe(1)
-      const original = (await hostRecords(home, run.id)).find((r) => r.t === 'start')
+      const original = (await hostRecords(t.home, run.id)).find((r) => r.t === 'start')
       expect(() => process.kill(Number(original?.agentPid), 0)).toThrow()
     } finally {
       await writer.writeFile(pid)
@@ -1001,7 +1180,8 @@ describe('local Factory permission consent', () => {
   })
 
   test('Stop cancels automatic host replacement during delayed shutdown', async () => {
-    const initial = await start('version: 1\n', true)
+    const t = trial
+    const initial = await start(t, 'version: 1\n', true)
     const [factory] = await initial.ok<Factory[]>('GET', '/factories')
     await initial.ok('PUT', `/factories/${factory?.id}/permissions`, {
       mode: 'bypass',
@@ -1009,67 +1189,63 @@ describe('local Factory permission consent', () => {
     })
     const task = await startTask(initial, [{ endTurn: true }])
     const run = await leadRun(initial, task)
-    await waitUntil(async () => (await initial.getRun(run.id)).run.state === 'idle', 'idle Run')
-    const gate = path.join(scratch, 'automatic-stop')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
-    daemonChild?.kill('SIGKILL')
-    if (daemonChild) await once(daemonChild, 'exit')
-    daemonChild = undefined
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      codexBin: stubCodexPath,
-      oldestHost: hostProtocol + 1,
-    })
-    const client = api(daemon.port, { appKey: daemon.appToken })
-    await waitUntil(() => stat(`${gate}.waiting`).catch(() => undefined), 'automatic shutdown')
+    await wait(t, async () => (await initial.getRun(run.id)).run.state === 'idle', 'idle Run')
+    const gate = path.join(t.scratch, 'automatic-stop')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    await killDaemonProcess(t)
+    const reopenedDaemon = await startIn(t, { oldestHost: hostProtocol + 1 })
+    const client = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
+    await wait(t, () => stat(`${gate}.waiting`).catch(() => undefined), 'automatic shutdown')
     const mtime = (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs
     let stopped = false
     const stopping = client.call('POST', `/tasks/${task.id}/stop`).finally(() => {
       stopped = true
     })
     try {
-      await waitUntil(
+      await wait(
+        t,
         async () => (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs > mtime,
         'Stop reached automatic replacement',
       )
       await writeFile(gate, '')
-      await waitUntil(() => stopped, 'Stop settled', 3_000)
+      await wait(t, () => stopped, 'Stop settled')
       expect((await stopping).status).toBe(200)
       expect((await client.getRun(run.id)).run).toMatchObject({
         state: 'finished',
         ended: { how: 'stopped' },
       })
-      expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start')).toHaveLength(1)
+      expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')).toHaveLength(1)
     } finally {
       await writeFile(gate, '')
-      await cleanupRequests(() => stopped)
+      await cleanupRequests(t, () => stopped)
     }
   })
 
   test('Stop cancels a replacement queued behind another Run’s permission lease', async () => {
-    const { client, route, task, run } = await waitingLegacyRun()
+    const t = trial
+    const { client, route, task, run } = await waitingLegacyRun(t)
     const holderTask = await startTask(client, [{ endTurn: true }])
     const holder = await leadRun(client, holderTask)
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(holder.id)).run.state === 'idle',
       'lease holder idle',
     )
-    const gate = path.join(scratch, 'held-lease')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    const gate = path.join(t.scratch, 'held-lease')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     let holderDone = false
     const holding = client.call('POST', `/runs/${holder.id}/restart`).finally(() => {
       holderDone = true
     })
-    await waitUntil(() => stat(`${gate}.waiting`).catch(() => undefined), 'lease held')
-    await writeFile(path.join(home, 'stub-claude.json'), '{}')
+    await wait(t, () => stat(`${gate}.waiting`).catch(() => undefined), 'lease held')
+    await writeFile(path.join(t.home, 'stub-claude.json'), '{}')
     let restarted = false
     const restarting = client.call('POST', `/runs/${run.id}/restart`).finally(() => {
       restarted = true
     })
-    await waitUntil(
-      async () => (await hostRecords(home, run.id)).some((r) => r.t === 'exit'),
+    await wait(
+      t,
+      async () => (await hostRecords(t.home, run.id)).some((r) => r.t === 'exit'),
       'old host exited',
     )
     let stopped = false
@@ -1077,27 +1253,28 @@ describe('local Factory permission consent', () => {
       stopped = true
     })
     try {
-      await waitUntil(() => stopped && restarted, 'canceled requests settled without lease', 3_000)
+      await wait(t, () => stopped && restarted, 'canceled requests settled without lease')
       expect(holderDone).toBe(false)
       expect((await stopping).status).toBe(200)
       expect((await restarting).status).toBe(409)
       await writeFile(gate, '')
       await holding
       await client.ok('PUT', route, { mode: 'auto' })
-      expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start')).toHaveLength(2)
+      expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')).toHaveLength(2)
       expect((await client.getRun(run.id)).run).toMatchObject({
         state: 'finished',
         ended: { how: 'stopped' },
       })
     } finally {
       await writeFile(gate, '')
-      await cleanupRequests(() => stopped && restarted && holderDone)
+      await cleanupRequests(t, () => stopped && restarted && holderDone)
     }
   })
 
   test('Stop cancels replacement preparation and prevents a later launch after I/O completes', async () => {
-    const { client, route, task, run } = await waitingLegacyRun()
-    const env = path.join(home, 'runs', run.id, 'env.json')
+    const t = trial
+    const { client, route, task, run } = await waitingLegacyRun(t)
+    const env = path.join(t.home, 'runs', run.id, 'env.json')
     const content = await readFile(env)
     await rename(env, `${env}.saved`)
     execFileSync('mkfifo', [env])
@@ -1111,11 +1288,7 @@ describe('local Factory permission consent', () => {
       stopped = true
     })
     try {
-      await waitUntil(
-        () => stopped && restarted,
-        'canceled requests settled during preparation',
-        3_000,
-      )
+      await wait(t, () => stopped && restarted, 'canceled requests settled during preparation')
       expect((await stopping).status).toBe(200)
       expect((await restarting).status).toBe(409)
     } finally {
@@ -1123,10 +1296,10 @@ describe('local Factory permission consent', () => {
       await writer.close()
       await rm(env)
       await rename(`${env}.saved`, env)
-      await cleanupRequests(() => stopped && restarted)
+      await cleanupRequests(t, () => stopped && restarted)
     }
     await client.ok('PUT', route, { mode: 'auto' })
-    expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start')).toHaveLength(2)
+    expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')).toHaveLength(2)
     expect((await client.getRun(run.id)).run).toMatchObject({
       state: 'finished',
       ended: { how: 'stopped' },
@@ -1134,15 +1307,16 @@ describe('local Factory permission consent', () => {
   })
 
   test('failed restart preparation preserves the running agent’s recorded permissions', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
     const original = await readFile(path.join(run.cwd, 'stub-record.json'), 'utf8')
-    const settings = path.join(home, 'runs', run.id, 'settings.json')
+    const settings = path.join(t.home, 'runs', run.id, 'settings.json')
     await rename(settings, `${settings}.saved`)
     await mkdir(settings)
     try {
@@ -1159,11 +1333,12 @@ describe('local Factory permission consent', () => {
       await rm(settings, { recursive: true })
       await rename(`${settings}.saved`, settings)
     }
-    const gate = path.join(scratch, 'accounting-shutdown')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    const gate = path.join(t.scratch, 'accounting-shutdown')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     const restarting = client.ok('POST', `/runs/${run.id}/restart`)
     try {
-      await waitUntil(
+      await wait(
+        t,
         () =>
           readFile(`${gate}.waiting`)
             .then(() => true)
@@ -1176,24 +1351,25 @@ describe('local Factory permission consent', () => {
       await restarting
     }
     expect((await client.getRun(run.id)).run.permissions).toBe('auto')
-    expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start').at(-1)).toMatchObject({
-      permissions: 'auto',
-    })
+    expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').at(-1)).toMatchObject(
+      {
+        permissions: 'auto',
+      },
+    )
   })
 
   test('recovery reconciles permission mode from a process started while the daemon was down', async () => {
-    const client = await start('version: 1\n', true)
+    const t = trial
+    const client = await start(t, 'version: 1\n', true)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
     await client.ok('PUT', route, { mode: 'auto' })
-    daemonChild?.kill('SIGKILL')
-    if (daemonChild) await once(daemonChild, 'exit')
-    daemonChild = undefined
-    const file = path.join(home, 'runs', run.id, 'launch.json')
+    await killDaemonProcess(t)
+    const file = path.join(t.home, 'runs', run.id, 'launch.json')
     const launch = JSON.parse(await readFile(file, 'utf8')) as { args: string[] }
     await writeFile(
       file,
@@ -1204,20 +1380,17 @@ describe('local Factory permission consent', () => {
         launchId: 'prepared-auto-before-daemon-crash',
       }),
     )
-    const starts = (await hostRecords(home, run.id)).filter((r) => r.t === 'start')
+    const starts = (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')
     process.kill(Number(starts.at(-1)?.hostPid), 'SIGHUP')
-    await waitUntil(
-      async () => (await hostRecords(home, run.id)).filter((r) => r.t === 'start').length === 2,
+    await wait(
+      t,
+      async () => (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').length === 2,
       'process started while daemon was down',
     )
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      codexBin: stubCodexPath,
-    })
-    const reopened = api(daemon.port, { appKey: daemon.appToken })
-    await waitUntil(
+    const reopenedDaemon = await startIn(t)
+    const reopened = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
+    await wait(
+      t,
       async () => (await reopened.getRun(run.id)).run.permissions === 'auto',
       'actual mode recovered',
     )
@@ -1228,13 +1401,14 @@ describe('local Factory permission consent', () => {
   })
 
   test('a timed-out restart kills the old Bypass agent before releasing consent', async () => {
-    const client = await start(undefined, false, { stopGraceMs: 4_000 })
+    const t = trial
+    const client = await start(t, undefined, false, { stopGraceMs: 4_000 })
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
     const original = JSON.parse(await readFile(path.join(run.cwd, 'stub-record.json'), 'utf8')) as {
       pid: number
       argv: string[]
@@ -1248,11 +1422,12 @@ describe('local Factory permission consent', () => {
         return false
       }
     }
-    const gate = path.join(scratch, 'timeout-shutdown')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    const gate = path.join(t.scratch, 'timeout-shutdown')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     const restarting = client.call('POST', `/runs/${run.id}/restart`)
     try {
-      await waitUntil(
+      await wait(
+        t,
         () =>
           readFile(`${gate}.waiting`)
             .then(() => true)
@@ -1261,7 +1436,7 @@ describe('local Factory permission consent', () => {
       )
       await client.ok('PUT', route, { mode: 'auto' })
       expect((await restarting).status).toBeGreaterThanOrEqual(400)
-      await waitUntil(() => !alive(), 'old agent terminated after restart timeout', 2_000)
+      await wait(t, () => !alive(), 'old agent terminated after restart timeout')
       await client.ok('POST', `/tasks/${task.id}/stop`)
       expect(alive()).toBe(false)
     } finally {
@@ -1271,27 +1446,21 @@ describe('local Factory permission consent', () => {
   })
 
   test('old-host replacement reads consent after a delayed shutdown', async () => {
-    const client = await start('version: 1\n', true)
+    const t = trial
+    const client = await start(t, 'version: 1\n', true)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
-    const gate = path.join(scratch, 'old-host-shutdown')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
-    daemonChild?.kill('SIGKILL')
-    if (daemonChild) await once(daemonChild, 'exit')
-    daemonChild = undefined
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      codexBin: stubCodexPath,
-      oldestHost: hostProtocol + 1,
-    })
-    const reopened = api(daemon.port, { appKey: daemon.appToken })
-    await waitUntil(
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    const gate = path.join(t.scratch, 'old-host-shutdown')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    await killDaemonProcess(t)
+    const reopenedDaemon = await startIn(t, { oldestHost: hostProtocol + 1 })
+    const reopened = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
+    await wait(
+      t,
       () =>
         readFile(`${gate}.waiting`)
           .then(() => true)
@@ -1300,11 +1469,13 @@ describe('local Factory permission consent', () => {
     )
     expect((await reopened.call('PUT', route, { mode: 'auto' })).status).toBe(200)
     await writeFile(gate, '')
-    await waitUntil(
-      async () => (await hostRecords(home, run.id)).filter((r) => r.t === 'start').length >= 2,
+    await wait(
+      t,
+      async () => (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').length >= 2,
       'replacement',
     )
-    const record = await waitUntil(
+    const record = await wait(
+      t,
       () =>
         readFile(path.join(run.cwd, 'stub-record.json'), 'utf8').then((s) => {
           const record = JSON.parse(s) as { argv: string[] }
@@ -1313,48 +1484,46 @@ describe('local Factory permission consent', () => {
       'replacement arguments',
     )
     expect(record.argv[record.argv.indexOf('--permission-mode') + 1]).toBe('auto')
-    await waitUntil(
+    await wait(
+      t,
       async () => (await reopened.getRun(run.id)).run.permissions === 'auto',
       'replacement process mode recorded',
     )
   })
 
   test('a daemon restart invalidates a pending Bypass launch before revocation is saved', async () => {
-    const client = await start('version: 1\n', true)
+    const t = trial
+    const client = await start(t, 'version: 1\n', true)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const route = `/factories/${factory?.id}/permissions`
     await client.ok('PUT', route, { mode: 'bypass', confirmBypass: true })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
-    const gate = path.join(scratch, 'crash-shutdown')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    const gate = path.join(t.scratch, 'crash-shutdown')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     const restarting = client.call('POST', `/runs/${run.id}/restart`).catch(() => undefined)
-    await waitUntil(
+    await wait(
+      t,
       () =>
         readFile(`${gate}.waiting`)
           .then(() => true)
           .catch(() => false),
       'shutdown gate',
     )
-    daemonChild?.kill('SIGKILL')
-    if (daemonChild) await once(daemonChild, 'exit')
-    daemonChild = undefined
+    await killDaemonProcess(t)
     await restarting
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      codexBin: stubCodexPath,
-    })
-    const reopened = api(daemon.port, { appKey: daemon.appToken })
+    const reopenedDaemon = await startIn(t)
+    const reopened = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
     expect((await reopened.call('PUT', route, { mode: 'auto' })).status).toBe(200)
     await writeFile(gate, '')
-    await waitUntil(
-      async () => (await hostRecords(home, run.id)).filter((r) => r.t === 'start').length >= 2,
+    await wait(
+      t,
+      async () => (await hostRecords(t.home, run.id)).filter((r) => r.t === 'start').length >= 2,
       'recovery',
     )
-    const starts = await waitUntil(
+    const starts = await wait(
+      t,
       () =>
         readFile(path.join(run.cwd, 'stub-starts.jsonl'), 'utf8').then((s) => {
           const records = s
@@ -1367,14 +1536,16 @@ describe('local Factory permission consent', () => {
     )
     for (const record of starts.slice(1))
       expect(record.argv[record.argv.indexOf('--permission-mode') + 1]).toBe('auto')
-    await waitUntil(
+    await wait(
+      t,
       async () => (await reopened.getRun(run.id)).run.permissions === 'auto',
       'replacement process mode recorded',
     )
   })
 
   test('daemon close invalidates pending launches without killing existing agents', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     await client.ok('PUT', `/factories/${factory?.id}/permissions`, {
       mode: 'bypass',
@@ -1382,29 +1553,30 @@ describe('local Factory permission consent', () => {
     })
     const task = await startTask(client, [{ endTurn: true }])
     const run = await leadRun(client, task)
-    await waitUntil(async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
+    await wait(t, async () => (await client.getRun(run.id)).run.state === 'idle', 'idle Run')
     const otherTask = await startTask(client, [{ endTurn: true }])
     const other = await leadRun(client, otherTask)
-    await waitUntil(
+    await wait(
+      t,
       async () => (await client.getRun(other.id)).run.state === 'idle',
       'other idle Run',
     )
-    const otherStart = (await hostRecords(home, other.id)).filter((r) => r.t === 'start').at(-1)
-    const gate = path.join(scratch, 'close-shutdown')
-    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
+    const otherStart = (await hostRecords(t.home, other.id)).filter((r) => r.t === 'start').at(-1)
+    const gate = path.join(t.scratch, 'close-shutdown')
+    await writeFile(path.join(t.home, 'stub-claude.json'), JSON.stringify({ stopWaitsFor: gate }))
     const restarting = client.call('POST', `/runs/${run.id}/restart`).catch(() => undefined)
-    await waitUntil(() => stat(`${gate}.waiting`).catch(() => undefined), 'restart shutdown')
+    await wait(t, () => stat(`${gate}.waiting`).catch(() => undefined), 'restart shutdown')
     try {
-      await daemon?.stop()
-      daemon = undefined
+      await stopIn(t)
       await restarting
       expect(() => process.kill(Number(otherStart?.agentPid), 0)).not.toThrow()
       await writeFile(gate, '')
-      await waitUntil(
-        () => !isLockHeld(path.join(home, 'runs', run.id, 'host.lock')),
+      await wait(
+        t,
+        () => !isLockHeld(path.join(t.home, 'runs', run.id, 'host.lock')),
         'pending host exited',
       )
-      expect((await hostRecords(home, run.id)).filter((r) => r.t === 'start')).toHaveLength(1)
+      expect((await hostRecords(t.home, run.id)).filter((r) => r.t === 'start')).toHaveLength(1)
       expect(() => process.kill(Number(otherStart?.agentPid), 0)).not.toThrow()
     } finally {
       await writeFile(gate, '')
@@ -1412,18 +1584,14 @@ describe('local Factory permission consent', () => {
   })
 
   test('local consent persists on daemon restart and is removed with the Factory', async () => {
-    const client = await start()
+    const t = trial
+    const client = await start(t)
     const [factory] = await client.ok<Factory[]>('GET', '/factories')
     const id = factory?.id ?? ''
     await client.ok('PUT', `/factories/${id}/permissions`, { mode: 'bypass', confirmBypass: true })
-    await daemon?.stop()
-    daemon = await startDaemon({
-      home,
-      version: '9.9.9',
-      claudeBin: stubClaudePath,
-      codexBin: stubCodexPath,
-    })
-    const reopened = api(daemon.port, { appKey: daemon.appToken })
+    await stopIn(t)
+    const reopenedDaemon = await startIn(t)
+    const reopened = api(reopenedDaemon.port, { appKey: reopenedDaemon.appToken })
     expect((await reopened.call('GET', `/factories/${id}/settings`)).body).toMatchObject({
       permissions: 'bypass',
     })
