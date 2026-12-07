@@ -34,7 +34,7 @@ import {
   stageWith,
   validates,
 } from '@ted/protocol/stage'
-import { keepMoveChoice, moveChoice, type TaskMoved } from '@ted/protocol/task-move'
+import { keepMoveChoice, moveChoice, movePlanKey } from '@ted/protocol/task-move'
 import type { Simulators } from '../apps/simulators.ts'
 import { RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
@@ -45,6 +45,7 @@ import { backStageMessage, nextStageMessage, stageTitle } from '../workflow/work
 import type { WorkflowResolution } from '../workflow/workflows.ts'
 import { answerMessage } from './answer-message.ts'
 import { entersMerge } from './cleanup.ts'
+import type { FactoryMove } from './factory-move.ts'
 import { type createFailureCases, failureText } from './failure-cases.ts'
 import type { IdleNudge } from './idle-nudge.ts'
 import { leadPending, mergeAnywayChoice, noCiAgainRepo, sendToLeadChoice } from './merge-watcher.ts'
@@ -136,12 +137,7 @@ export interface RequestAnswerPort {
   beforeArchive?(task: StoredTask): void
   archiveNow(task: StoredTask, close: boolean): Task
   archiveAsked(task: StoredTask, options: ArchiveTaskRequest): () => Task
-  movePlanKey(
-    taskId: string,
-    factoryId: string,
-    requestId: string,
-  ): Promise<{ key: string; refusal?: string }>
-  moveTask(taskId: string, factoryId: string, planKey: string): Promise<TaskMoved>
+  factoryMove: Pick<FactoryMove, 'movePlan' | 'moveToFactory'>
   tellChat(chatId: string, text: string): Promise<void>
   wake(): void
   idleNudge: Pick<IdleNudge, 'answer'>
@@ -228,8 +224,7 @@ export function createRequestAnswers(
     settleDependents,
     archiveNow,
     archiveAsked,
-    movePlanKey,
-    moveTask,
+    factoryMove,
     tellChat,
     wake,
     idleNudge,
@@ -804,9 +799,9 @@ export function createRequestAnswers(
     }
     const chosen = request.move
     if (!chosen) throw new RequestError(400, 'choose the Factory to move the Task to')
-    const planned = await movePlanKey(task.id, chosen.factoryId, comment.id)
+    const planned = await factoryMove.movePlan(task.id, chosen.factoryId, comment.id)
     if (planned.refusal !== undefined) throw new RequestError(409, planned.refusal)
-    if (planned.key !== chosen.planKey)
+    if (movePlanKey(planned) !== chosen.planKey)
       throw new RequestError(
         409,
         `${task.displayId} or a Task under it changed since the move was shown, so nothing was moved. Look at the move again.`,
@@ -814,7 +809,12 @@ export function createRequestAnswers(
     const answered = await record()
     let result: string
     try {
-      const { moved } = await moveTask(task.id, chosen.factoryId, chosen.planKey)
+      const { moved } = await factoryMove.moveToFactory(
+        task.id,
+        chosen.factoryId,
+        'human',
+        chosen.planKey,
+      )
       const where = store.getFactory(chosen.factoryId)?.name ?? 'the other Factory'
       const to = moved.find((m) => m.id === task.id)?.to ?? task.displayId
       result = `The user approved your request: ${task.displayId} moved to ${where} as ${to}.`
