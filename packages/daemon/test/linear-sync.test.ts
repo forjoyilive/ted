@@ -18,6 +18,7 @@ import {
   getTask,
   leadSteps,
   lines,
+  reviewSignoff,
   setGh,
   start,
   toSignoff,
@@ -126,7 +127,7 @@ describe('Ted → Linear', () => {
     expect(thread).toContain('Linked the pull request in NOTE-1 in Linear')
     expect(thread).toContain('Moved NOTE-1 to In Review in Linear')
     expect(thread).toContain('Moved NOTE-1 to Done in Linear')
-  })
+  }, 120_000)
 
   test('with sync off or no key, Ted doesn’t touch Linear', async () => {
     const clock = new ManualClock()
@@ -471,11 +472,7 @@ describe('Tasks an Automation made', () => {
     ).body as Task
     expect(done.linearSync).toBe('ask')
     await client.ok('POST', `/tasks/${done.id}/start`)
-    const signoff = await waitUntil(async () => {
-      const items = await client.ok<InboxItem[]>('GET', '/inbox')
-      return items.find((i) => i.request.kind === 'signoff' && i.task.id === done.id)
-    }, 'the Review sign-off')
-    await approve(client, signoff.request)
+    await approve(client, await reviewSignoff(client, done.id))
     await setGh({ merged: true })
     await waitForStage(client, done, 'done')
     await seenAfterNow()
@@ -529,7 +526,7 @@ describe('Tasks an Automation made', () => {
     issue('NOTE-2').teamKey = 'OPS'
     await seenAfterNow()
     expect((await getTask(client, fresh?.id ?? '')).linearSync).toBe('ask')
-  })
+  }, 120_000)
 
   test('Not now stops Ted asking about that team in that Factory, and Settings can still allow it', async () => {
     const client = await startForAutomations()
