@@ -4,6 +4,7 @@ import { defaultQuietWaitMs, quietDeadline } from '../src/automations/automation
 import { agentRunsAfter, checkAgentPrompt } from '../src/automations/check-agent.ts'
 import {
   checkFailureText,
+  checkSkipped,
   failingTestFiles,
   maxTasksPerFiring,
   planCheckFailures,
@@ -31,6 +32,17 @@ test('failing test files come from vitest and jest FAIL lines, safe paths only',
     'src/jest.spec.js',
   ])
   expect(sandboxSkipped(output)).toEqual(['the Electron app tests'])
+})
+
+test('a check that skipped its tests says why on a line of its own', () => {
+  expect(checkSkipped(output)).toBeUndefined()
+  expect(
+    checkSkipped(
+      'Waiting for the machine to be quiet…\n\u001b[33mTED_CHECK_SKIPPED: The machine was still busy.\u001b[39m\n',
+    ),
+  ).toBe('The machine was still busy.')
+  expect(checkSkipped('[node] TED_CHECK_SKIPPED: printed by a test')).toBeUndefined()
+  expect(checkSkipped('TED_CHECK_SKIPPED: ')).toBeUndefined()
 })
 
 test('a few failing files get a Task each; none or too many get one Task for the Check', () => {

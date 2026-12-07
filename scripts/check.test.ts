@@ -514,6 +514,7 @@ describe('check runner integration with stub processes', () => {
     'passed',
     'install-failed',
     'retried',
+    'busy-skipped',
     'failed',
     'missing',
     'malformed',
@@ -575,7 +576,7 @@ describe('check runner integration with stub processes', () => {
       'suite-error',
       'timing-error-with-failure',
     ].includes(mode)
-    const busyMachine = mode === 'retried'
+    const busyMachine = mode === 'retried' || mode === 'busy-skipped'
     writeFileSync(
       path.join(root, 'run.ts'),
       `
@@ -583,7 +584,7 @@ describe('check runner integration with stub processes', () => {
         console.log('RESULT=' + await runChecks(${
           mode === 'affected' || mode === 'install-failed'
             ? "{ testsOnly: true, files: { node: ['scripts/a.test.ts'], electron: [] }, onResults: (results) => console.log('RESULTS=' + results.map((r) => r.project + ':' + r.result.problems.length).join(',')) }"
-            : busyMachine
+            : mode === 'busy-skipped'
               ? '{ quietWait: 1 }'
               : ''
         }))
@@ -677,11 +678,20 @@ describe('check runner integration with stub processes', () => {
     expect(result.status).toBe(0)
     const output = result.stdout
     expect(output).toContain(
-      `RESULT=${mode === 'passed' || mode === 'retried' || mode === 'affected'}`,
+      `RESULT=${mode === 'busy-skipped' ? 'skipped' : mode === 'passed' || mode === 'retried' || mode === 'affected'}`,
     )
     if (mode.startsWith('timing-error')) {
       expect(result.stderr).toContain('Could not save test timings')
       expect(result.stderr).toContain('Timing reporting')
+    }
+    if (mode === 'busy-skipped') {
+      expect(output).toContain(
+        'TED_CHECK_SKIPPED: The machine was still busy after 0 seconds (load per core 2.00), so the tests didn’t run.',
+      )
+      expect(readFileSync(path.join(root, 'unlocked'), 'utf8')).toBe('yes')
+      expect(readFileSync(path.join(root, 'commands'), 'utf8')).not.toContain('vitest')
+      expect(existsSync(path.join(cache, 'ted-test-failures.json'))).toBe(false)
+      return
     }
     if (mode === 'install-failed') {
       expect(readFileSync(path.join(root, 'unlocked'), 'utf8')).toBe('yes')
@@ -717,10 +727,7 @@ describe('check runner integration with stub processes', () => {
     expect(commands).toContain(`"--project","electron","--maxWorkers","${busyMachine ? 1 : 3}"`)
     expect(commands).toContain(`"--project","node","--maxWorkers","${busyMachine ? 2 : 6}"`)
     expect(output.includes('The machine is busy (load per core 2.00')).toBe(busyMachine)
-    expect(output.includes('Waiting for the machine to be quiet: load per core is 2.00')).toBe(
-      busyMachine,
-    )
-    expect(output.includes('Starting the tests anyway.')).toBe(busyMachine)
+    expect(output).not.toContain('Waiting for the machine to be quiet')
     if (mode === 'write-error') return
     const runs = parseHistory(readFileSync(path.join(cache, 'ted-test-failures.json'), 'utf8'))
     expect(runs).toHaveLength(1)

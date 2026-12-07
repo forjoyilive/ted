@@ -71,6 +71,7 @@ import type { Workflows } from '../workflow/workflows.ts'
 import { agentRunsAfter, checkAgentPrompt } from './check-agent.ts'
 import {
   checkFailureText,
+  checkSkipped,
   failingTestFiles,
   planCheckFailures,
   sandboxSkipped,
@@ -1199,6 +1200,14 @@ export function createAutomations(options: AutomationsOptions): Automations {
       saved.checkEnded(firingId, {
         outcome: 'stopped',
         ...(result.outOfMemory && { message: memoryStopMessage }),
+      })
+      return
+    }
+    const skippedWhy = result.state === 'passed' ? checkSkipped(result.output) : undefined
+    if (skippedWhy !== undefined) {
+      saved.checkEnded(firingId, {
+        outcome: 'stopped',
+        message: `${skippedWhy} Ted didn’t count it as a failure.`,
       })
       return
     }

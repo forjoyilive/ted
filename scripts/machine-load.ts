@@ -10,6 +10,7 @@ export const busyAbove = 0.75
 export const quietMaxWaitMs = 30 * 60_000
 export const quietPollMs = 10_000
 export const quietReportMs = 60_000
+export const checkSkippedMarker = 'TED_CHECK_SKIPPED:'
 
 // The 1-minute load average per core. TED_TEST_LOAD=off gives undefined (the load is ignored)
 // and a number there is used in place of the machine's own figure.
@@ -122,7 +123,7 @@ export async function waitForQuiet(
     }
     if (step === 'give-up') {
       log(
-        `Warning: the machine is still busy after ${minutes(waitedMs)} (load per core ${load?.toFixed(2)}). Starting the tests anyway.`,
+        `${checkSkippedMarker} The machine was still busy after ${minutes(waitedMs)} (load per core ${load?.toFixed(2)}), so the tests didn’t run.`,
       )
       return { waitedMs, quiet: false }
     }

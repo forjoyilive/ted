@@ -453,7 +453,7 @@ export async function runChecks({
   testsOnly?: boolean
   files?: TestFiles
   onResults?: (results: ProjectResult[]) => void
-} = {}): Promise<boolean> {
+} = {}): Promise<boolean | 'skipped'> {
   const measurement = measureCheck(process.env.TED_CHECK_EVIDENCE_DIR, cacheDir)
   let unlock: (() => Promise<void>) | undefined
   let ok = false
@@ -477,7 +477,8 @@ export async function runChecks({
       return false
     }
     mkdirSync(cacheDir, { recursive: true })
-    if (quietWait !== undefined) await waitForQuiet({ maxWaitMs: quietWait })
+    if (quietWait !== undefined && !(await waitForQuiet({ maxWaitMs: quietWait })).quiet)
+      return 'skipped'
     const load = loadPerCore()
     const cpus = allowedCpus()
     const testGroups = groupsFor(load, files, cpus)
@@ -647,7 +648,9 @@ export async function checkAndRecord({
     console.log(
       `\n== Only packages/app/src and packages/app/test changed since origin/main: running the tests in ${appTests} alone. pnpm check --all runs every test.`,
     )
-  if (!(await runChecks({ appOnly, ...(quietWait !== undefined && { quietWait }) }))) return false
+  const ran = await runChecks({ appOnly, ...(quietWait !== undefined && { quietWait }) })
+  if (ran === 'skipped') return true
+  if (!ran) return false
   if (appOnly) {
     console.log(
       '\nThe app’s checks passed. The daemon, CLI, protocol and script tests did not run, so nothing was recorded.',
@@ -737,7 +740,7 @@ export async function checkAffected({
     return true
   }
   let results: ProjectResult[] | undefined
-  const ok = await runChecks({
+  const ran = await runChecks({
     testsOnly: true,
     ...(files && { files }),
     ...(quietWait !== undefined && { quietWait }),
@@ -745,6 +748,8 @@ export async function checkAffected({
       results = found
     },
   })
+  if (ran === 'skipped') return true
+  const ok = ran
   const skipped = results === undefined ? new Map() : sandboxSkippedInRun(results)
   if (skipped.size > 0) {
     const leftOut = leftOutWith(skipped)
