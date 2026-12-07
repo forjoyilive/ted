@@ -1219,8 +1219,10 @@ describe('Automations', () => {
     const client = await startTed()
     const fail = path.join(scratch, 'fail-check')
     const kill = path.join(scratch, 'kill-check')
+    const busySkip = path.join(scratch, 'busy-skip-check')
     const command = [
       `if [ -f '${kill}' ]; then kill -9 $$; fi`,
+      `if [ -f '${busySkip}' ]; then echo 'TED_CHECK_SKIPPED: The machine was still busy after 30 minutes, so the tests didn’t run.'; exit 0; fi`,
       'echo "sandboxed=$TED_SANDBOX task=$TED_TASK. cpus=$TED_CHECK_CPUS."',
       'cat README.md',
       'echo "TED_SANDBOX_SKIPPED: the Electron app tests"',
@@ -1283,6 +1285,21 @@ describe('Automations', () => {
     expect(outOfMemory?.created).toBeUndefined()
     await rm(kill)
     memory = 1
+
+    await writeFile(busySkip, '')
+    clock = Date.parse('2026-11-10T07:07:00Z')
+    await client.ok('POST', `/automations/${automation.id}/run`)
+    const [busySkipped] = await waitForHistory(
+      client,
+      automation.id,
+      (rows) => rows.length === 3 && rows[0]?.result.kind === 'stopped',
+      'the Check to skip its tests on a busy machine',
+    )
+    expect(busySkipped?.message).toBe(
+      'The machine was still busy after 30 minutes, so the tests didn’t run. Ted didn’t count it as a failure.',
+    )
+    expect(busySkipped?.created).toBeUndefined()
+    await rm(busySkip)
 
     await writeFile(fail, '')
     clock = Date.parse('2026-11-10T07:10:00Z')

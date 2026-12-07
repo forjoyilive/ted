@@ -4,6 +4,7 @@ import { redactSecrets } from '../redact.ts'
 export const maxTasksPerFiring = 10
 export const maxFailingFiles = 200
 export const sandboxSkippedMarker = 'TED_SANDBOX_SKIPPED:'
+export const checkSkippedMarker = 'TED_CHECK_SKIPPED:'
 const maxSkippedNotes = 5
 const maxNoteLength = 300
 
@@ -65,6 +66,15 @@ export function sandboxSkipped(output: string): string[] {
     if (found.size >= maxSkippedNotes) break
   }
   return [...found]
+}
+
+export function checkSkipped(output: string): string | undefined {
+  for (const line of output.replace(ansi, '').split('\n')) {
+    if (!line.startsWith(checkSkippedMarker)) continue
+    const note = redactSecrets(line.slice(checkSkippedMarker.length).trim()).slice(0, maxNoteLength)
+    if (note !== '') return note
+  }
+  return undefined
 }
 
 export function planCheckFailures(name: string, failing: readonly string[]): CheckFailurePlan[] {
