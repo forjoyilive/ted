@@ -3,17 +3,18 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { afterEach, beforeEach, expect, expectTypeOf, test, vi } from 'vitest'
-import { systemClock } from '../src/clock.ts'
+import { afterEach, beforeEach, expect, expectTypeOf, type Mock, test, vi } from 'vitest'
+import { type Clock, systemClock } from '../src/clock.ts'
 import { RequestError } from '../src/errors.ts'
 import { type Gh, GhError } from '../src/github/gh.ts'
 import { type NewStageEntry, openStore, type TedStore } from '../src/store/index.ts'
 import type { MergeArea } from '../src/store/merge.ts'
+import { createInFlight, type InFlight } from '../src/tasks/in-flight.ts'
 import type { PullRequestRead, RemotePullRequest } from '../src/tasks/merge.ts'
 import {
   createMergeWatcher,
   type MergePort,
-  type MergeWork,
+  type MergeReads,
   mergeMode,
 } from '../src/tasks/merge-watcher.ts'
 import { resolveWorkflow } from '../src/workflow/resolve.ts'
@@ -30,6 +31,34 @@ let resolution: WorkflowResolution
 let port: MergePort
 let gh: Gh
 let watcher: ReturnType<typeof createMergeWatcher>
+let inFlight: InFlight
+interface ReadsStub {
+  next: Mock<MergeReads['next']>
+  kick: Mock<MergeReads['kick']>
+}
+let reads: ReadsStub
+let beforeMerge: (id: string) => Promise<void>
+const makeWatcher = (clock: Clock = { ...systemClock, now: () => now }) =>
+  createMergeWatcher({
+    store,
+    gh,
+    clock,
+    ciStuckMs: { noChecks: 600_000, pending: 3_600_000 },
+    pollMs: 30_000,
+    humanWaitMs: 15_000,
+    inFlight,
+    watch: reads,
+    pullRequestWork: new Map(),
+    signal: new AbortController().signal,
+    inBackground: (_, work) => void work(),
+    beforeMerge: (taskId) => beforeMerge(taskId),
+    port,
+  })
+const sentBack = () => vi.mocked(port.sendBack).mock.calls.map((call) => call[3])
+const hold = () =>
+  store.postComment({ taskId: id, author: { kind: 'ted' }, kind: 'question', body: 'Wait?' }).id
+const release = (comment: string) =>
+  store.answerComment(comment, { kind: 'answered', text: 'Go', at: new Date().toISOString() })
 const entry: NewStageEntry = {
   stageFile: { layer: 'ted', path: 'merge.md' },
   layers: [],
@@ -87,7 +116,14 @@ beforeEach(async () => {
   now = Date.now()
   resolution = { workflow: resolveWorkflow([]), layers: [] }
   resolution.workflow.stages = ['work', 'validate', 'review', 'merge']
-  id = (await store.createTask({ title: 'Merge it' })).id
+  const factory = store.addFactory({
+    key: 'AC',
+    name: 'Widgets',
+    repo: 'acme/widgets',
+    cloneUrl: '',
+    defaultBranch: 'main',
+  })
+  id = (await store.createTask({ title: 'Merge it', factoryId: factory.id })).id
   store.startTask({
     taskId: id,
     stage: 'merge',
@@ -109,53 +145,43 @@ beforeEach(async () => {
     api: vi.fn(async () => undefined),
     graphql: vi.fn(async () => undefined),
   }
+  inFlight = createInFlight({
+    clock: systemClock,
+    onHold: () => {},
+    onHoldsFreed: () => {},
+    onReleased: () => {},
+  })
+  reads = { next: vi.fn(async () => undefined), kick: vi.fn() }
+  beforeMerge = async () => {}
   port = {
     find: () => current(),
-    busy: () => false,
-    untilFree: async () => {},
-    holding: async (_, work) => work(),
+    workflow: async () => resolution,
     resolve: async () => resolution,
     targets: async (task) =>
-      task.repos.flatMap((r): MergeWork[] =>
-        r.pullRequest?.state !== 'merged' && r.pullRequest
-          ? [
-              {
-                name: r.name,
-                repo: r.repo,
-                number: r.pullRequest.number,
-                branch: r.branch,
-                base: 'main',
-                expectedHead: r.pullRequest.signedOff ?? '',
-                hasCi: r.pushed?.ci ?? true,
-                method: 'squash',
-                url: '',
-                worktree: dir,
-              },
-            ]
-          : [],
-      ),
+      task.repos.map((r) => ({
+        name: r.name,
+        repo: r.repo,
+        branch: r.branch,
+        base: 'main',
+        url: '',
+        worktree: dir,
+      })),
     checks: vi.fn(async () => true),
-    sendBack: vi.fn(async (_, findings, __, validate) => {
+    pendingRepair: () => false,
+    sendBack: vi.fn(async (_, __, to, findings) => {
       store.postComment({ taskId: id, author: { kind: 'ted' }, body: findings })
-      store.changeStage(id, validate ? 'validate' : 'work', entry)
-      return 'done' as const
+      store.changeStage(id, to, entry)
+      return {}
     }),
-    finish: vi.fn(async () => {
+    moveToDone: vi.fn(async () => {
       store.changeStage(id, 'done', entry)
-      return 'done' as const
     }),
     postGate: vi.fn(async () => {}),
     recordPullRequests: vi.fn(),
     requireObligations: vi.fn(async () => {}),
-    read: vi.fn(async () => undefined),
+    publish: vi.fn(),
   }
-  watcher = createMergeWatcher({
-    store,
-    gh,
-    clock: { ...systemClock, now: () => now },
-    ciStuckMs: { noChecks: 600_000, pending: 3_600_000 },
-    port,
-  })
+  watcher = makeWatcher()
 })
 
 afterEach(async () => {
@@ -201,7 +227,7 @@ test('failed CI without an attempt identity sends back before any merge', async 
     read(remote({ checks: [{ ...pending, required: true, state: 'failed' }] })),
   )
   expect(current().stage).toBe('work')
-  expect(port.sendBack).toHaveBeenCalledWith(id, expect.stringContaining('CI failed'))
+  expect(sentBack()).toEqual([expect.stringContaining('CI failed')])
   expect(gh.run).not.toHaveBeenCalled()
 })
 
@@ -211,7 +237,6 @@ test('failed CI with attempt identities is handed to diagnosis; acceptance merge
   const scoped = (over: Partial<RemotePullRequest> = {}) =>
     read(remote({ checks: [failed], checksComplete: true, ...over }))
   port.ciFailures = vi.fn(async () => {})
-  port.ciBlocked = vi.fn(async () => {})
   expect(await watcher.cycle(id, scoped())).toBe('wait')
   expect(port.ciFailures).toHaveBeenCalledTimes(1)
   expect(port.sendBack).not.toHaveBeenCalled()
@@ -219,7 +244,6 @@ test('failed CI with attempt identities is handed to diagnosis; acceptance merge
   port.acceptedCi = () => new Set(['run-1:a:b'])
   expect(await watcher.cycle(id, scoped({ mergeStateStatus: 'BLOCKED' }))).toBe('wait')
   expect(pr()?.waiting).toBe('required-check')
-  expect(port.ciBlocked).toHaveBeenCalledWith(id, expect.anything(), expect.anything(), [failed])
   expect(gh.run).not.toHaveBeenCalled()
   expect(await watcher.cycle(id, scoped({ mergeStateStatus: 'UNSTABLE' }))).toBe('done')
   expect(gh.run).toHaveBeenCalledTimes(1)
@@ -234,7 +258,7 @@ test.each([
   await watcher.cycle(id, read(remote(changes)))
   expect(current().stage).toBe(validate ? 'validate' : 'work')
   expect(gh.run).not.toHaveBeenCalled()
-  const cause = vi.mocked(port.sendBack).mock.calls[0]?.[4]?.cause
+  const cause = vi.mocked(port.sendBack).mock.calls[0]?.[5]?.cause
   expect(cause).toBe(validate ? undefined : 'base-conflict')
 })
 
@@ -243,10 +267,12 @@ test('a missing signed-off head goes back to Validate even without a read', asyn
   await watcher.cycle(id, undefined)
   expect(current().stage).toBe('validate')
   expect(port.sendBack).toHaveBeenCalledWith(
-    id,
+    expect.objectContaining({ id }),
+    resolution,
+    'validate',
     expect.stringContaining('no signed-off commit'),
     undefined,
-    true,
+    {},
   )
 })
 
@@ -387,7 +413,7 @@ test('legacy Done Tasks with open pull requests are observed without a second fi
   store.changeStage(id, 'done', entry)
   expect(await watcher.cycle(id, read())).toBe('wait')
   expect(await watcher.cycle(id, read(remote({ state: 'MERGED' })))).toBe('done')
-  expect(port.finish).not.toHaveBeenCalled()
+  expect(port.moveToDone).not.toHaveBeenCalled()
 })
 
 test('a canceled merge retries disabling auto-merge, keeps watching and finishes when GitHub merges by hand', async () => {
@@ -413,7 +439,7 @@ test('a canceled merge retries disabling auto-merge, keeps watching and finishes
   ])
   expect(await watcher.cycle(id, read(remote({ state: 'MERGED' })))).toBe('done')
   expect(pr()).toMatchObject({ state: 'merged', merged: { noCi: false } })
-  expect(port.finish).toHaveBeenCalled()
+  expect(port.moveToDone).toHaveBeenCalled()
   expect(current().stage).toBe('done')
   expect(gh.api).toHaveBeenLastCalledWith('repos/acme/widgets/git/refs/heads/task', {
     method: 'DELETE',
@@ -422,7 +448,7 @@ test('a canceled merge retries disabling auto-merge, keeps watching and finishes
 })
 
 test('mode is checked again immediately before merging', async () => {
-  port.beforeMerge = async () => {
+  beforeMerge = async () => {
     store.mergeCanceled(id, 'comment')
   }
   expect(await watcher.cycle(id, read())).toBe('busy')
@@ -430,10 +456,62 @@ test('mode is checked again immediately before merging', async () => {
   expect(pr()?.state).toBe('ready')
 })
 
+const recordingClock = (waits: number[], fire: (ms: number) => boolean): Clock => ({
+  ...systemClock,
+  now: () => now,
+  timeout(callback, ms) {
+    waits.push(ms)
+    if (fire(ms)) setImmediate(callback)
+    return { cancel: () => {}, unref: () => {} }
+  },
+})
+const nows = () => reads.next.mock.calls.map(([options]) => options?.now)
+
+test('the loop backs off while the Task stays busy, then merges once it is free', async () => {
+  const waits: number[] = []
+  const moving = Promise.withResolvers<void>()
+  void inFlight.transition(current(), () => moving.promise)
+  watcher = makeWatcher(
+    recordingClock(waits, () => {
+      if (waits.length === 5) moving.resolve()
+      return true
+    }),
+  )
+  reads.next.mockImplementation(async () => read())
+  watcher.watch(id)
+  await vi.waitFor(() => expect(inFlight.is(id, 'merging')).toBe(false))
+  expect(waits).toEqual([100, 200, 400, 800, 1600])
+  expect(nows()).toEqual([true, true, true, true, false, false])
+  expect(pr()?.state).toBe('merged')
+  expect(current().stage).toBe('done')
+})
+
+test('wake cuts the loop’s wait short; an urgent wake reads GitHub now', async () => {
+  const waits: number[] = []
+  watcher = makeWatcher(recordingClock(waits, () => false))
+  vi.mocked(port.checks).mockResolvedValue(false)
+  watcher.wake(id, { urgent: false })
+  expect(reads.kick).not.toHaveBeenCalled()
+  watcher.watch(id)
+  await vi.waitFor(() => expect(waits).toEqual([30_000]))
+  watcher.wake(id, { urgent: false })
+  await vi.waitFor(() => expect(waits).toHaveLength(2))
+  watcher.wake(id, { urgent: true })
+  await vi.waitFor(() => expect(waits).toHaveLength(3))
+  expect(nows()).toEqual([true, false, true])
+  expect(reads.kick).toHaveBeenCalledTimes(2)
+  store.changeStage(id, 'work', entry)
+  watcher.wake(id, { urgent: false })
+  await vi.waitFor(() => expect(inFlight.is(id, 'merging')).toBe(false))
+  expect(waits).toHaveLength(3)
+})
+
 test('busy and overlapping cycles do no work; settled waits for completion', async () => {
-  port.busy = () => true
+  const moving = Promise.withResolvers<void>()
+  const transition = inFlight.transition(current(), () => moving.promise)
   expect(await watcher.cycle(id, read())).toBe('busy')
-  port.busy = () => false
+  moving.resolve()
+  await transition
   let release = () => {}
   let reached = () => {}
   const atMerge = new Promise<void>((resolve) => {
@@ -442,7 +520,7 @@ test('busy and overlapping cycles do no work; settled waits for completion', asy
   const blocked = new Promise<void>((resolve) => {
     release = resolve
   })
-  port.beforeMerge = async () => {
+  beforeMerge = async () => {
     reached()
     await blocked
   }
@@ -539,10 +617,11 @@ test('a rebase command conflict sends back without adopting an unverified head',
   await watcher.cycle(id, read(remote({ mergeStateStatus: 'BEHIND' })))
   expect(current().stage).toBe('work')
   expect(port.sendBack).toHaveBeenCalledWith(
-    id,
+    expect.objectContaining({ id }),
+    resolution,
+    'work',
     expect.stringContaining('conflicts with main'),
     undefined,
-    false,
     { cause: 'base-conflict' },
   )
   expect(gh.run).not.toHaveBeenCalled()
@@ -609,15 +688,15 @@ test('a failure partway rereads through the poller before sending back the unmer
   secondRepo()
   vi.mocked(gh.run).mockResolvedValueOnce('').mockRejectedValueOnce(new Error('merge refused'))
   await watcher.cycle(id, both())
-  expect(port.read).toHaveBeenCalledTimes(1)
+  expect(reads.next).toHaveBeenCalledTimes(1)
   expect(pr()?.state).toBe('merged')
   expect(current().repos[1]?.pullRequest?.state).toBe('ready')
-  expect(port.sendBack).toHaveBeenCalledWith(id, expect.stringContaining('merge refused'))
+  expect(sentBack()).toEqual([expect.stringContaining('merge refused')])
 })
 
 test('a failed merge command that actually merged is recorded from the poller read', async () => {
   vi.mocked(gh.run).mockRejectedValueOnce(new Error('connection dropped'))
-  vi.mocked(port.read).mockResolvedValue(read(remote({ state: 'MERGED' })))
+  reads.next.mockResolvedValue(read(remote({ state: 'MERGED' })))
   expect(await watcher.cycle(id, read())).toBe('done')
   expect(pr()?.state).toBe('merged')
   expect(port.sendBack).not.toHaveBeenCalled()
@@ -659,7 +738,7 @@ test('mutation authentication failure waits for sign-in without claiming a merge
   vi.mocked(gh.run).mockRejectedValueOnce(new GhError('auth', 'sign in'))
   await expect(watcher.cycle(id, read())).rejects.toThrow('sign in')
   expect(pr()?.waiting).toBe('sign-in')
-  expect(port.read).not.toHaveBeenCalled()
+  expect(reads.next).not.toHaveBeenCalled()
   expect(pr()?.state).toBe('ready')
   expect(await watcher.cycle(id, read())).toBe('done')
   expect(pr()?.state).toBe('merged')
@@ -715,15 +794,9 @@ test.each(['pure', 'extra commit', 'file mode', 'local commit'] as const)(
     const rebased = await git(github, 'rev-parse', 'HEAD')
     await git(github, 'push', '-q', '--force', origin, 'task')
     const targets = port.targets
-    port.targets = async (task, resolved) =>
-      (await targets(task, resolved)).map((target) => ({ ...target, url: origin, worktree: work }))
-    watcher = createMergeWatcher({
-      store,
-      gh,
-      clock: systemClock,
-      ciStuckMs: { noChecks: 600_000, pending: 3_600_000 },
-      port,
-    })
+    port.targets = async (task) =>
+      (await targets(task)).map((target) => ({ ...target, url: origin, worktree: work }))
+    watcher = makeWatcher(systemClock)
     vi.mocked(gh.graphql).mockResolvedValue({
       data: { updatePullRequestBranch: { pullRequest: { headRefOid: rebased } } },
     })
@@ -803,17 +876,17 @@ test('cancelling while local Check coverage settles prevents posting a Merge sig
 })
 
 test('pending requests hold merging while incorporated repair Checks can be verified', async () => {
-  port.held = () => true
+  const request = hold()
   expect(await watcher.cycle(id, read())).toBe('wait')
   expect(port.checks).toHaveBeenCalledTimes(1)
   expect(gh.run).not.toHaveBeenCalled()
   expect(port.postGate).not.toHaveBeenCalled()
-  port.held = () => false
+  release(request)
   expect(await watcher.cycle(id, read())).toBe('done')
 })
 
 test('a pull request merged outside Ted finishes the Task before any other merge step, even while held', async () => {
-  port.held = () => true
+  hold()
   gate()
   ci()
   expect(await watcher.cycle(id, read(), { onlyMergedOutside: true })).toBe('wait')
@@ -838,7 +911,7 @@ test('a pull request merged outside Ted finishes the Task before any other merge
 
 test('a multi-repo Task merged only partly outside Ted takes the usual path, and finishes once every pull request is recorded as merged', async () => {
   secondRepo()
-  port.held = () => true
+  hold()
   expect(
     await watcher.cycle(id, both(remote({ state: 'MERGED' })), { onlyMergedOutside: true }),
   ).toBe('wait')

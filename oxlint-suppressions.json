@@ -2749,13 +2749,13 @@
       "count": 6
     },
     "anti-slop/no-unknown-parameters": {
-      "count": 31
+      "count": 30
     },
     "anti-slop/no-unknown-returns": {
       "count": 1
     },
     "anti-slop/require-safety-comment-for-type-assertion": {
-      "count": 18
+      "count": 17
     }
   },
   "packages/daemon/src/tasks/thread.ts": {
