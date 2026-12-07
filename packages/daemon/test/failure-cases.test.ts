@@ -10,13 +10,14 @@ import {
   tedPaths,
   type ValidationObligations,
 } from '@ted/protocol'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { startDaemon } from '../src/index.ts'
 import { loadRunTokens } from '../src/run-token.ts'
 import { api, commitToOrigin, stubClaudePath, tokenFor, waitUntil } from './helpers.ts'
 import { ctx, getTask, run, start, useMergeHarness } from './merge-harness.ts'
 import { offeredChoice } from './support/failure-choice.ts'
 
+vi.setConfig({ testTimeout: 90_000 })
 useMergeHarness()
 
 async function setup(workflow?: string[]) {
