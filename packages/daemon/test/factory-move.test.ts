@@ -63,8 +63,8 @@ function moving() {
     persisted: async () => {},
     getRun: () => undefined,
   }
-  let discard = (task: StoredTask) => {
-    log.push(`discarded:${task.id}`)
+  let discard = (task: StoredTask, verb: string) => {
+    log.push(`discarded:${task.id}:${verb}`)
   }
   const move = createFactoryMove({
     store,
@@ -86,12 +86,12 @@ function moving() {
     taskLead: () => {
       throw new Error('no Task Lead in these tests')
     },
-    discardStartedWork: async (task) => {
-      discard(task)
+    discardStartedWork: async (task, verb) => {
+      discard(task, verb)
       return task
     },
-    queueStart: async (id) => {
-      log.push(`queued:${id}`)
+    queueStart: async (id, options) => {
+      log.push(`queued:${id}:${JSON.stringify(options)}`)
       return true
     },
     pump: async () => {},
@@ -103,7 +103,7 @@ function moving() {
     move,
     log,
     commits,
-    onDiscard: (fn: (task: StoredTask) => void) => {
+    onDiscard: (fn: (task: StoredTask, verb: string) => void) => {
       discard = fn
     },
   }
@@ -128,18 +128,18 @@ test('a move records one commit and restarts the started Tasks', async () => {
   expect(log).toEqual([
     'mark:hierarchy:a,b',
     'mark:deleting:a',
-    'discarded:a',
+    'discarded:a:moved',
     'unmark:deleting',
     'unmark:hierarchy',
-    'queued:a',
+    'queued:a:{"keepRank":true}',
   ])
 })
 
 test('a move stops without recording anything when the Tasks under the root change during it', async () => {
   const { add, move, log, commits, onDiscard } = moving()
   add('a', { stage: 'work' })
-  onDiscard((task) => {
-    log.push(`discarded:${task.id}`)
+  onDiscard((task, verb) => {
+    log.push(`discarded:${task.id}:${verb}`)
     add('late', { parentId: 'a' })
   })
   await expect(move.moveToFactory('a', 'web', 'human')).rejects.toThrow(
@@ -149,7 +149,7 @@ test('a move stops without recording anything when the Tasks under the root chan
   expect(log).toEqual([
     'mark:hierarchy:a',
     'mark:deleting:a',
-    'discarded:a',
+    'discarded:a:moved',
     'unmark:deleting',
     'unmark:hierarchy',
   ])

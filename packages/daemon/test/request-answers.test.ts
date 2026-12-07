@@ -138,8 +138,9 @@ beforeEach(async () => {
       }
     },
     factoryMove: {
-      movePlan: async (_taskId, factoryId) => {
-        effects.push(`move-checked:${factoryId}`)
+      movePlan: async (_taskId, factoryId, requestId) => {
+        const asked = requestId === archiveId ? 'this-question' : requestId
+        effects.push(`move-checked:${factoryId}:${asked}`)
         return planFor(factoryId)
       },
       moveToFactory: async (id, factoryId, by, planKey) => {
@@ -293,7 +294,10 @@ test('a move request moves only on Move with the plan the user saw, after record
       move: { factoryId: 'mobile', planKey: movePlanKey(planFor('mobile')) },
     }),
   ).toMatchObject({ answer: { kind: 'answered', choice: 'Move' } })
-  expect(effects).toEqual(['move-checked:mobile', 'moved:mobile:human:shown-plan:answered'])
+  expect(effects).toEqual([
+    'move-checked:mobile:this-question',
+    'moved:mobile:human:shown-plan:answered',
+  ])
 
   effects = []
   const coordinator = ask('coordinator')
@@ -304,7 +308,7 @@ test('a move request moves only on Move with the plan the user saw, after record
     move: { factoryId: 'web', planKey: movePlanKey(planFor('web')) },
   })
   expect(effects).toEqual([
-    'move-checked:web',
+    'move-checked:web:this-question',
     'moved:web:human:shown-plan:answered',
     expect.stringMatching(
       /^chat:chat-1:The user approved your request: \S+ moved to the other Factory as WEB-4\.$/,

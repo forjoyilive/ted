@@ -106,8 +106,8 @@ export interface FactoryMoveDeps {
   ): Promise<WorkflowResolution>
   openRequests(taskId: string): Comment[]
   taskLead(ref: string, caller: Caller, does: string): { task: StoredTask; runId: string }
-  discardStartedWork(task: StoredTask): Promise<StoredTask>
-  queueStart(id: string): Promise<boolean>
+  discardStartedWork(task: StoredTask, verb: 'reset' | 'moved'): Promise<StoredTask>
+  queueStart(id: string, options: { keepRank?: boolean }): Promise<boolean>
   pump(): Promise<void>
   wake(): void
   tellChat(chatId: string, text: string): Promise<void>
@@ -349,7 +349,7 @@ export function createFactoryMove(deps: FactoryMoveDeps): FactoryMove {
     if (task.stage === 'backlog' && task.runs.length === 0 && task.repos.length === 0) return
     const done = inFlight.mark(id, 'deleting')
     try {
-      await deps.discardStartedWork(find(id))
+      await deps.discardStartedWork(find(id), 'moved')
     } finally {
       done()
     }
@@ -384,7 +384,7 @@ export function createFactoryMove(deps: FactoryMoveDeps): FactoryMove {
     )
     for (const member of moved.members) {
       if (member.stage === 'backlog') continue
-      await deps.queueStart(member.id)
+      await deps.queueStart(member.id, { keepRank: true })
     }
     await deps.pump()
     deps.wake()

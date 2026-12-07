@@ -1511,8 +1511,8 @@ export function createTasks(options: {
     resolveWorkflow,
     openRequests,
     taskLead,
-    discardStartedWork: (task) => discardStartedWork(task, 'moved'),
-    queueStart: (id) => queueStart(id, { keepRank: true }),
+    discardStartedWork,
+    queueStart,
     pump,
     wake,
     tellChat: async (chatId, text) => {
