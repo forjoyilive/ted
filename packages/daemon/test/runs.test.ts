@@ -60,13 +60,12 @@ beforeEach(async () => {
   trial = own
   own.ready = (async () => {
     ;({ home: own.home, cleanup: own.cleanup } = await makeTempHome())
-    if (own.ended.signal.aborted) {
-      await own.cleanup()
-      return
+    try {
+      if (!own.ended.signal.aborted) own.cwd = await mkdtemp(path.join(tmpdir(), 'ted-run-cwd-'))
+    } finally {
+      if (own.ended.signal.aborted)
+        await Promise.all([own.cleanup(), own.cwd && rm(own.cwd, { recursive: true, force: true })])
     }
-    own.cwd = await mkdtemp(path.join(tmpdir(), 'ted-run-cwd-'))
-    if (own.ended.signal.aborted)
-      await Promise.all([own.cleanup(), rm(own.cwd, { recursive: true, force: true })])
   })()
   await own.ready
 })
