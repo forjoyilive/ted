@@ -149,6 +149,7 @@ export function createSandbox(options: {
   let ready: string | undefined
   let bindFds = false
   let userTemp: Promise<string | undefined> | undefined
+  let userCache: Promise<string | undefined> | undefined
 
   async function program(): Promise<string | undefined> {
     if (options.program !== undefined) return options.program
@@ -227,7 +228,7 @@ export function createSandbox(options: {
       const missingSockets = asked.filter((name) => !named.has(name))
       let perUserTemp: string | undefined
       if (platform === 'darwin') {
-        userTemp ??= userTempFolder()
+        userTemp ??= darwinUserFolder('DARWIN_USER_TEMP_DIR')
         perUserTemp = await userTemp
         if (perUserTemp !== undefined) {
           const saves = path.join(perUserTemp, 'TemporaryItems')
@@ -244,6 +245,16 @@ export function createSandbox(options: {
         const logs = xcode ? await manifestLogFolder(env) : undefined
         if (logs !== undefined && !inside(paths.tedHome, logs) && !inside(logs, paths.tedHome))
           paths.manifestLogs = logs
+        if (xcode) {
+          userCache ??= darwinUserFolder('DARWIN_USER_CACHE_DIR')
+          const modules = await moduleCacheFolder(await userCache)
+          if (
+            modules !== undefined &&
+            !inside(paths.tedHome, modules) &&
+            !inside(modules, paths.tedHome)
+          )
+            paths.moduleCache = modules
+        }
       }
       const sockets = await listedPaths(
         'sandbox_sockets',
@@ -414,6 +425,7 @@ interface SandboxPaths {
   userTemp?: string
   unlisted?: string[]
   manifestLogs?: string
+  moduleCache?: string
   simulatorRuntimes?: string
 }
 
@@ -422,10 +434,16 @@ const simulatorRuntimeMounts = '/private/var/run/com.apple.security.cryptexd/mnt
 const xcodeSavers =
   'xcodebuild|SWBBuildService|XCBBuildService|actool|ibtool|ibtoold|swift-build|swift-run|swift-test'
 const xcodeTempNames =
-  /^(TemporaryDirectory\.[A-Za-z0-9]{6}|swbuild\.tmp\.[A-Za-z0-9]{8}|(actool-sprite-atlas-scratch-)?[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}|ibtoold-[0-9]+)$/i
+  /^(TemporaryDirectory\.[A-Za-z0-9]{6}|ResultBundle_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{4}\.xcresult|swbuild\.tmp\.[A-Za-z0-9]{8}|(actool-sprite-atlas-scratch-)?[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}|ibtoold-[0-9]+)$/i
 const ownTemp = 'file-read-data file-read-xattr file-write*'
 const chars = (set: string, count: number) => `[${set}]`.repeat(count)
 const uuid = [8, 4, 4, 4, 12].map((count) => chars('0-9A-F', count)).join('-')
+const resultBundle = `ResultBundle_${[
+  [4, 2, 2],
+  [2, 2, 4],
+]
+  .map((part) => part.map((count) => chars('0-9', count)).join('-'))
+  .join('_')}\\.xcresult`
 
 // The user's own ibtoold pipes are named in its arguments, which a sandboxed command can read. Sandboxed commands
 // run with others-execute masked, so only items with exactly the mode that umask gives are writable.
@@ -472,13 +490,29 @@ function actoolTempRules(userTemp: string, pipeMode: number | undefined): string
   ]
 }
 
+function packageLockRules(userTemp: string, folders: string[]): string[] {
+  const at = (name: string) => `^${escapeRegex(userTemp)}/${name}_[^/]+\\.lock$`
+  return [
+    ...folders.flatMap((dir) =>
+      /["\n\r]/.test(dir)
+        ? []
+        : [
+            `(allow ${ownTemp} (require-all (regex #"${at(escapeRegex(dir.replaceAll('/', '_')))}") (vnode-type REGULAR-FILE)))`,
+          ],
+    ),
+    `(deny file-link (regex #"${at('_[^/]*')}"))`,
+  ]
+}
+
 function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function userTempFolder(): Promise<string | undefined> {
+function darwinUserFolder(
+  name: 'DARWIN_USER_TEMP_DIR' | 'DARWIN_USER_CACHE_DIR',
+): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], (error, stdout) => {
+    execFile('/usr/bin/getconf', [name], (error, stdout) => {
       const dir = stdout.trim()
       if (error || !dir.startsWith('/')) return resolve(undefined)
       real(dir).then((found) => resolve(/["\n\r]/.test(found) ? undefined : found))
@@ -557,6 +591,18 @@ async function manifestLogFolder(env: NodeJS.ProcessEnv): Promise<string | undef
     () => false,
   )
   if (!made || /["\n\r]/.test(dir)) return undefined
+  const found = await realpath(dir).catch(() => undefined)
+  return found === dir ? dir : undefined
+}
+
+async function moduleCacheFolder(userCache: string | undefined): Promise<string | undefined> {
+  if (userCache === undefined) return undefined
+  const dir = path.join(userCache, 'clang', 'ModuleCache')
+  const made = await mkdir(dir, { recursive: true }).then(
+    () => true,
+    () => false,
+  )
+  if (!made) return undefined
   const found = await realpath(dir).catch(() => undefined)
   return found === dir ? dir : undefined
 }
@@ -822,6 +868,11 @@ function seatbeltArgs(
           `(allow ${ownTemp} (regex #"^${escapeRegex(paths.userTemp)}/swbuild\\.tmp\\.${'[A-Za-z0-9]'.repeat(8)}(/|$)"))`,
           // actool’s and ibtool’s helpers write these in the per-user temp folder, ignoring TMPDIR. ibtoold-<pid> names are guessable and stay behind, so links are refused.
           ...actoolTempRules(paths.userTemp, pipeMode),
+          // xcodebuild writes its result bundle here, ignoring TMPDIR.
+          `(allow ${ownTemp} (require-all (regex #"^${escapeRegex(paths.userTemp)}/${resultBundle}(/|$)") (require-any (vnode-type DIRECTORY) (vnode-type REGULAR-FILE))))`,
+          `(deny file-link (regex #"^${escapeRegex(paths.userTemp)}/${resultBundle}(/|$)"))`,
+          // SwiftPM locks a package folder with a file named after its path, with / as _, in the per-user temp folder.
+          ...packageLockRules(paths.userTemp, [...paths.writable, paths.tmp, paths.cache]),
         ]),
     ...(paths.manifestLogs === undefined
       ? []
@@ -829,6 +880,14 @@ function seatbeltArgs(
           // Xcode’s package resolution writes <package>.dia here whatever its cache options say. Plain files only, so no link can send the user’s own builds elsewhere.
           `(allow ${ownTemp} (require-all (regex #"^${escapeRegex(paths.manifestLogs)}/[^/]+\\.dia$") (vnode-type REGULAR-FILE)))`,
           `(deny file-link (regex #"^${escapeRegex(paths.manifestLogs)}/"))`,
+        ]),
+    ...(paths.moduleCache === undefined
+      ? []
+      : [
+          // Xcode’s package resolution compiles Package.swift with this Clang module cache, ignoring CLANG_MODULE_CACHE_PATH.
+          // Folders and plain files only, and no links, so nothing here leads the user’s own builds elsewhere.
+          `(allow ${ownTemp} (require-all (regex #"^${escapeRegex(paths.moduleCache)}(/|$)") (require-any (vnode-type DIRECTORY) (vnode-type REGULAR-FILE))))`,
+          `(deny file-link (regex #"^${escapeRegex(paths.moduleCache)}/"))`,
         ]),
     ...(paths.simulatorRuntimes === undefined
       ? []
