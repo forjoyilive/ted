@@ -1089,13 +1089,29 @@ describe('local Factory permission consent', { timeout: testMs }, () => {
       const stopping = client.call('POST', `/tasks/${task.id}/stop`).finally(() => {
         stopped = true
       })
+      const oldAgent = Number(before.at(-1)?.agentPid)
+      const running = (pid: number) => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
       try {
+        // Stop's SIGTERM races the canceled restart, which kills the old host group itself,
+        // so the old agent either hears Stop or is already gone.
         await wait(
           t,
-          async () => (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs > mtime,
+          async () =>
+            !running(oldAgent) || (await stat(`${gate}.waiting`, { bigint: true })).mtimeNs > mtime,
           'Stop reached old agent',
         )
-        if (kind === 'current') process.kill(Number(before.at(-1)?.hostPid), 'SIGHUP')
+        if (kind === 'current') {
+          try {
+            process.kill(Number(before.at(-1)?.hostPid), 'SIGHUP')
+          } catch {}
+        }
         await writeFile(gate, '')
         await wait(t, () => stopped && restarted, 'Stop and restart settled')
         expect((await stopping).status).toBe(200)
