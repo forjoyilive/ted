@@ -1162,7 +1162,11 @@ describe('iOS simulator Apps', () => {
           : true,
       'the Run’s simulator to be deleted',
     )
-    expect((await client.call('GET', `/runs/${runId}/apps`)).status).toBe(404)
+    await waitUntil(
+      async () =>
+        (await client.call('GET', `/runs/${runId}/apps`)).status === 404 ? true : undefined,
+      'the Run to lose its Apps',
+    )
     expect((await iPhone(client, task))?.state).toBe('stopped')
 
     const held = await client.ok<Automation>('POST', '/automations', {
