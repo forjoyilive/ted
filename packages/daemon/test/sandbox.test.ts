@@ -518,6 +518,7 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
 
   test('with ios-xcode, a cache on another volume gets Xcode’s saves in that volume’s TemporaryItems folder', async () => {
     const volumeSaves = await realpath(await mkdtemp(path.join(outside, 'TemporaryItems-')))
+    const sibling = await realpath(await mkdtemp(path.join(outside, 'sibling-')))
     const asked: string[] = []
     const sandbox = createSandbox({
       tedHome,
@@ -531,7 +532,7 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
       const { argv, env } = await sandbox.wrap(['/bin/sh', '-c'], {
         ...scope(),
         sockets: [],
-        reads: [],
+        reads: [outside],
         ...(groups !== undefined && { groups }),
       })
       const [command, ...args] = argv
@@ -539,6 +540,7 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
         `mkdir '${volumeSaves}/NSIRD_xcodebuild_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
         `mkdir '${volumeSaves}/NSIRD_TextEdit_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
         `ls '${volumeSaves}' >/dev/null 2>&1 && echo listed || echo refused`,
+        `ls '${sibling}' >/dev/null 2>&1 && echo listed || echo refused`,
       ].join('; ')
       const { stdout } = await execFileAsync(command, [...args, script], {
         cwd: worktree,
@@ -546,10 +548,35 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
       })
       return stdout.trim().split('\n')
     }
-    expect(await run()).toEqual(['refused', 'refused', 'refused'])
+    expect(await run()).toEqual(['refused', 'refused', 'listed', 'listed'])
     expect(asked).toEqual([])
-    expect(await run(xcode)).toEqual(['wrote', 'refused', 'refused'])
+    expect(await run(xcode)).toEqual(['wrote', 'refused', 'refused', 'listed'])
     expect(asked).toContain(path.join(await realpath(tedHome), 'sandbox', 'NB-1', 'cache'))
+  })
+
+  test('a volume save folder that overlaps Ted’s home, in any case, gets no rule', async () => {
+    const home = await realpath(tedHome)
+    const sandbox = createSandbox({
+      tedHome,
+      env: () => process.env,
+      volumeSaves: async () => path.join(path.dirname(home), path.basename(home).toUpperCase()),
+    })
+    const { argv, env } = await sandbox.wrap(['/bin/sh', '-c'], {
+      ...scope(),
+      sockets: [],
+      reads: [],
+      groups: xcode,
+    })
+    const [command, ...args] = argv
+    const { stdout } = await execFileAsync(
+      command,
+      [
+        ...args,
+        `mkdir '${home}/NSIRD_xcodebuild_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
+      ],
+      { cwd: worktree, env: withSandboxEnv(process.env, env) },
+    )
+    expect(stdout.trim()).toBe('refused')
   })
 
   test('without ios-xcode, a sandboxed command gets none of Xcode’s folders and runs with the daemon’s own umask', async () => {

@@ -253,8 +253,7 @@ export function createSandbox(options: {
               if (
                 found === undefined ||
                 paths.saves.includes(found) ||
-                inside(found, paths.tedHome) ||
-                inside(paths.tedHome, found)
+                [paths.tedHome, ...paths.externalStorage].some((root) => overlaps(root, found))
               )
                 continue
               paths.saves.push(found)
@@ -555,10 +554,16 @@ async function volumeSaveFolder(dir: string, userTemp: string): Promise<string |
       if ((await stat(parent)).dev !== device) break
       mount = parent
     }
-    const top = await lstat(path.join(mount, '.TemporaryItems'))
-    if (!top.isDirectory() || top.isSymbolicLink()) return undefined
     const uid = process.getuid?.()
     if (uid === undefined) return undefined
+    const top = await lstat(path.join(mount, '.TemporaryItems'))
+    if (
+      !top.isDirectory() ||
+      top.isSymbolicLink() ||
+      (top.uid !== uid && top.uid !== 0) ||
+      ((top.mode & 0o022) !== 0 && (top.mode & 0o1000) === 0)
+    )
+      return undefined
     let current = path.join(mount, '.TemporaryItems')
     for (const part of [`folders.${uid}`, 'TemporaryItems']) {
       current = path.join(current, part)
@@ -566,7 +571,13 @@ async function volumeSaveFolder(dir: string, userTemp: string): Promise<string |
         if (error.code !== 'EEXIST') throw error
       })
       const entry = await lstat(current)
-      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.uid !== uid) return undefined
+      if (
+        !entry.isDirectory() ||
+        entry.isSymbolicLink() ||
+        entry.uid !== uid ||
+        (entry.mode & 0o022) !== 0
+      )
+        return undefined
     }
     return /["\n\r]/.test(current) ? undefined : current
   } catch {
@@ -1321,6 +1332,12 @@ async function plainFolderStats(
 
 async function real(file: string): Promise<string> {
   return realpath(file).catch(() => path.resolve(file))
+}
+
+// Seatbelt matches these paths without regard to case.
+function overlaps(a: string, b: string): boolean {
+  const [x, y] = [a.toLowerCase(), b.toLowerCase()]
+  return inside(x, y) || inside(y, x)
 }
 
 function inside(folder: string, file: string): boolean {
