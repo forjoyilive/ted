@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, stat, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
@@ -66,6 +66,8 @@ test('trims only build output, only for Tasks idle longer than the set days, and
       asked.push(id)
       return activity.get(id) ?? 'busy'
     },
+    worktreesDir: path.join(home, 'worktrees'),
+    list: async () => [],
     now: () => now,
   })
 
@@ -97,10 +99,47 @@ test('never follows a link out of a cache', async () => {
     root: async () => root,
     days: () => 3,
     activity: async () => ({ at: 0 }),
+    worktreesDir: path.join(home, 'worktrees'),
+    list: async () => [],
   })
 
   expect(await trim.trim()).toEqual(['AM-1'])
   expect((await readdir(outside)).sort()).toEqual(['DerivedData', 'transforms'])
   expect(await exists(path.join(cache, 'gradle', 'caches', 'build-cache-1'))).toBe(false)
   expect(await exists(path.join(cache, 'gradle', 'caches', 'modules-2', 'dep'))).toBe(true)
+})
+
+test('keeps a cache while a process lives in the Task’s folders, lists processes once a pass, re-checks after the idle check and clears leftover trash', async () => {
+  const withProcess = await makeCache('AM-1')
+  const swapped = await makeCache('AM-2')
+  const worktrees = path.join(home, 'worktrees')
+  await mkdir(path.join(worktrees, 'AM-1', 'app'), { recursive: true })
+  await mkdir(path.join(root, 'trimmed-0123456789ab', 'old'), { recursive: true })
+  const outside = path.join(home, 'outside')
+  await mkdir(path.join(outside, 'DerivedData', 'mine'), { recursive: true })
+  const realWorktrees = await realpath(worktrees)
+  let lists = 0
+  const trim = createCacheTrim({
+    root: async () => root,
+    days: () => 3,
+    activity: async (id) => {
+      if (id === 'AM-2') {
+        await rm(path.join(swapped, 'xcode'), { recursive: true })
+        await symlink(outside, path.join(swapped, 'xcode'))
+      }
+      return { at: 0 }
+    },
+    worktreesDir: worktrees,
+    list: async () => {
+      lists++
+      return [{ pid: 999_999, path: path.join(realWorktrees, 'AM-1', 'app') }]
+    },
+  })
+
+  expect(await trim.trim()).toEqual(['AM-2'])
+  expect(lists).toBe(1)
+  for (const dir of trimmed) expect(await exists(path.join(withProcess, dir))).toBe(true)
+  expect(await exists(path.join(outside, 'DerivedData', 'mine'))).toBe(true)
+  expect(await exists(path.join(swapped, 'gradle', 'caches', '9.4.1'))).toBe(false)
+  expect((await readdir(root)).filter((name) => !name.startsWith('AM-'))).toEqual([])
 })

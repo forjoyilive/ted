@@ -1,5 +1,12 @@
-import { readdir } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { lstat, mkdir, readdir, rename } from 'node:fs/promises'
 import path from 'node:path'
+import {
+  type ProcessPath,
+  processesInside,
+  processPaths,
+  taskFolder,
+} from '../leftover-processes.ts'
 import { taskName } from './leftovers.ts'
 import { plain } from './local-lifecycle.ts'
 import { removeInside } from './remove-files.ts'
@@ -7,6 +14,7 @@ import { removeInside } from './remove-files.ts'
 const dayMs = 24 * 60 * 60 * 1000
 const gradleVersion = /^[0-9]+(\.[0-9]+)+(-[A-Za-z0-9.-]+)?$/
 const gradleBuildCache = /^build-cache-[0-9]+$/
+const trashName = /^trimmed-[0-9a-f]{12}$/
 
 export interface CacheTrim {
   trim(): Promise<string[]>
@@ -19,15 +27,26 @@ export function createCacheTrim(options: {
   root: () => Promise<string>
   days: () => number | null
   activity: (displayId: string) => Promise<CacheActivity>
+  worktreesDir: string
+  list?: () => Promise<ProcessPath[]>
   now?: () => Date
 }): CacheTrim {
   let running: Promise<string[]> | undefined
   let closed = false
 
-  async function idle(displayId: string, days: number): Promise<boolean> {
+  async function idle(
+    root: string,
+    displayId: string,
+    days: number,
+    processes: () => Promise<ProcessPath[]>,
+  ): Promise<boolean> {
     const activity = await options.activity(displayId)
     if (activity === 'busy') return false
-    return (options.now?.() ?? new Date()).getTime() - activity.at > days * dayMs
+    if ((options.now?.() ?? new Date()).getTime() - activity.at <= days * dayMs) return false
+    const folders = (
+      await Promise.all([taskFolder(root, displayId), taskFolder(options.worktreesDir, displayId)])
+    ).filter((folder) => folder !== undefined)
+    return (await processesInside(folders, processes)).length === 0
   }
 
   async function trimAll(): Promise<string[]> {
@@ -38,15 +57,20 @@ export function createCacheTrim(options: {
       if (error.code === 'ENOENT') return []
       throw error
     })
+    for (const name of names.filter((n) => trashName.test(n))) await removeInside(root, name)
+    let listed: Promise<ProcessPath[]> | undefined
+    const processes = () => {
+      listed ??= (options.list ?? processPaths)()
+      return listed
+    }
     const trimmed: string[] = []
     for (const displayId of names.filter((name) => taskName.test(name)).sort()) {
       if (closed) break
       try {
         const cache = path.join(root, displayId, 'cache')
-        const targets = await buildOutput(root, cache)
-        if (targets.length === 0 || !(await idle(displayId, days))) continue
-        for (const [parent, name] of targets) await removeInside(parent, name)
-        trimmed.push(displayId)
+        if ((await buildOutput(root, cache)).length === 0) continue
+        if (!(await idle(root, displayId, days, processes))) continue
+        if (await moveOut(root, await buildOutput(root, cache))) trimmed.push(displayId)
       } catch (error) {
         console.error(`couldn’t trim ${displayId}’s cache:`, error)
       }
@@ -67,6 +91,39 @@ export function createCacheTrim(options: {
       await running?.catch(() => undefined)
     },
   }
+}
+
+// Each folder moves out of the sandbox-writable cache in one rename before anything is
+// deleted, and only if it is still the folder that was checked, so a link swapped in
+// meanwhile can't redirect the delete.
+async function moveOut(root: string, targets: [string, string][]): Promise<boolean> {
+  if (targets.length === 0) return false
+  const trash = `trimmed-${randomBytes(6).toString('hex')}`
+  await mkdir(path.join(root, trash), { mode: 0o700 })
+  let moved = false
+  try {
+    for (const [index, [parent, name]] of targets.entries()) {
+      const from = path.join(parent, name)
+      const checked = await plain(root, from).then(
+        () => lstat(from),
+        () => undefined,
+      )
+      if (!checked) continue
+      const to = path.join(root, trash, String(index))
+      await rename(from, to)
+      const arrived = await lstat(to)
+      if (arrived.ino !== checked.ino || arrived.dev !== checked.dev) {
+        const aside = path.join(root, `untrimmed-${randomBytes(6).toString('hex')}`)
+        await rename(to, from).catch(() => rename(to, aside))
+        console.error(`didn’t trim ${from}: it changed while Ted checked it`)
+        continue
+      }
+      moved = true
+    }
+  } finally {
+    await removeInside(root, trash)
+  }
+  return moved
 }
 
 async function buildOutput(root: string, cache: string): Promise<[string, string][]> {

@@ -1030,6 +1030,7 @@ export function createTasks(options: {
     },
     days: () => store.settings().trimIdleCachesAfterDays,
     activity: cacheActivity,
+    worktreesDir,
     ...(options.retentionNow && { now: options.retentionNow }),
   })
   async function cacheActivity(displayId: string): Promise<CacheActivity> {
@@ -1037,7 +1038,8 @@ export function createTasks(options: {
     if (!task || task.archived || task.stage === 'done' || task.runs.length > 0) return 'busy'
     const checks = store.listCheckRuns(task.id)
     if (checks.some((c) => c.finishedAt === undefined)) return 'busy'
-    if (await apps.running(task.id)) return 'busy'
+    const appActivity = await apps.activity(task.id)
+    if (appActivity === 'running') return 'busy'
     const times = [
       task.updatedAt,
       ...store.listStageEntries(task.id).map((e) => e.at),
@@ -1047,7 +1049,7 @@ export function createTasks(options: {
         .filter((r) => r.taskId === task.id)
         .flatMap((r) => [r.startedAt, r.revivedAt ?? r.startedAt, r.ended?.at ?? r.startedAt]),
     ]
-    return { at: Math.max(...times.map((at) => Date.parse(at))) }
+    return { at: Math.max(appActivity.at, ...times.map((at) => Date.parse(at))) }
   }
   const lifecycle = createLocalLifecycle({
     store,

@@ -411,6 +411,8 @@ export function createLocalLifecycle(options: {
       // Git refuses `worktree remove` once a worktree's .git is gone, which happens when a
       // Watchman watch writes cookie files while git deletes the folder.
       await removeInside(path.dirname(target.file), path.basename(target.file))
+      if (await lstat(target.file).catch(() => undefined))
+        throw new RequestError(409, `couldn’t remove ${target.file}`)
       for (const clone of clones) {
         await plain(options.reposDir, clone)
           .then(() => git.removeWorktree(clone, target.file))
