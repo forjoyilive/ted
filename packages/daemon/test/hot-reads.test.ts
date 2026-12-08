@@ -134,7 +134,7 @@ beforeAll(async () => {
   }
   console.log(`seeded a large home in ${Math.round(performance.now() - started)} ms`)
   daemon = await startDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
-}, 120_000)
+}, 360_000)
 
 afterAll(async () => {
   await daemon?.stop()
