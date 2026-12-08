@@ -114,8 +114,10 @@ async function moveOut(root: string, targets: [string, string][]): Promise<boole
       const arrived = await lstat(to)
       if (arrived.ino !== checked.ino || arrived.dev !== checked.dev) {
         const aside = path.join(root, `untrimmed-${randomBytes(6).toString('hex')}`)
-        await rename(to, from).catch(() => rename(to, aside))
-        console.error(`didn’t trim ${from}: it changed while Ted checked it`)
+        await rename(to, aside)
+        console.error(
+          `didn’t trim ${from}: it changed while Ted checked it, so Ted moved what it found to ${aside}`,
+        )
         continue
       }
       moved = true
