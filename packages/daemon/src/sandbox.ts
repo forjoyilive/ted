@@ -1336,8 +1336,11 @@ async function real(file: string): Promise<string> {
 
 // Seatbelt matches these paths without regard to case.
 function overlaps(a: string, b: string): boolean {
-  const [x, y] = [a.toLowerCase(), b.toLowerCase()]
-  return inside(x, y) || inside(y, x)
+  const within = (folder: string, file: string) => {
+    const relative = path.relative(folder.toLowerCase(), file.toLowerCase())
+    return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..'
+  }
+  return within(a, b) || within(b, a)
 }
 
 function inside(folder: string, file: string): boolean {

@@ -554,29 +554,36 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
     expect(asked).toContain(path.join(await realpath(tedHome), 'sandbox', 'NB-1', 'cache'))
   })
 
-  test('a volume save folder that overlaps Ted’s home, in any case, gets no rule', async () => {
+  test('a volume save folder that overlaps Ted’s home, in any case or as a ..-named child, gets no rule', async () => {
     const home = await realpath(tedHome)
-    const sandbox = createSandbox({
-      tedHome,
-      env: () => process.env,
-      volumeSaves: async () => path.join(path.dirname(home), path.basename(home).toUpperCase()),
-    })
-    const { argv, env } = await sandbox.wrap(['/bin/sh', '-c'], {
-      ...scope(),
-      sockets: [],
-      reads: [],
-      groups: xcode,
-    })
-    const [command, ...args] = argv
-    const { stdout } = await execFileAsync(
-      command,
-      [
-        ...args,
-        `mkdir '${home}/NSIRD_xcodebuild_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
-      ],
-      { cwd: worktree, env: withSandboxEnv(process.env, env) },
-    )
-    expect(stdout.trim()).toBe('refused')
+    const dotted = path.join(home, '..disk')
+    await mkdir(dotted)
+    for (const found of [
+      path.join(path.dirname(home), path.basename(home).toUpperCase()),
+      dotted,
+    ]) {
+      const sandbox = createSandbox({
+        tedHome,
+        env: () => process.env,
+        volumeSaves: async () => found,
+      })
+      const { argv, env } = await sandbox.wrap(['/bin/sh', '-c'], {
+        ...scope(),
+        sockets: [],
+        reads: [],
+        groups: xcode,
+      })
+      const [command, ...args] = argv
+      const { stdout } = await execFileAsync(
+        command,
+        [
+          ...args,
+          `mkdir '${found}/NSIRD_xcodebuild_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
+        ],
+        { cwd: worktree, env: withSandboxEnv(process.env, env) },
+      )
+      expect(stdout.trim()).toBe('refused')
+    }
   })
 
   test('without ios-xcode, a sandboxed command gets none of Xcode’s folders and runs with the daemon’s own umask', async () => {
