@@ -324,7 +324,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
         testInvocationStore.close()
         await stopWatchingLeader()
         await store.shutdownPromise()
-        await leaderThread.exited()
+        await leaderThread.closed()
       }
     },
   }

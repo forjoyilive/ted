@@ -46,6 +46,10 @@ export function receiveOpenProgress(
   }
 }
 
+export function stopOpenProgress(): void {
+  onMaterialized = undefined
+}
+
 export function sendOpenProgress(channelName: string, total: number): void {
   const channel = new BroadcastChannel(channelName)
   channel.unref()

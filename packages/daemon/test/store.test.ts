@@ -84,31 +84,39 @@ describe('TedStore', () => {
     }
   })
 
-  test('keeps Tasks after the store is closed and reopened, and close waits for the leader to let go of its files', async () => {
-    const running = new Set<Worker>()
-    const started = (worker: Worker) => {
-      running.add(worker)
-      worker.once('exit', () => running.delete(worker))
-    }
-    process.on('worker', started)
-    let first: TedStore
+  test('keeps Tasks after the store is closed and reopened, and reuses the closed store’s leader worker', async () => {
+    const started: Worker[] = []
+    const onWorker = (worker: Worker) => started.push(worker)
+    process.on('worker', onWorker)
+    const otherDir = await mkdtemp(path.join(tmpdir(), 'ted-store-other-'))
     try {
-      first = await openStore({ directory: dir })
-    } finally {
-      process.off('worker', started)
-    }
-    const created = await first.createTask({ title: 'Fix login' })
-    await first.close()
+      const first = await openStore({ directory: dir })
+      const created = await first.createTask({ title: 'Fix login' })
+      await first.close()
+      expect((await readdir(path.join(dir, 'ted'))).filter((f) => f.endsWith('-journal'))).toEqual(
+        [],
+      )
 
-    expect(running.size).toBe(0)
-    expect((await readdir(path.join(dir, 'ted'))).filter((f) => f.endsWith('-journal'))).toEqual([])
+      const before = started.length
+      const second = await openStore({ directory: dir })
+      try {
+        expect(started.length).toBe(before)
+        expect(second.listTasks()).toEqual([created])
+        expect((await second.createTask({ title: 'Next' })).displayId).toBe('DEV-2')
 
-    const second = await openStore({ directory: dir })
-    try {
-      expect(second.listTasks()).toEqual([created])
-      expect((await second.createTask({ title: 'Next' })).displayId).toBe('DEV-2')
+        const other = await openStore({ directory: otherDir })
+        try {
+          expect(started.length).toBe(before + 1)
+          expect(other.listTasks()).toEqual([])
+        } finally {
+          await other.close()
+        }
+      } finally {
+        await second.close()
+      }
     } finally {
-      await second.close()
+      process.off('worker', onWorker)
+      await rm(otherDir, { recursive: true, force: true })
     }
   })
 
