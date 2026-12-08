@@ -1,7 +1,75 @@
+diff --git a/dist/client-session/adapter.d.ts b/dist/client-session/adapter.d.ts
+index a70f3aea46f2d27a80aab77060bb49068a04ca28..d3bbfca74c173c13f32c6a180fa7c3e0f467e359 100644
+--- a/dist/client-session/adapter.d.ts
++++ b/dist/client-session/adapter.d.ts
+@@ -114,7 +114,7 @@ export declare const makeAdapter: ({ sync, ...options }: NodeAdapterOptions & {
+  *
+  * @see https://livestore.dev/docs/reference/adapters/node for setup guide
+  */
+-export declare const makeWorkerAdapter: ({ workerUrl, workerExtraArgs, ...options }: NodeAdapterOptions & {
++export declare const makeWorkerAdapter: ({ workerUrl, workerExtraArgs, spawnWorker, ...options }: NodeAdapterOptions & {
+     /**
+      * Example: `new URL('./livestore.worker.ts', import.meta.url)`
+      */
+@@ -124,5 +124,9 @@ export declare const makeWorkerAdapter: ({ workerUrl, workerExtraArgs, ...option
+      * via `getWorkerArgs()`
+      */
+     workerExtraArgs?: Schema.Json;
++    /**
++     * Returns the worker to run the leader in, given the encoded worker args, instead of starting `workerUrl`.
++     */
++    spawnWorker?: (workerArgv: string) => import('node:events').EventEmitter & { postMessage(message: any, transfer?: ReadonlyArray<any>): void; terminate(): Promise<number> };
+ }) => Adapter;
+ //# sourceMappingURL=adapter.d.ts.map
+\ No newline at end of file
 diff --git a/dist/client-session/adapter.js b/dist/client-session/adapter.js
-index c1394ca2df4f0533352c2d97de54f65f87b32c5c..2684458ba2dc8f1fa83e62ab1a697284741301df 100644
+index c1394ca2df4f0533352c2d97de54f65f87b32c5c..8b51015fe5c59778913fa3f2c06566ec916e16e9 100644
 --- a/dist/client-session/adapter.js
 +++ b/dist/client-session/adapter.js
+@@ -84,7 +84,7 @@ export const makeAdapter = ({ sync, ...options }) => makeAdapterImpl({ ...option
+  *
+  * @see https://livestore.dev/docs/reference/adapters/node for setup guide
+  */
+-export const makeWorkerAdapter = ({ workerUrl, workerExtraArgs, ...options }) => makeAdapterImpl({ ...options, leaderThread: { _tag: 'multi-threaded', workerUrl, workerExtraArgs } });
++export const makeWorkerAdapter = ({ workerUrl, workerExtraArgs, spawnWorker, ...options }) => makeAdapterImpl({ ...options, leaderThread: { _tag: 'multi-threaded', workerUrl, workerExtraArgs, spawnWorker } });
+ const makeAdapterImpl = ({ storage, devtools: devtoolsOptionsInput, clientId = hostname(), 
+ // TODO make this dynamic and actually support multiple sessions
+ sessionId = 'static', testing, resetPersistence = false, leaderThread: leaderThreadInput, }) => ((adapterArgs) => Effect.gen(function* () {
+@@ -144,6 +144,7 @@ sessionId = 'static', testing, resetPersistence = false, leaderThread: leaderThr
+             sessionId,
+             workerUrl: leaderThreadInput.workerUrl,
+             workerExtraArgs: leaderThreadInput.workerExtraArgs,
++            spawnWorker: leaderThreadInput.spawnWorker,
+             storage,
+             devtools: devtoolsOptions,
+             bootStatusQueue,
+@@ -251,17 +252,16 @@ const makeLocalLeaderThread = ({ storeId, clientId, schema, makeSqliteDb, syncOp
+         return { leaderThread, initialSnapshot };
+     }).pipe(Effect.provide(layer));
+ });
+-const makeWorkerLeaderThread = ({ shutdown, storeId, clientId, sessionId, workerUrl, workerExtraArgs, storage, devtools, bootStatusQueue, syncPayloadEncoded, testing, }) => Effect.gen(function* () {
+-    const nodeWorker = new WT.Worker(workerUrl, {
++const makeWorkerLeaderThread = ({ shutdown, storeId, clientId, sessionId, workerUrl, workerExtraArgs, spawnWorker, storage, devtools, bootStatusQueue, syncPayloadEncoded, testing, }) => Effect.gen(function* () {
++    const workerArgv = yield* Schema.encodeEffect(WorkerSchema.WorkerArgv)({
++        storeId,
++        clientId,
++        sessionId,
++        extraArgs: workerExtraArgs,
++    }).pipe(Effect.orDie);
++    const nodeWorker = spawnWorker !== undefined ? spawnWorker(workerArgv) : new WT.Worker(workerUrl, {
+         execArgv: process.env.DEBUG_WORKER !== undefined ? ['--inspect --enable-source-maps'] : ['--enable-source-maps'],
+-        argv: [
+-            yield* Schema.encodeEffect(WorkerSchema.WorkerArgv)({
+-                storeId,
+-                clientId,
+-                sessionId,
+-                extraArgs: workerExtraArgs,
+-            }).pipe(Effect.orDie),
+-        ],
++        argv: [workerArgv],
+     });
+     const innerWorkerContext = yield* Layer.build(RpcClient.layerProtocolWorker({ size: 1, concurrency: 100 }).pipe(Layer.provide(PlatformNode.NodeWorker.layer(() => nodeWorker)), Layer.provide(RpcWorker.layerInitialMessage(WorkerSchema.LeaderWorkerInnerInitialMessage.payloadSchema, Effect.succeed({ storeId, clientId, storage, devtools, syncPayloadEncoded })))));
+     const worker = yield* RpcClient.make(WorkerSchema.LeaderWorkerInnerRpcs).pipe(Effect.provide(innerWorkerContext), UnknownError.mapToUnknownError, Effect.tapCause((cause) => shutdown(Exit.failCause(cause))), Effect.withSpan('@livestore/adapter-node:adapter:setupLeaderThread'));
 @@ -273,7 +273,7 @@ const makeWorkerLeaderThread = ({ shutdown, storeId, clientId, sessionId, worker
      const bootStatusFiber = yield* runInWorkerStream('BootStatusStream', worker.BootStatusStream({})).pipe(Stream.tap((bootStatus) => Queue.offer(bootStatusQueue, bootStatus)), Stream.runDrain, Effect.tapCause((cause) => Cause.hasInterruptsOnly(cause) === true ? Effect.void : shutdown(Exit.failCause(cause))), Effect.interruptible, Effect.tapCauseLogPretty, Effect.forkScoped);
      yield* Queue.await(bootStatusQueue).pipe(Effect.andThen(Fiber.interrupt(bootStatusFiber)), Effect.tapCauseLogPretty, Effect.forkScoped);
@@ -36,3 +104,29 @@ index 3747584f3470f7da8da2656f00e1395116b6ac65..974604736ee038e53fb7751523384549
              }), (db) => Effect.sync(() => db.close()));
      };
      // Might involve some async work, so we're running them concurrently
+diff --git a/dist/make-leader-worker.d.ts b/dist/make-leader-worker.d.ts
+index f1e68c40279f765f3d46d9497e9a2f1c95259f7a..c3f45b29d99f16297478d6a334e3001d05862df7 100644
+--- a/dist/make-leader-worker.d.ts
++++ b/dist/make-leader-worker.d.ts
+@@ -14,6 +14,8 @@ export type WorkerOptions = {
+         serviceName?: string;
+     };
+     testing?: TestingOverrides;
++    /** Replaces `NodeWorkerRunner.layer`, which serves the worker's `parentPort`. */
++    runnerLayer?: import('effect/Layer').Layer<import('effect/workers/WorkerRunner').WorkerRunnerPlatform>;
+ } & LogConfig.LoggerOptions;
+ export declare const getWorkerArgs: () => {
+     readonly clientId: string;
+diff --git a/dist/make-leader-worker.js b/dist/make-leader-worker.js
+index 08961980893d07c1899a21e6554d3bb37f85500e..645928fae65b84c8c97afe7c6bce737dd58d2d89 100644
+--- a/dist/make-leader-worker.js
++++ b/dist/make-leader-worker.js
+@@ -22,7 +22,7 @@ export const makeWorkerEffect = (options) => {
+     const TracingLive = options.otelOptions?.tracer !== undefined
+         ? OtelTracer.layerWithoutOtelTracer.pipe(Layer.provideMerge(Layer.succeed(OtelTracer.OtelTracer, options.otelOptions.tracer)))
+         : Layer.empty;
+-    const workerLayer = makeWorkerRunnerInner(options).pipe(Layer.provideMerge(RpcServer.layerProtocolWorkerRunner), Layer.provideMerge(PlatformNode.NodeWorkerRunner.layer), Layer.provideMerge(FetchHttpClient.layer), Layer.provideMerge(PlatformNode.NodeFileSystem.layer), Layer.provideMerge(TracingLive), Layer.provideMerge(options.logger ?? Layer.empty), Layer.provideMerge(Layer.succeed(References.MinimumLogLevel, options.logLevel ?? (isDevEnv() === true ? 'Debug' : 'Info'))));
++    const workerLayer = makeWorkerRunnerInner(options).pipe(Layer.provideMerge(RpcServer.layerProtocolWorkerRunner), Layer.provideMerge(options.runnerLayer ?? PlatformNode.NodeWorkerRunner.layer), Layer.provideMerge(FetchHttpClient.layer), Layer.provideMerge(PlatformNode.NodeFileSystem.layer), Layer.provideMerge(TracingLive), Layer.provideMerge(options.logger ?? Layer.empty), Layer.provideMerge(Layer.succeed(References.MinimumLogLevel, options.logLevel ?? (isDevEnv() === true ? 'Debug' : 'Info'))));
+     return RpcServer.make(WorkerSchema.LeaderWorkerInnerRpcs).pipe(Effect.scoped, Effect.tapCauseLogPretty, Effect.annotateLogs({
+         thread: options.otelOptions?.serviceName ?? 'livestore-node-leader-thread',
+         processId: process.pid,
