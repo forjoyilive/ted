@@ -46,7 +46,7 @@ export function receiveOpenProgress(
   }
 }
 
-export function sendOpenProgress(channelName: string, total: number): void {
+export function sendOpenProgress(channelName: string, total: number): () => void {
   const channel = new BroadcastChannel(channelName)
   channel.unref()
   channel.postMessage({ total })
@@ -59,17 +59,24 @@ export function sendOpenProgress(channelName: string, total: number): void {
     channel.postMessage(pending)
     pending = 0
   }
-  channel.onmessage = () => {
-    onMaterialized = undefined
-    flush()
-    channel.postMessage({ finished: true })
-    channel.close()
-  }
-  onMaterialized = (count) => {
-    pending += count
+  const count = (materialized: number) => {
+    pending += materialized
     if (pending >= forwardEvery) flush()
     else timer ??= setTimeout(flush, flushAfterMs)
   }
+  const stop = () => {
+    clearTimeout(timer)
+    timer = undefined
+    channel.close()
+    if (onMaterialized === count) onMaterialized = undefined
+  }
+  channel.onmessage = () => {
+    flush()
+    channel.postMessage({ finished: true })
+    stop()
+  }
+  onMaterialized = count
+  return stop
 }
 
 export function counted<T extends Record<string, (...args: never[]) => unknown>>(handlers: T): T {

@@ -37,6 +37,7 @@ import {
   type CopySkip,
   type CreatedBy,
   chatRequestKinds,
+  checkHoldReason,
   type DaemonEvent,
   type DesignReview,
   type DiffRow,
@@ -137,7 +138,7 @@ import {
 import { createFailureStore } from './failures.ts'
 import { eventlogFile, storeId } from './files.ts'
 import { intervalBoundaries } from './interval-schema.ts'
-import { followLeaderThread } from './leader-thread.ts'
+import { leaseLeader } from './leader-pool.ts'
 import { type EventHead, reached, waitForLeader } from './persisted.ts'
 import { receiveOpenProgress } from './progress.ts'
 import { legacyPurpose, structuralPurpose } from './request-purpose.ts'
@@ -356,6 +357,7 @@ interface LiveState {
   newWorkHeld: string | undefined
   piSandboxReason: string | undefined
   heldBusy: BusyHold | undefined
+  checkHolds: ReadonlyMap<string, string>
   checksWaiting: ReadonlyMap<string, number>
   waitingUnchanged: boolean
   shutDown: boolean
@@ -381,18 +383,17 @@ export async function openContext({
 }) {
   const progressChannel = `ted-store-progress-${randomUUID()}`
   const stopProgress = receiveOpenProgress(progressChannel, onProgress)
-  const leaderChannel = `ted-store-leader-${randomUUID()}`
-  const leaderThread = followLeaderThread(leaderChannel)
+  const leaderThread = leaseLeader()
   const store = await createStorePromise({
     schema,
     storeId,
     adapter: makeWorkerAdapter({
       storage: { type: 'fs', baseDirectory: directory },
       workerUrl: new URL('./leader-worker.ts', import.meta.url),
+      spawnWorker: leaderThread.spawnWorker,
       workerExtraArgs: {
         directory,
         progressChannel,
-        leaderChannel,
         countEvents: onProgress !== undefined,
       },
     }),
@@ -404,7 +405,7 @@ export async function openContext({
     },
     async (error: unknown) => {
       await stopProgress(false)
-      leaderThread.stopFollowing()
+      await leaderThread.abandon()
       throw new Error(describeOpenError(error), { cause: error })
     },
   )
@@ -416,6 +417,7 @@ export async function openContext({
     newWorkHeld: undefined,
     piSandboxReason: undefined,
     heldBusy: undefined,
+    checkHolds: new Map(),
     checksWaiting: new Map(),
     waitingUnchanged: false,
     shutDown: false,
@@ -1139,6 +1141,7 @@ export async function openContext({
       placed?.skipsBusy === true ||
       heldAnswer ||
       pendingMessages.some((message) => message.waitForSlot && message.after !== undefined)
+    const checkHold = [...storeState.checkHolds.values()].at(0)
     const place =
       queued || queuedContinuation
         ? (placed?.place ?? (queued ? reads.queue().findIndex((q) => q.id === row.id) + 1 : 0))
@@ -1228,9 +1231,11 @@ export async function openContext({
             : storeState.queueActivity.startHolds?.has(row.id)
               ? { hold: storeState.queueActivity.startHolds.get(row.id) ?? '' }
               : place > 0
-                ? storeState.newWorkHeld === undefined
-                  ? { place, ...(skipsBusy && { skipsBusy: true as const }) }
-                  : { hold: storeState.newWorkHeld }
+                ? storeState.newWorkHeld !== undefined
+                  ? { hold: storeState.newWorkHeld }
+                  : checkHold !== undefined && !skipsBusy
+                    ? { hold: checkHoldReason(checkHold) }
+                    : { place, ...(skipsBusy && { skipsBusy: true as const }) }
                 : { hold: 'Waiting for a Provider' },
       }),
       ...(place > 0 && storeState.heldBusy && { busy: storeState.heldBusy }),
@@ -1243,9 +1248,11 @@ export async function openContext({
           ? { hold: `${r.agent} is off. Enable it in Settings → Providers.` }
           : storeState.newWorkHeld !== undefined
             ? { hold: storeState.newWorkHeld }
-            : storeState.heldBusy
-              ? { hold: busyHold }
-              : {}),
+            : checkHold !== undefined
+              ? { hold: checkHoldReason(checkHold) }
+              : storeState.heldBusy
+                ? { hold: busyHold }
+                : {}),
       })),
       pausedRuns,
       runs: stoppingTasks.has(row.id) ? [] : live.map((r) => r.state as RunState),

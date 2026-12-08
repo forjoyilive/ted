@@ -49,6 +49,8 @@ export interface MachineArea {
   piSandboxProblem(): string | undefined
   holdWhenBusy(held: BusyHold | undefined): void
   busyHold(): BusyHold | undefined
+  holdForCheck(firingId: string, check: string | undefined): void
+  checkHold(): string | undefined
   onWriteResult(listener: (error?: unknown) => void): () => void
   close(): Promise<void>
 }
@@ -305,6 +307,16 @@ export function machineArea(ctx: StoreContext): MachineArea {
       storeState.stateCommits += 1
       updatedTasks(tasksWaitingForSlots())
     },
+    holdForCheck(firingId, check) {
+      if (storeState.checkHolds.get(firingId) === check) return
+      const holds = new Map(storeState.checkHolds)
+      if (check === undefined) holds.delete(firingId)
+      else holds.set(firingId, check)
+      storeState.checkHolds = holds
+      storeState.stateCommits += 1
+      updatedTasks(tasksWaitingForSlots())
+    },
+    checkHold: () => [...storeState.checkHolds.values()].at(0),
     onWriteResult(listener) {
       writeListeners.add(listener)
       return () => writeListeners.delete(listener)
@@ -324,7 +336,7 @@ export function machineArea(ctx: StoreContext): MachineArea {
         testInvocationStore.close()
         await stopWatchingLeader()
         await store.shutdownPromise()
-        await leaderThread.exited()
+        await leaderThread.closed()
       }
     },
   }

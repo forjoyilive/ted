@@ -100,7 +100,11 @@ export function nowLine(
       ? ` · ${devices.booted.length} of ${devices.limit} simulators and emulators running`
       : ''
   const busy = slots.busy !== undefined ? ` · ${busyHold}` : ''
-  return `Now: ${counts(slots)}${busy}${running}`
+  const check =
+    slots.checkHold !== undefined
+      ? ` · new Runs wait for the scheduled check “${slots.checkHold}”`
+      : ''
+  return `Now: ${counts(slots)}${busy}${check}${running}`
 }
 
 export function deviceWaitText(wait: DeviceWait, machine: string): string {

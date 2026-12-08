@@ -1854,6 +1854,7 @@ export function createTasks(options: {
         holders.map((h) => h.task.id),
       ),
       busy: heldBusy !== undefined || busyPending,
+      checkHeld: store.checkHold() !== undefined,
     }
     return { use, holders, others, candidates }
   }
@@ -2513,6 +2514,7 @@ export function createTasks(options: {
       ]
     })
     for (const [i, entry] of queue.entries()) entry.place = i + 1
+    const checkHold = store.checkHold()
     return {
       limit: use.limit,
       working: use.working,
@@ -2538,6 +2540,7 @@ export function createTasks(options: {
       }),
       checks: checksNow(),
       ...(heldBusy !== undefined && { busy: heldBusy }),
+      ...(checkHold !== undefined && { checkHold }),
     }
   }
 

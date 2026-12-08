@@ -262,6 +262,40 @@ describe('Automation admission', () => {
   })
 })
 
+describe('startsNow while a Scheduled Check runs', () => {
+  const queue = queueOrder([
+    task('waiting', 'urgent', 1),
+    { id: 'firing', kind: 'automation', rank: 1, factoryId: 'nb' },
+    { id: 'requested', kind: 'sub-agent', rank: 1, factoryId: 'nb' },
+    { id: 'handed', kind: 'sub-agent', rank: 2, factoryId: 'nb' },
+    { id: 'cleanup', kind: 'task', rank: 2, factoryId: 'nb', skipsBusy: true },
+    { id: 'pushed', kind: 'automation', rank: 2, factoryId: 'nb', pastLimits: true },
+    { id: 'draft', kind: 'automation-draft', rank: 1, factoryId: 'nb' },
+    { id: 'chat', kind: 'coordinator', rank: 1, factoryId: 'nb' },
+  ])
+
+  test('holds gated work even with nothing working; chats, drafts, hand-offs, Start now and busy-skipping work still start', () => {
+    const started = startsNow(queue, {
+      limit: 6,
+      working: 0,
+      byFactory: {},
+      caps: {},
+      handoffs: new Set(['handed']),
+      checkHeld: true,
+    })
+    expect(started.map((e) => e.id).sort()).toEqual(
+      ['chat', 'cleanup', 'draft', 'handed', 'pushed'].sort(),
+    )
+  })
+
+  test('the held work starts once the check ends', () => {
+    const started = startsNow(queue, { limit: 10, working: 0, byFactory: {}, caps: {} })
+    expect(started.map((e) => e.id)).toEqual(
+      expect.arrayContaining(['waiting', 'firing', 'requested']),
+    )
+  })
+})
+
 describe('startsNow with a slot handoff', () => {
   const subAgent = (id: string, rank: number, factoryId = 'nb') =>
     ({ id, kind: 'sub-agent', rank, factoryId }) as const
