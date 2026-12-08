@@ -32,6 +32,7 @@ export interface Integrations {
   fix(request: RunFixRequest): Promise<RunFixResult>
   start(): void
   close(): Promise<void>
+  closeGitHub(): Promise<void>
 }
 
 export interface IntegrationsOptions {
@@ -415,6 +416,7 @@ export function createIntegrations(options: IntegrationsOptions): Integrations {
       closing = Promise.allSettled([loaded, ...pending]).then(() => undefined)
       return closing
     },
+    closeGitHub: () => gh.close(),
   }
 }
 

@@ -1345,6 +1345,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           await tasks.close()
           await runs.close()
           await shellsClosed
+          await integrations.closeGitHub()
         },
       }
       return { ...services, agentAvailability: createAgentAvailability({ ...services, store }) }
