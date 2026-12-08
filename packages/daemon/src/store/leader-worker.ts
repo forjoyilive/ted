@@ -7,7 +7,7 @@ import * as Exit from 'effect/Exit'
 import { redactSecrets } from '../redact.ts'
 import { eventCount } from './files.ts'
 import { portRunnerLayer } from './port-runner.ts'
-import { sendOpenProgress, stopOpenProgress } from './progress.ts'
+import { sendOpenProgress } from './progress.ts'
 import { schema } from './schema.ts'
 import { markEventsSynced } from './sync-head.ts'
 
@@ -40,20 +40,23 @@ async function lead(workerArgv: string, port: MessagePort): Promise<void> {
   const read = reader()
   const args = read.object(read.object(parseJson(workerArgv), 'workerArgv').extraArgs, 'extraArgs')
   const directory = read.string(args, 'directory')
-  stopOpenProgress()
-  if (read.boolean(args, 'countEvents')) {
-    sendOpenProgress(read.string(args, 'progressChannel'), await eventCount(directory))
-  }
-  const marked = await markEventsSynced(directory)
-  if (marked.kind === 'failed') {
-    console.error(
-      redactSecrets(
-        `marking the event log as synced failed, so LiveStore keeps every event in memory: ${marked.reason}`,
-      ),
+  const stopProgress = read.boolean(args, 'countEvents')
+    ? sendOpenProgress(read.string(args, 'progressChannel'), await eventCount(directory))
+    : undefined
+  try {
+    const marked = await markEventsSynced(directory)
+    if (marked.kind === 'failed') {
+      console.error(
+        redactSecrets(
+          `marking the event log as synced failed, so LiveStore keeps every event in memory: ${marked.reason}`,
+        ),
+      )
+    }
+    const exit = await Effect.runPromiseExit(
+      makeWorkerEffect({ schema, runnerLayer: portRunnerLayer(port) }),
     )
+    if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) throw Cause.squash(exit.cause)
+  } finally {
+    stopProgress?.()
   }
-  const exit = await Effect.runPromiseExit(
-    makeWorkerEffect({ schema, runnerLayer: portRunnerLayer(port) }),
-  )
-  if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) throw Cause.squash(exit.cause)
 }

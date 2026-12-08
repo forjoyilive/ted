@@ -51,6 +51,7 @@ class LeaderSession extends EventEmitter {
   readonly #stopListening: () => void
   #ended = false
   #closing = false
+  #reserved = false
 
   constructor(host: Host, workerArgv: string) {
     super()
@@ -104,8 +105,20 @@ class LeaderSession extends EventEmitter {
     await this.#end(false, 1)
   }
 
-  get ended(): boolean {
-    return this.#ended
+  release(): void {
+    if (!this.#reserved) return
+    this.#reserved = false
+    putBack(this.#host)
+  }
+
+  async discard(): Promise<void> {
+    if (!this.#ended) {
+      await this.kill()
+      return
+    }
+    if (!this.#reserved) return
+    this.#reserved = false
+    if (!this.#host.exited) await this.#host.worker.terminate()
   }
 
   #emitError(event: 'error' | 'messageerror', error: Error): void {
@@ -117,8 +130,10 @@ class LeaderSession extends EventEmitter {
     this.#ended = true
     this.#stopListening()
     this.#port.close()
-    if (reusable) putBack(this.#host)
-    else if (!this.#host.exited) await this.#host.worker.terminate()
+    if (reusable) {
+      this.#reserved = true
+      this.#host.worker.unref()
+    } else if (!this.#host.exited) await this.#host.worker.terminate()
     this.emit('exit', code)
     this.#finished.resolve()
   }
@@ -139,10 +154,10 @@ export function leaseLeader(): LeaderLease {
     },
     async closed() {
       await session?.closed()
+      session?.release()
     },
     async abandon() {
-      if (session === undefined || session.ended) return
-      await session.kill()
+      await session?.discard()
     },
   }
 }
