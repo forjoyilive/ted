@@ -1217,6 +1217,7 @@ describe('Automations', () => {
 
   test('while a Scheduled Check’s command runs, a started Task waits for it, and starts when the check ends', async () => {
     const client = await startTed()
+    await client.ok('PATCH', '/settings', { waitWhenBusy: false })
     const release = path.join(scratch, 'release-check')
     const automation = await create(client, {
       name: 'Nightly tests',
