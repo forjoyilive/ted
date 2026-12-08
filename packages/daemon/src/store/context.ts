@@ -1,3 +1,4 @@
+import '../wasm-code-gc.ts'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
