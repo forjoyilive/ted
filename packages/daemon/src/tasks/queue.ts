@@ -66,6 +66,7 @@ export interface SlotUse {
   caps: Readonly<Record<string, number | undefined>>
   handoffs?: ReadonlySet<string>
   busy?: boolean
+  checkHeld?: boolean
 }
 
 function sortKind(e: QueueEntry): QueueKind {
@@ -121,7 +122,7 @@ export function startsNow<T extends QueueEntry>(ordered: readonly T[], use: Slot
       !use.handoffs?.has(entry.id)
     ) {
       if (working >= use.limit) continue
-      if (use.busy && working > 0 && !entry.skipsBusy) continue
+      if (!entry.skipsBusy && ((use.busy && working > 0) || use.checkHeld)) continue
       const cap = factory === undefined ? undefined : use.caps[factory]
       if (factory !== undefined && cap !== undefined && (byFactory[factory] ?? 0) >= cap) continue
     }
