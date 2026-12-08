@@ -37,6 +37,7 @@ import {
   type CopySkip,
   type CreatedBy,
   chatRequestKinds,
+  checkHoldReason,
   type DaemonEvent,
   type DesignReview,
   type DiffRow,
@@ -356,6 +357,7 @@ interface LiveState {
   newWorkHeld: string | undefined
   piSandboxReason: string | undefined
   heldBusy: BusyHold | undefined
+  checkHolds: ReadonlyMap<string, string>
   checksWaiting: ReadonlyMap<string, number>
   waitingUnchanged: boolean
   shutDown: boolean
@@ -416,6 +418,7 @@ export async function openContext({
     newWorkHeld: undefined,
     piSandboxReason: undefined,
     heldBusy: undefined,
+    checkHolds: new Map(),
     checksWaiting: new Map(),
     waitingUnchanged: false,
     shutDown: false,
@@ -1139,6 +1142,7 @@ export async function openContext({
       placed?.skipsBusy === true ||
       heldAnswer ||
       pendingMessages.some((message) => message.waitForSlot && message.after !== undefined)
+    const checkHold = [...storeState.checkHolds.values()].at(0)
     const place =
       queued || queuedContinuation
         ? (placed?.place ?? (queued ? reads.queue().findIndex((q) => q.id === row.id) + 1 : 0))
@@ -1228,9 +1232,11 @@ export async function openContext({
             : storeState.queueActivity.startHolds?.has(row.id)
               ? { hold: storeState.queueActivity.startHolds.get(row.id) ?? '' }
               : place > 0
-                ? storeState.newWorkHeld === undefined
-                  ? { place, ...(skipsBusy && { skipsBusy: true as const }) }
-                  : { hold: storeState.newWorkHeld }
+                ? storeState.newWorkHeld !== undefined
+                  ? { hold: storeState.newWorkHeld }
+                  : checkHold !== undefined && !skipsBusy
+                    ? { hold: checkHoldReason(checkHold) }
+                    : { place, ...(skipsBusy && { skipsBusy: true as const }) }
                 : { hold: 'Waiting for a Provider' },
       }),
       ...(place > 0 && storeState.heldBusy && { busy: storeState.heldBusy }),
@@ -1243,9 +1249,11 @@ export async function openContext({
           ? { hold: `${r.agent} is off. Enable it in Settings → Providers.` }
           : storeState.newWorkHeld !== undefined
             ? { hold: storeState.newWorkHeld }
-            : storeState.heldBusy
-              ? { hold: busyHold }
-              : {}),
+            : checkHold !== undefined
+              ? { hold: checkHoldReason(checkHold) }
+              : storeState.heldBusy
+                ? { hold: busyHold }
+                : {}),
       })),
       pausedRuns,
       runs: stoppingTasks.has(row.id) ? [] : live.map((r) => r.state as RunState),

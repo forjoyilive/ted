@@ -1164,24 +1164,31 @@ export function createAutomations(options: AutomationsOptions): Automations {
     }
     entry.phase = 'slot'
     delete entry.until
-    const result = await checks.run({
-      automationId: automation.id,
-      name: automation.name,
-      factory,
-      check,
-      firingId: firing.id,
-      signal: entry.abort.signal,
-      onWaiting: (waiting) => {
-        entry.phase = waiting ? 'slot' : 'running'
-        reportChecks()
-        saved.touched(automation.id)
-      },
-      onStarted: () => {
-        entry.phase = 'running'
-        reportChecks()
-        saved.began(firing.id)
-      },
-    })
+    const result = await checks
+      .run({
+        automationId: automation.id,
+        name: automation.name,
+        factory,
+        check,
+        firingId: firing.id,
+        signal: entry.abort.signal,
+        onWaiting: (waiting) => {
+          entry.phase = waiting ? 'slot' : 'running'
+          reportChecks()
+          saved.touched(automation.id)
+        },
+        onStarted: () => {
+          entry.phase = 'running'
+          store.holdForCheck(firing.id, automation.name)
+          reportChecks()
+          saved.began(firing.id)
+          pump()
+        },
+      })
+      .finally(() => {
+        store.holdForCheck(firing.id, undefined)
+        if (!closed) pump()
+      })
     if (closed) return
     await finishCheck(automation, check, firing.id, result, ranWhileBusy)
   }
