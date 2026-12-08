@@ -17,7 +17,7 @@ import type {
   ThreadEvent,
   WaitingRequest,
 } from '@ted/protocol'
-import { defaultMachineSettings, tedPaths } from '@ted/protocol'
+import { checkHoldReason, defaultMachineSettings, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'vitest'
 import type { Clock } from '../src/clock.ts'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
@@ -1213,6 +1213,49 @@ describe('Automations', () => {
       'the next Run to pass',
     )
     expect(rows.map((r) => r.result.kind)).toEqual(['passed', 'dropped'])
+  })
+
+  test('while a Scheduled Check’s command runs, a started Task waits for it, and starts when the check ends', async () => {
+    const client = await startTed()
+    const release = path.join(scratch, 'release-check')
+    const automation = await create(client, {
+      name: 'Nightly tests',
+      prompt: undefined,
+      check: {
+        command: `while [ ! -f '${release}' ]; do sleep 0.1; done`,
+        timeout: '5m',
+        agentStep: 'never',
+      },
+    })
+    await client.ok('POST', `/automations/${automation.id}/run`)
+    await waitUntil(
+      async () => (await client.ok<RunSlots>('GET', '/slots')).checkHold === 'Nightly tests',
+      'the running Check to hold new Runs',
+    )
+    const started = await client.ok<Task>('POST', '/tasks', {
+      factory: 'NB',
+      start: true,
+      title: steps({ endTurn: true }),
+    })
+    const taskNow = async () =>
+      (await client.ok<Task[]>('GET', '/tasks')).find((t) => t.id === started.id)
+    await waitUntil(
+      async () => (await taskNow())?.status?.kind === 'queued',
+      'the Task to wait in the queue',
+    )
+    const held = await taskNow()
+    expect(held?.status).toEqual({ kind: 'queued', hold: checkHoldReason('Nightly tests') })
+    expect(held?.leadRunId).toBeUndefined()
+
+    await writeFile(release, '')
+    await waitForHistory(
+      client,
+      automation.id,
+      (rows) => rows[0]?.result.kind === 'passed',
+      'the Check to pass',
+    )
+    await waitUntil(async () => (await taskNow())?.leadRunId, 'the held Task to start')
+    expect((await client.ok<RunSlots>('GET', '/slots')).checkHold).toBeUndefined()
   })
 
   test('a scheduled Check waits while the computer is busy until its cutoff, runs sandboxed on the default branch, makes Tasks for failing tests and updates them when they fail again; its agent step files, notes and starts Tasks, and Ted falls back when the agent doesn’t report', async () => {

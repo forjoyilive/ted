@@ -2,6 +2,10 @@ import type { Priority } from './task.ts'
 
 export const busyHold = 'computer is busy'
 
+export function checkHoldReason(check: string): string {
+  return `Waiting for the scheduled check “${check}” to finish`
+}
+
 export const busyMarks = {
   cpu: { holdAbove: 0.9, resumeBelow: 0.75 },
   memory: { holdAbove: 0.9, resumeBelow: 0.8 },
@@ -162,4 +166,5 @@ export interface RunSlots {
   factories: FactorySlots[]
   checks: SlotChecks
   busy?: BusyHold
+  checkHold?: string
 }
