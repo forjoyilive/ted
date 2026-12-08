@@ -1,6 +1,15 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants, type Stats } from 'node:fs'
-import { access, type FileHandle, lstat, mkdir, open, readFile, realpath } from 'node:fs/promises'
+import {
+  access,
+  type FileHandle,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  stat,
+} from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -144,6 +153,7 @@ export function createSandbox(options: {
   bindFds?: boolean
   unixSockets?: () => Promise<string>
   simulatorRuntimes?: string
+  volumeSaves?: (dir: string, userTemp: string) => Promise<string | undefined>
 }): Sandbox {
   const platform = options.platform ?? process.platform
   let ready: string | undefined
@@ -235,7 +245,21 @@ export function createSandbox(options: {
           paths.unlisted = [perUserTemp, saves]
           const [first = ''] = path.relative(perUserTemp, paths.tedHome).split(path.sep)
           if (xcode) {
-            if (!inside(saves, paths.tedHome) && !inside(paths.tedHome, saves)) paths.saves = saves
+            paths.saves = []
+            if (!inside(saves, paths.tedHome) && !inside(paths.tedHome, saves))
+              paths.saves.push(saves)
+            for (const dir of [...paths.writable, paths.tmp, paths.cache]) {
+              const found = await (options.volumeSaves ?? volumeSaveFolder)(dir, perUserTemp)
+              if (
+                found === undefined ||
+                paths.saves.includes(found) ||
+                inside(found, paths.tedHome) ||
+                inside(paths.tedHome, found)
+              )
+                continue
+              paths.saves.push(found)
+              paths.unlisted.push(found)
+            }
             if (!inside(paths.tedHome, perUserTemp) && !xcodeTempNames.test(first))
               paths.userTemp = perUserTemp
           }
@@ -421,7 +445,7 @@ interface SandboxPaths {
   factoryCache?: string
   externalStorage: string[]
   sharedTmp?: string
-  saves?: string
+  saves?: string[]
   userTemp?: string
   unlisted?: string[]
   manifestLogs?: string
@@ -518,6 +542,36 @@ function darwinUserFolder(
       real(dir).then((found) => resolve(/["\n\r]/.test(found) ? undefined : found))
     })
   })
+}
+
+// Foundation saves a file on a volume other than the per-user temp folder's through that volume's own
+// .TemporaryItems/folders.<uid>/TemporaryItems, so Xcode's saves into a cache on another drive land there.
+async function volumeSaveFolder(dir: string, userTemp: string): Promise<string | undefined> {
+  try {
+    const device = (await stat(dir)).dev
+    if ((await stat(userTemp)).dev === device) return undefined
+    let mount = dir
+    for (let parent = path.dirname(mount); parent !== mount; parent = path.dirname(mount)) {
+      if ((await stat(parent)).dev !== device) break
+      mount = parent
+    }
+    const top = await lstat(path.join(mount, '.TemporaryItems'))
+    if (!top.isDirectory() || top.isSymbolicLink()) return undefined
+    const uid = process.getuid?.()
+    if (uid === undefined) return undefined
+    let current = path.join(mount, '.TemporaryItems')
+    for (const part of [`folders.${uid}`, 'TemporaryItems']) {
+      current = path.join(current, part)
+      await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error
+      })
+      const entry = await lstat(current)
+      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.uid !== uid) return undefined
+    }
+    return /["\n\r]/.test(current) ? undefined : current
+  } catch {
+    return undefined
+  }
 }
 
 async function cacheFolder(home: string, given: string, dir: string, locations?: StorageLocations) {
@@ -856,9 +910,9 @@ function seatbeltArgs(
     `(deny file-write* file-read-data file-read-xattr ${param('P', personal)})`,
     `(allow file-read-data file-read-xattr ${param('R', [...paths.readable, ...own])})`,
     `(allow file-write* ${param('W', own)})`,
-    ...(paths.saves === undefined
-      ? []
-      : [`(allow ${ownTemp} (regex #"^${escapeRegex(paths.saves)}/NSIRD_(${xcodeSavers})_"))`]),
+    ...(paths.saves ?? []).map(
+      (saves) => `(allow ${ownTemp} (regex #"^${escapeRegex(saves)}/NSIRD_(${xcodeSavers})_"))`,
+    ),
     ...(paths.userTemp === undefined
       ? []
       : [

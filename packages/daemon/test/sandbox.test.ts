@@ -516,6 +516,42 @@ describe.runIf(process.platform === 'darwin')('the sandbox on macOS', () => {
     await rm(xcodeSave, { recursive: true, force: true })
   })
 
+  test('with ios-xcode, a cache on another volume gets Xcode’s saves in that volume’s TemporaryItems folder', async () => {
+    const volumeSaves = await realpath(await mkdtemp(path.join(outside, 'TemporaryItems-')))
+    const asked: string[] = []
+    const sandbox = createSandbox({
+      tedHome,
+      env: () => process.env,
+      volumeSaves: async (dir) => {
+        asked.push(dir)
+        return dir.endsWith(`${path.sep}cache`) ? volumeSaves : undefined
+      },
+    })
+    const run = async (groups?: SandboxAccess[]) => {
+      const { argv, env } = await sandbox.wrap(['/bin/sh', '-c'], {
+        ...scope(),
+        sockets: [],
+        reads: [],
+        ...(groups !== undefined && { groups }),
+      })
+      const [command, ...args] = argv
+      const script = [
+        `mkdir '${volumeSaves}/NSIRD_xcodebuild_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
+        `mkdir '${volumeSaves}/NSIRD_TextEdit_${randomUUID()}' 2>/dev/null && echo wrote || echo refused`,
+        `ls '${volumeSaves}' >/dev/null 2>&1 && echo listed || echo refused`,
+      ].join('; ')
+      const { stdout } = await execFileAsync(command, [...args, script], {
+        cwd: worktree,
+        env: withSandboxEnv(process.env, env),
+      })
+      return stdout.trim().split('\n')
+    }
+    expect(await run()).toEqual(['refused', 'refused', 'refused'])
+    expect(asked).toEqual([])
+    expect(await run(xcode)).toEqual(['wrote', 'refused', 'refused'])
+    expect(asked).toContain(path.join(await realpath(tedHome), 'sandbox', 'NB-1', 'cache'))
+  })
+
   test('without ios-xcode, a sandboxed command gets none of Xcode’s folders and runs with the daemon’s own umask', async () => {
     const id = randomUUID()
     const xcodeSave = path.join(saves, `NSIRD_xcodebuild_${id}`)
