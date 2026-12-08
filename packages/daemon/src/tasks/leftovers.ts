@@ -10,7 +10,7 @@ import {
 } from '../leftover-processes.ts'
 import { removeInside } from './remove-files.ts'
 
-const taskName = /^[A-Z][A-Z0-9]{1,4}-[1-9][0-9]*$/
+export const taskName = /^[A-Z][A-Z0-9]{1,4}-[1-9][0-9]*$/
 
 export async function endTaskProcesses(
   home: string,

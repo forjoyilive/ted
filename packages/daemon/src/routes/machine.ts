@@ -14,6 +14,7 @@ import {
   createdByKinds,
   deviceSlotLimits,
   editorIds,
+  idleCacheDayLimits,
   idleRunSleepLimits,
   isLinearIntakeScope,
   isLinearTeamKey,
@@ -452,6 +453,17 @@ export const settingParsers: {
       throw new HttpError(
         400,
         `deleteArchivedChatsAfterDays must be null or a whole number from ${min} to ${max}`,
+      )
+    }
+    return value
+  },
+  trimIdleCachesAfterDays(value) {
+    if (value === null) return null
+    const { min, max } = idleCacheDayLimits
+    if (!isInteger(value) || value < min || value > max) {
+      throw new HttpError(
+        400,
+        `trimIdleCachesAfterDays must be null or a whole number from ${min} to ${max}`,
       )
     }
     return value

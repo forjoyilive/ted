@@ -1,5 +1,9 @@
 import type { StorageSummary, StoredBackup } from '@ted/protocol'
-import { archivedTaskDayLimits, runOutputDayLimits } from '@ted/protocol/settings'
+import {
+  archivedTaskDayLimits,
+  idleCacheDayLimits,
+  runOutputDayLimits,
+} from '@ted/protocol/settings'
 import {
   formatBytes,
   type StorageFolderChange,
@@ -38,6 +42,7 @@ const day = {
 
 const runOutputChoices = [1, 3, 7, 14, 30, 90, 365]
 const archivedChoices = [7, 14, 30, 90, 365]
+const idleCacheChoices = [1, 3, 7, 14, 30, 90]
 
 function runOutputOptions(current: number) {
   const { min, max } = runOutputDayLimits
@@ -50,6 +55,14 @@ function runOutputOptions(current: number) {
 function archivedOptions(current: number | null) {
   const { min, max } = archivedTaskDayLimits
   const days = [...new Set([...archivedChoices, ...(current === null ? [] : [current])])]
+    .filter((d) => d >= min && d <= max)
+    .sort((a, b) => a - b)
+  return [{ value: 0, label: 'Never' }, ...days.map((d) => ({ value: d, label: plural(d, 'day') }))]
+}
+
+function idleCacheOptions(current: number | null) {
+  const { min, max } = idleCacheDayLimits
+  const days = [...new Set([...idleCacheChoices, ...(current === null ? [] : [current])])]
     .filter((d) => d >= min && d <= max)
     .sort((a, b) => a - b)
   return [{ value: 0, label: 'Never' }, ...days.map((d) => ({ value: d, label: plural(d, 'day') }))]
@@ -576,6 +589,17 @@ export function StoragePage({ settings, dispatch }: SettingsPageProps) {
             </SettingRow>
             <ArchivedTasksRow days={settings.deleteArchivedAfterDays} />
             <ArchivedChatsRow days={settings.deleteArchivedChatsAfterDays} />
+            <SettingRow setting="app.storage.idle-caches" labelFor="idle-cache-days">
+              <Select
+                id="idle-cache-days"
+                value={settings.trimIdleCachesAfterDays ?? 0}
+                options={idleCacheOptions(settings.trimIdleCachesAfterDays)}
+                width={110}
+                onChange={(value) =>
+                  ted.updateSettings({ trimIdleCachesAfterDays: value === 0 ? null : value })
+                }
+              />
+            </SettingRow>
           </SettingsGroup>
 
           <ExportGroup />

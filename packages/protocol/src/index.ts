@@ -1020,6 +1020,7 @@ export {
   type FactoryNotifications,
   factoryNotifications,
   firstFactoryNotifications,
+  idleCacheDayLimits,
   idleRunSleepLimits,
   type MachineSettings,
   type Profile,

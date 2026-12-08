@@ -396,6 +396,15 @@ describe('settings and Factories over the daemon API', () => {
     )
     await ted.updateSettings({ deleteArchivedChatsAfterDays: null })
     expect((await ted.getSettings()).deleteArchivedChatsAfterDays).toBeNull()
+
+    expect((await ted.getSettings()).trimIdleCachesAfterDays).toBe(3)
+    await ted.updateSettings({ trimIdleCachesAfterDays: 14 })
+    expect((await ted.getSettings()).trimIdleCachesAfterDays).toBe(14)
+    await expect(ted.updateSettings({ trimIdleCachesAfterDays: 91 })).rejects.toThrow(
+      'trimIdleCachesAfterDays must be null or a whole number from 1 to 90',
+    )
+    await ted.updateSettings({ trimIdleCachesAfterDays: null })
+    expect((await ted.getSettings()).trimIdleCachesAfterDays).toBeNull()
   })
 
   test('a client turns Start at login and Stay Awake off and on', async () => {

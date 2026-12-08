@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { Factory, Plan, PlanDetail, RunSummary, Task } from '@ted/protocol'
@@ -458,7 +458,7 @@ describe('Run output retention in the daemon', () => {
 
   const runFolders = () => readdir(path.join(home, 'runs'))
 
-  test('a Done Task’s Run chat stays for 7 days, then shows “Output no longer kept”; a shorter setting removes it sooner; an archived Task is deleted once deleteArchivedAfterDays pass, and an archived chat once deleteArchivedChatsAfterDays pass', async () => {
+  test('a Done Task’s Run chat stays for 7 days, then shows “Output no longer kept”; a shorter setting removes it sooner; an archived Task is deleted once deleteArchivedAfterDays pass, and an archived chat once deleteArchivedChatsAfterDays pass; an idle open Task’s build output goes once trimIdleCachesAfterDays pass', async () => {
     let client = await start()
     const ok = async <T>(method: string, route: string, body?: unknown): Promise<T> => {
       const res = await client.call(method, route, body)
@@ -517,9 +517,19 @@ describe('Run output retention in the daemon', () => {
     expect((await client.getRun(doneRun)).run).toMatchObject({ taskId: done.id, state: 'finished' })
     const before = await client.call('GET', `/runs/${doneRun}/chat`)
     expect(JSON.stringify(before.body.items)).toContain('working on it')
+    const openCache = path.join(home, 'sandbox', open.displayId)
+    const derivedData = path.join(openCache, 'cache', 'xcode', 'DerivedData')
+    const downloads = path.join(openCache, 'cache', 'gradle', 'caches', 'modules-2')
+    await mkdir(derivedData, { recursive: true })
+    await mkdir(downloads, { recursive: true })
     await daemon?.stop()
 
     client = await start(6)
+    await waitUntil(
+      async () => (await stat(derivedData).catch(() => undefined)) === undefined || undefined,
+      'the idle open Task’s build output to be trimmed',
+    )
+    expect((await stat(downloads)).isDirectory()).toBe(true)
     await new Promise((resolve) => setTimeout(resolve, 1000))
     expect((await runFolders()).sort()).toEqual([doneRun, openRun, subRun].sort())
 

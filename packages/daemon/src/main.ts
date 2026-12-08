@@ -15,6 +15,9 @@ import { holdAwakeWithOs, holdOnPowerWithOs } from './stay-awake.ts'
 
 closeInheritedFds()
 delete process.env.ELECTRON_RUN_AS_NODE
+// Under Electron, fs treats a worktree's .asar files as folders, so deleting Electron.app
+// in node_modules fails with ENOTEMPTY. The release isn't packed in an asar.
+Object.assign(process, { noAsar: true })
 
 const paths = tedPaths(tedHome())
 mkdirSync(paths.logs, { recursive: true, mode: 0o700 })

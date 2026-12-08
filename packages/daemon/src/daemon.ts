@@ -649,6 +649,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           }),
         },
         ...(options.snoozes !== undefined && { snoozes: options.snoozes }),
+        ...(options.retention?.now && { retentionNow: options.retention.now }),
         ...(options.heldRequests !== undefined && { heldRequests: options.heldRequests }),
         ...(options.linear?.intakeLimit !== undefined && {
           linearIntakeLimit: options.linear.intakeLimit,
@@ -870,14 +871,24 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         Promise.all([archiveCleanup.sweep(), chatArchiveCleanup.sweep()]).catch((error: unknown) =>
           console.error('deleting archived Tasks or chats failed:', error),
         )
+      const trimCaches = () =>
+        tasks
+          .trimIdleCaches()
+          .catch((error: Error) => console.error('trimming idle Task caches failed:', error))
       void prune()
       void prunePhoneImages()
       void sweepArchived()
+      void trimCaches()
       let keptDays = store.settings().runOutputDays
       let archivedDays = store.settings().deleteArchivedAfterDays
       let archivedChatDays = store.settings().deleteArchivedChatsAfterDays
+      let trimDays = store.settings().trimIdleCachesAfterDays
       const stopPruningOnChange = store.subscribe((event) => {
         if (event.type !== 'settings-changed') return
+        if (event.settings.trimIdleCachesAfterDays !== trimDays) {
+          trimDays = event.settings.trimIdleCachesAfterDays
+          void trimCaches()
+        }
         if (
           event.settings.deleteArchivedAfterDays !== archivedDays ||
           event.settings.deleteArchivedChatsAfterDays !== archivedChatDays
@@ -894,6 +905,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         void prune()
         void prunePhoneImages()
         void sweepArchived()
+        void trimCaches()
       }, options.retention?.checkEveryMs ?? pruneEveryMs)
       pruneTimer.unref()
       storage = createStorage({

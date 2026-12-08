@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { executionIds } from '@ted/protocol'
 import { afterEach, beforeEach, expect, expectTypeOf, test } from 'vitest'
 import { createBanners } from '../src/banners.ts'
-import { branchExists, hasLocalBranch } from '../src/git.ts'
+import { branchExists, hasLocalBranch, listWorktrees } from '../src/git.ts'
 import { createSandbox } from '../src/sandbox.ts'
 import { openStore, type TedStore } from '../src/store/index.ts'
 import type { MergeArea } from '../src/store/merge.ts'
@@ -82,6 +82,7 @@ test('worktree handles survive adapter reconstruction and reject foreign or unkn
   expect((await local.command(handle, command)).outcome).toBe('passed')
   expect(await readFile(path.join(file, 'stub-handle'), 'utf8')).toBe('allowed')
   await rm(path.join(file, 'stub-handle'))
+  await writeFile(path.join(file, '.git'), 'gitdir: /nowhere\n')
   await expect(local.remove(handle)).rejects.toThrow()
   const alias = local.worktree(ref, { name: 'renamed', repo: 'acme/widgets' })
   store.worktreeRemoved(task.id, 'widgets')
@@ -183,7 +184,14 @@ test('local clone, create, copy and removal use handles and refuse a linked Task
   )
   store.worktreeCreated(task.id, { ...restored, worktree: local.localPath(restoredHandle) })
   expect(backend().localPath(restoredHandle)).toBe(file)
+  await rm(path.join(file, '.git'))
+  await writeFile(path.join(file, '.watchman-cookie-host-1-1'), '')
   await local.remove(restoredHandle)
+  await expect(stat(file)).rejects.toThrow()
+  const tail = path.join(task.displayId, 'widgets')
+  expect((await listWorktrees(local.localPath(clone))).some((w) => w.path.endsWith(tail))).toBe(
+    false,
+  )
   store.worktreeRemoved(task.id, 'widgets')
   const rollback = await local.create(clone, entry, 'ted/rollback', true)
   await local.rollback(rollback)

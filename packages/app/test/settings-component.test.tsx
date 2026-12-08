@@ -214,6 +214,12 @@ test('Storage sets when chats and archived tasks are deleted and measures again 
   ).toEqual(['1 day', '3 days', '7 days', '14 days', '30 days', '90 days', '365 days'])
   await user().selectOptions(days, '30')
   expect(update.mock.calls).toEqual([[{ runOutputDays: 30 }]])
+  const trim = within(group).getByRole<HTMLSelectElement>('combobox', {
+    name: 'Delete build output of idle Tasks',
+  })
+  expect(trim.value).toBe('3')
+  await user().selectOptions(trim, '0')
+  expect(update.mock.calls.at(-1)).toEqual([{ trimIdleCachesAfterDays: null }])
 
   rerender(
     <StoragePage settings={{ ...defaultMachineSettings, runOutputDays: 45 }} dispatch={vi.fn()} />,

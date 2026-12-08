@@ -357,6 +357,10 @@ const entries = {
     name: 'Delete archived Agent chats',
     help: 'Archived Coordinator and planning chats go with their conversations. Tasks they created stay. Counted from when the chat was archived. This can’t be undone.',
   },
+  'app.storage.idle-caches': {
+    name: 'Delete build output of idle Tasks',
+    help: 'Deletes Xcode and Gradle build output from the sandbox cache of an open Task that has had no Run, App or Check for this long. Downloaded dependencies stay, so the next build only takes longer.',
+  },
   'app.storage.export': { name: 'Export a Factory', heading: true },
   'app.storage.export.factory': { name: 'Factory' },
   'app.storage.export.format': { name: 'Format' },

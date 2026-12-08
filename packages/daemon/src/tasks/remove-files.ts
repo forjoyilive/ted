@@ -10,5 +10,5 @@ export async function removeInside(root: string, name: string): Promise<void> {
   const target = path.join(realRoot, name)
   const entry = await lstat(target).catch(() => undefined)
   if (!entry) return
-  await rm(target, { recursive: entry.isDirectory(), force: true })
+  await rm(target, { recursive: entry.isDirectory(), force: true, maxRetries: 3 })
 }

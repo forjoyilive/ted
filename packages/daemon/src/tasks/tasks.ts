@@ -344,6 +344,7 @@ import {
 import { createBrowserBroker } from './browser.ts'
 import { createBulkIntake, type FiringLink, IntakeBudgetError } from './bulk-intake.ts'
 import { createCacheSeeds } from './cache-seeds.ts'
+import { type CacheActivity, createCacheTrim } from './cache-trim.ts'
 import { conversationText } from './carry-over.ts'
 import { commitChanges, fileDiffs, taskChanges, taskCommits } from './changes.ts'
 import { createCheckQuestions } from './check-questions.ts'
@@ -791,6 +792,7 @@ export interface Tasks {
   delete(ref: string, options: DeleteTaskRequest): Promise<void>
   removeFactoryTasks(factoryId: string, options: { closePullRequests: boolean }): Promise<void>
   removeFactoryCaches(factoryId: string): Promise<void>
+  trimIdleCaches(): Promise<string[]>
   block(ref: string, caller: Caller, by: string): Promise<Task>
   unblock(ref: string, caller: Caller, by?: string): Task
   slots(): Promise<RunSlots>
@@ -971,6 +973,7 @@ export function createTasks(options: {
   ciStuckMs?: { noChecks: number; pending: number }
   stallAfterMs?: number
   snoozes?: { now?: () => Date; checkEveryMs?: number }
+  retentionNow?: () => Date
   heldRequests?: { maxMs?: number }
   busy?: Busy
   busyCheckEveryMs?: number
@@ -1018,6 +1021,34 @@ export function createTasks(options: {
     checkSlots: options.checkSlots,
     env: () => options.env?.() ?? process.env,
   })
+  const cacheTrim = createCacheTrim({
+    async root() {
+      const external = options.storageLocations?.configured('sandbox-caches')
+      if (external === undefined) return path.join(path.dirname(worktreesDir), 'sandbox')
+      await options.storageLocations?.requireAvailable('sandbox-caches')
+      return path.join(external, 'tasks')
+    },
+    days: () => store.settings().trimIdleCachesAfterDays,
+    activity: cacheActivity,
+    ...(options.retentionNow && { now: options.retentionNow }),
+  })
+  async function cacheActivity(displayId: string): Promise<CacheActivity> {
+    const task = store.getTask(displayId)
+    if (!task || task.archived || task.stage === 'done' || task.runs.length > 0) return 'busy'
+    const checks = store.listCheckRuns(task.id)
+    if (checks.some((c) => c.finishedAt === undefined)) return 'busy'
+    if (await apps.running(task.id)) return 'busy'
+    const times = [
+      task.updatedAt,
+      ...store.listStageEntries(task.id).map((e) => e.at),
+      ...checks.flatMap((c) => [c.startedAt, c.finishedAt ?? c.startedAt]),
+      ...store
+        .listRuns()
+        .filter((r) => r.taskId === task.id)
+        .flatMap((r) => [r.startedAt, r.revivedAt ?? r.startedAt, r.ended?.at ?? r.startedAt]),
+    ]
+    return { at: Math.max(...times.map((at) => Date.parse(at))) }
+  }
   const lifecycle = createLocalLifecycle({
     store,
     banners,
@@ -11090,6 +11121,7 @@ export function createTasks(options: {
     movePlan: factoryMove.movePlan,
     moveToFactory: factoryMove.moveToFactory,
     removeFactoryTasks,
+    trimIdleCaches: () => cacheTrim.trim(),
     async removeFactoryCaches(factoryId) {
       await seeds.remove(factoryId)
       const home = path.dirname(worktreesDir)
@@ -12327,7 +12359,7 @@ export function createTasks(options: {
       githubSync?.close()
       await pumping
       stopping.abort()
-      await Promise.all([...background, seeds.close()])
+      await Promise.all([...background, seeds.close(), cacheTrim.close()])
       await apps.close()
     },
     async browserApp(ref, caller, app) {

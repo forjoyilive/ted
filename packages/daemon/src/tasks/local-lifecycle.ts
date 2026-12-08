@@ -407,6 +407,18 @@ export function createLocalLifecycle(options: {
     const target = binding(handle, 'worktree')
     await plain(options.worktreesDir, target.file, false, true)
     const clones = target.clones ?? [clonePath(options.reposDir, target.repo)]
+    if (!(await hasGitEntry(target.file))) {
+      // Git refuses `worktree remove` once a worktree's .git is gone, which happens when a
+      // Watchman watch writes cookie files while git deletes the folder.
+      await removeInside(path.dirname(target.file), path.basename(target.file))
+      for (const clone of clones) {
+        await plain(options.reposDir, clone)
+          .then(() => git.removeWorktree(clone, target.file))
+          .catch(() => undefined)
+      }
+      bindings.delete(handle.id)
+      return
+    }
     let failure: unknown
     let removed = false
     for (const clone of clones) {
@@ -586,6 +598,10 @@ export function createLocalLifecycle(options: {
     endProcesses,
     rollback,
   }
+}
+
+async function hasGitEntry(worktree: string): Promise<boolean> {
+  return (await lstat(path.join(worktree, '.git')).catch(() => undefined)) !== undefined
 }
 
 export async function plain(

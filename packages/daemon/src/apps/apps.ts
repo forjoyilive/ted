@@ -212,6 +212,7 @@ export interface Apps {
   envFor(taskId: string): Promise<Record<string, string>>
   stopRepo(taskId: string, repo: string): Promise<void>
   stopTask(taskId: string): Promise<void>
+  running(taskId: string): Promise<boolean>
   simulators(): SimulatorSlots
   emulators(): SimulatorSlots
   show(taskId: string, ref: AppRef): Promise<TaskApp>
@@ -1377,6 +1378,17 @@ export function createApps(options: AppsOptions): Apps {
     return found
   }
 
+  async function anyRunning(taskId: string): Promise<boolean> {
+    const root = taskDir(taskId)
+    for (const repoName of safeDirs(root)) {
+      for (const appSlug of safeDirs(path.join(root, repoName))) {
+        const instance = await readInstance(path.join(root, repoName, appSlug))
+        if (instance && instance.ended === undefined) return true
+      }
+    }
+    return false
+  }
+
   async function stopAll(taskId: string, repo?: string): Promise<void> {
     const root = taskDir(taskId)
     for (const repoName of safeDirs(root)) {
@@ -1608,6 +1620,7 @@ export function createApps(options: AppsOptions): Apps {
       await sims.remove(taskId, repo)
       await emus.remove(taskId, repo)
     },
+    running: anyRunning,
     async stopTask(taskId) {
       await stopAll(taskId)
       await sims.remove(taskId)

@@ -58,6 +58,8 @@ export const runOutputDayLimits = { min: 1, max: 365 } as const
 
 export const archivedTaskDayLimits = { min: 1, max: 365 } as const
 
+export const idleCacheDayLimits = { min: 1, max: 90 } as const
+
 export const idleRunSleepLimits = { min: 1, max: 1440 } as const
 
 export const quitChoices = ['ask', 'keep-running', 'stop'] as const
@@ -119,6 +121,7 @@ export interface MachineSettings {
   runOutputDays: number
   deleteArchivedAfterDays: number | null
   deleteArchivedChatsAfterDays: number | null
+  trimIdleCachesAfterDays: number | null
   quitWithWorkRunning: QuitChoice
   showTrayIcon: boolean
   startAtLogin: boolean
@@ -186,6 +189,7 @@ export const defaultMachineSettings: MachineSettings = {
   runOutputDays: 7,
   deleteArchivedAfterDays: null,
   deleteArchivedChatsAfterDays: null,
+  trimIdleCachesAfterDays: 3,
   quitWithWorkRunning: 'ask',
   showTrayIcon: true,
   startAtLogin: true,
