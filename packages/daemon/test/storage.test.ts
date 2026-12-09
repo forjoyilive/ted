@@ -634,7 +634,8 @@ describe('Changing storage folders', { timeout: 90_000 }, () => {
     const locations = await openStorageLocations(home, { apply: false })
     const sandbox = createSandbox({ tedHome: home, storageLocations: locations, env: () => ({}) })
     const external = path.join(await realpath(scratch), 'Ted Sandbox Caches')
-    const env = await sandbox.buildCaches(cache)
+    const movedCache = path.join(external, 'tasks', 'NB-1', 'cache')
+    const env = await sandbox.buildCaches(movedCache)
     expect(env.GRADLE_USER_HOME).toBe(path.join(external, 'tasks', 'NB-1', 'cache', 'gradle'))
     const gradle = path.join(external, 'tasks', 'NB-1', 'cache', 'gradle')
     expect((await lstat(gradle)).isDirectory()).toBe(true)
@@ -650,7 +651,7 @@ describe('Changing storage folders', { timeout: 90_000 }, () => {
 
     const marker = path.join(external, '.ted-storage-owner')
     await rename(marker, path.join(scratch, 'disconnected'))
-    await expect(sandbox.buildCaches(cache)).rejects.toThrow('Reconnect the drive')
+    await expect(sandbox.buildCaches(movedCache)).rejects.toThrow('Reconnect the drive')
     expect((await client.call('GET', '/storage/folders')).body).toContainEqual(
       expect.objectContaining({ kind: 'sandbox-caches', available: false }),
     )

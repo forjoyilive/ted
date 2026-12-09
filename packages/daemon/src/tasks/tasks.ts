@@ -218,6 +218,7 @@ import { type AsanaRead, type AsanaTree, readAsanaTree, retryingRead } from '../
 import { maxTasksPerFiring } from '../automations/check-failures.ts'
 import type { Banners } from '../banners.ts'
 import { type Busy, busyCheckEveryMs, createBusyHold } from '../busy.ts'
+import { createCacheLayout, taskFolder } from '../cache-layout.ts'
 import { proposalRows } from '../chats/requests.ts'
 import type { InstructionTries } from '../check-tries.ts'
 import { type Clock, clockWait, systemClock, type Timer } from '../clock.ts'
@@ -1009,6 +1010,7 @@ export function createTasks(options: {
     attachmentFile,
   } = options
   const execution = createTaskExecution(store)
+  const cacheLayout = createCacheLayout(path.dirname(worktreesDir), options.storageLocations)
   const seeds = createCacheSeeds({
     home: path.dirname(worktreesDir),
     ...(options.storageLocations && { locations: options.storageLocations }),
@@ -1021,12 +1023,7 @@ export function createTasks(options: {
     env: () => options.env?.() ?? process.env,
   })
   const cacheTrim = createCacheTrim({
-    async root() {
-      const external = options.storageLocations?.configured('sandbox-caches')
-      if (external === undefined) return path.join(path.dirname(worktreesDir), 'sandbox')
-      await options.storageLocations?.requireAvailable('sandbox-caches')
-      return path.join(external, 'tasks')
-    },
+    root: () => cacheLayout.cachesRoot(),
     days: () => store.settings().trimIdleCachesAfterDays,
     activity: cacheActivity,
     worktreesDir,
@@ -1179,7 +1176,6 @@ export function createTasks(options: {
     await Promise.race([untilChecksIdle(taskId), clockWait(clock, humanWaitMs, timer.signal)])
     timer.abort()
   }
-  const sandboxDir = path.join(path.dirname(worktreesDir), 'sandbox')
   const pullRequests = options.gh && createPullRequests({ store, gh: options.gh })
   let runAppOwner: RunAppOwner | undefined
   let ownerSet: (owner: RunAppOwner) => void = () => {}
@@ -1289,7 +1285,7 @@ export function createTasks(options: {
     repos: readonly TaskRepo[] = task.repos,
   ): Promise<Omit<SandboxScope, 'tmp'>> {
     const live = repos.filter((r) => !r.removed)
-    const cache = path.join(sandboxDir, task.displayId, 'cache')
+    const cache = await cacheLayout.cache(task.displayId)
     await seeds.startCache(task.factoryId, cache)
     return {
       writable: [...new Set(live.map((r) => r.worktree))],
@@ -1313,7 +1309,7 @@ export function createTasks(options: {
         sandbox: {
           sandbox: options.sandbox,
           scope: await sandboxScope(task, repos),
-          tmpRoot: path.join(sandboxDir, task.displayId),
+          tmpRoot: taskFolder(path.dirname(worktreesDir), task.displayId),
         },
       }
     } catch (error) {

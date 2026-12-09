@@ -38,6 +38,7 @@ test('the sandbox may write only the chat’s worktrees and its own tmp and cach
     commandScope({
       home: '/ted',
       chatId: 'c1',
+      cache: '/ted/sandbox/chat-c1/cache',
       checkout: [
         { clone: '/ted/repos/acme/web', worktree: '/ted/chat-code/c1/web' },
         { clone: '/ted/repos/acme/api', worktree: '/ted/chat-code/c1/api' },

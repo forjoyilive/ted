@@ -1649,12 +1649,12 @@ describe('the folders a sandbox opens', () => {
       unixSockets: async () => '',
       bindFds: true,
     })
-    const { argv, env, close } = await sandbox.wrap(['/bin/sh', '-c'], scope())
+    const parent = await realpath(outside)
+    const caches = path.join(parent, 'Ted Sandbox Caches')
+    const own = path.join(caches, 'tasks', 'NB-1', 'cache')
+    const { argv, env, close } = await sandbox.wrap(['/bin/sh', '-c'], { ...scope(), cache: own })
     try {
-      const parent = await realpath(outside)
-      const caches = path.join(parent, 'Ted Sandbox Caches')
       const backups = path.join(parent, 'Ted Backups')
-      const own = path.join(caches, 'tasks', 'NB-1', 'cache')
       expect(env.XDG_CACHE_HOME).toBe(own)
       const args = argv.join(' ')
       expect(args).toContain(`--tmpfs ${backups}`)

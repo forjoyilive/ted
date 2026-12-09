@@ -9,6 +9,7 @@ import {
   executionIds,
 } from '@ted/protocol'
 import type { Banners } from '../banners.ts'
+import { createCacheLayout, taskFolder, taskFoldersRoot } from '../cache-layout.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import { RequestError } from '../errors.ts'
 import { clonePath, ensureClone } from '../factories.ts'
@@ -497,15 +498,13 @@ export function createLocalLifecycle(options: {
         false,
         true,
       )
-    const sandboxDir = path.join(home, 'sandbox')
+    const sandboxDir = taskFoldersRoot(home)
     await plain(home, sandboxDir, false, true)
     await removeInside(options.worktreesDir, task.displayId)
     await removeInside(sandboxDir, task.displayId)
-    const external = options.locations?.configured('sandbox-caches')
-    if (external) {
-      await options.locations?.requireAvailable('sandbox-caches')
-      const taskCaches = path.join(external, 'tasks')
-      await plain(external, taskCaches, false, true)
+    const taskCaches = await createCacheLayout(home, options.locations).movedCachesRoot()
+    if (taskCaches) {
+      await plain(path.dirname(taskCaches), taskCaches, false, true)
       await removeInside(taskCaches, task.displayId)
     }
   }
@@ -554,12 +553,9 @@ export function createLocalLifecycle(options: {
               throw new RequestError(409, 'execution scope mismatch')
           }
           const resources = live.map((resource) => binding(resource, 'worktree'))
-          const sandboxDir = path.join(
-            path.dirname(options.worktreesDir),
-            'sandbox',
-            task.displayId,
-          )
-          const cache = path.join(sandboxDir, 'cache')
+          const home = path.dirname(options.worktreesDir)
+          const sandboxDir = taskFolder(home, task.displayId)
+          const cache = await createCacheLayout(home, options.locations).cache(task.displayId)
           await options.startCache(task.factoryId, cache)
           return {
             release,

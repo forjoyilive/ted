@@ -5,10 +5,12 @@ import type { ChatCommandResult, ChatCommandState } from '@ted/protocol'
 import type { AgentCommand } from '@ted/protocol/agent-files'
 import { isArray, parseJson } from '@ted/protocol/parse'
 import type { Banners } from '../banners.ts'
+import { createCacheLayout } from '../cache-layout.ts'
 import { loginShell } from '../command-env.ts'
 import { RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
 import { type Sandbox, type SandboxGrants, type SandboxScope, sandboxGrants } from '../sandbox.ts'
+import type { StorageLocations } from '../storage-locations.ts'
 import type { ChatCommandItem, StoredChatAgent } from '../store/chats.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
 import type { PlanCheckout } from '../store/plans.ts'
@@ -86,6 +88,7 @@ export interface CommandScope {
 export function commandScope(input: {
   home: string
   chatId: string
+  cache: string
   checkout: readonly PlanCheckout[]
   grants: SandboxGrants
 }): CommandScope {
@@ -94,7 +97,7 @@ export function commandScope(input: {
     scope: {
       writable: input.checkout.map((c) => c.worktree),
       readable: [...new Set(input.checkout.map((c) => c.clone))],
-      cache: path.join(folder, 'cache'),
+      cache: input.cache,
       ...input.grants,
     },
     tmpRoot: path.join(folder, 'tmp'),
@@ -151,6 +154,7 @@ async function checkoutKey(checkout: readonly PlanCheckout[]): Promise<string[]>
 
 export function createChatCommands(options: {
   home: string
+  locations?: StorageLocations
   store: TedStore
   checkSlots: CheckSlots
   sandbox: Sandbox
@@ -240,6 +244,9 @@ export function createChatCommands(options: {
     const { scope, tmpRoot } = commandScope({
       home: options.home,
       chatId: chat.chatId,
+      cache: await createCacheLayout(options.home, options.locations).cache(
+        chatSandboxName(chat.chatId),
+      ),
       checkout: chat.checkout,
       grants: sandboxGrants(workflow.settings),
     })

@@ -106,3 +106,32 @@ test('a Pi Run’s text names clones of its own Task’s files, and another Task
   expect(fromPiFiles(home, sent)).toBe(text)
   expect(await piFilesText({ home, store, runId: 'run-1', taskId: 'task-1', text })).toBe(sent)
 })
+
+test('a Pi Task Run’s cache is the Task’s cache on the moved drive', async () => {
+  const home = path.join(scratch, 'ted-home')
+  await mkdir(path.join(home, 'runs', 'run-1'), { recursive: true })
+  const cwd = path.join(scratch, 'elsewhere')
+  await mkdir(cwd, { recursive: true })
+  const drive = path.join(scratch, 'Ted Sandbox Caches')
+  const task = { displayId: 'NB-1', repos: [] as StoredTask['repos'] } as StoredTask
+  const input = {
+    home,
+    store: { getTask: () => task },
+    runId: 'run-1',
+    taskId: 'task-1',
+    cwd,
+    env: { HOME: path.join(scratch, 'user') },
+  }
+
+  const local = await piSandboxScope(input)
+  const moved = await piSandboxScope({
+    ...input,
+    locations: {
+      configured: (kind) => (kind === 'sandbox-caches' ? drive : undefined),
+      requireAvailable: async () => {},
+    },
+  })
+
+  expect(local.scope.cache).toBe(path.join(home, 'sandbox', 'NB-1', 'cache'))
+  expect(moved.scope.cache).toBe(path.join(drive, 'tasks', 'NB-1', 'cache'))
+})

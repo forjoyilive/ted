@@ -3,6 +3,7 @@ import path from 'node:path'
 import { tedPaths } from '@ted/protocol'
 import { piSessionFolder } from '../agents/pi.ts'
 import { piAgentDir } from '../agents/pi-health.ts'
+import { type CacheLocations, createCacheLayout } from '../cache-layout.ts'
 import { clonePath } from '../factories.ts'
 import type { SandboxScope } from '../sandbox.ts'
 import type { TedStore } from '../store/index.ts'
@@ -11,7 +12,8 @@ import { piFilesFolderMade } from './pi-files.ts'
 
 export interface PiScopeInput {
   home: string
-  store: TedStore
+  locations?: CacheLocations
+  store: Pick<TedStore, 'getTask'>
   runId: string
   taskId: string | undefined
   cwd: string
@@ -108,7 +110,7 @@ export async function piSandboxScope(input: PiScopeInput): Promise<PiSandbox> {
       ownTempOnly: true,
       hideProtected: true,
       network: 'outbound',
-      cache: path.join(paths.sandbox, task.displayId, 'cache'),
+      cache: await createCacheLayout(home, input.locations).cache(task.displayId),
     },
     env,
   }

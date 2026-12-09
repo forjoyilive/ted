@@ -1,4 +1,3 @@
-import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import type { Banners } from '../banners.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
@@ -49,7 +48,6 @@ export async function runScratchSetup(input: {
     if (!repo.setup) continue
     const problem = await sandboxProblem(input.sandbox, input.banners, input.factoryId)
     if (problem !== undefined) throw new SetupFailed(problem)
-    await mkdir(input.scope.cache, { recursive: true, mode: 0o700 })
     const log = path.join(input.logDir, `setup-${repo.name}.log`)
     const result = await runTaskCommand({
       label: 'setup',
