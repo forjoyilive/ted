@@ -9629,6 +9629,7 @@ export function createTasks(options: {
     async () => {
       const swept = await sweepLeftovers({
         home: path.dirname(worktreesDir),
+        layout: cacheLayout,
         hold: holdLeftBehind,
         signal: stopping.signal,
       })
