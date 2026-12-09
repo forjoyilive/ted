@@ -9,7 +9,12 @@ import {
   executionIds,
 } from '@ted/protocol'
 import type { Banners } from '../banners.ts'
-import { createCacheLayout, taskFolder, taskFoldersRoot } from '../cache-layout.ts'
+import {
+  type CacheLocations,
+  createCacheLayout,
+  taskFolder,
+  taskFoldersRoot,
+} from '../cache-layout.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import { RequestError } from '../errors.ts'
 import { clonePath, ensureClone } from '../factories.ts'
@@ -506,11 +511,7 @@ export function createLocalLifecycle(options: {
     await plain(home, sandboxDir, false, true)
     await removeInside(options.worktreesDir, task.displayId)
     await removeInside(sandboxDir, task.displayId)
-    const taskCaches = await layout.movedCachesRoot()
-    if (taskCaches) {
-      await plain(path.dirname(taskCaches), taskCaches, false, true)
-      await removeInside(taskCaches, task.displayId)
-    }
+    await removeMovedCache(home, options.locations, task.displayId)
   }
 
   async function rollback(made: CreatedWorktree): Promise<void> {
@@ -604,6 +605,17 @@ export function createLocalLifecycle(options: {
 
 async function hasGitEntry(worktree: string): Promise<boolean> {
   return (await lstat(path.join(worktree, '.git')).catch(() => undefined)) !== undefined
+}
+
+export async function removeMovedCache(
+  home: string,
+  locations: CacheLocations | undefined,
+  name: string,
+): Promise<void> {
+  const root = await createCacheLayout(home, locations).movedCachesRoot()
+  if (!root) return
+  await plain(path.dirname(root), root, false, true)
+  await removeInside(root, name)
 }
 
 export async function plain(

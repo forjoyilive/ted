@@ -69,6 +69,7 @@ import { mergesHere } from '@ted/protocol/stage'
 import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
 import type { Agents } from '../agents/index.ts'
 import type { Banners } from '../banners.ts'
+import type { CacheLocations } from '../cache-layout.ts'
 import {
   type AgentFileTargets,
   chosenDraft,
@@ -361,6 +362,7 @@ export function coordinatorNeverAnswers(comment: Comment): boolean {
 
 export function createCoordinators(options: {
   home: string
+  locations?: CacheLocations
   store: TedStore
   runs: RunManager
   tasks: Tasks
@@ -786,7 +788,7 @@ export function createCoordinators(options: {
     if (!present) {
       const latest = saved.get(c.id)
       if (!latest || latest.endedAt !== undefined || held(c.id)) {
-        await discard(checkout, dir, home)
+        await discard(checkout, dir, home, options.locations)
         throw new RequestError(409, 'This Coordinator chat was archived or deleted')
       }
       save({ ...latest, checkout })
@@ -800,7 +802,13 @@ export function createCoordinators(options: {
           : `Your working folder, ${dir}, holds a fresh checkout of each of the Factory’s repos at its latest base branch: ${entries.map((e) => `\`${e.name}/\` (${e.repo})`).join(', ')}.`,
     }
   }
-  const checkoutDeps = { home, banners: options.banners, reposDir: options.reposDir, store }
+  const checkoutDeps = {
+    home,
+    locations: options.locations,
+    banners: options.banners,
+    reposDir: options.reposDir,
+    store,
+  }
 
   async function instructionsFor(c: StoredCoordinator): Promise<string> {
     const agent = agentOf(c)
@@ -1525,7 +1533,7 @@ export function createCoordinators(options: {
     if (!c.checkout?.length && !/^[a-f0-9-]{36}$/.test(c.id)) return
     const dir = await codeFolder(c)
     if (c.checkout?.length || (await lstat(dir).catch(() => undefined))?.isDirectory())
-      await discard(c.checkout ?? [], dir, home)
+      await discard(c.checkout ?? [], dir, home, options.locations)
   }
   async function sweepCheckouts(): Promise<void> {
     const base = path.join(home, 'chat-code')
