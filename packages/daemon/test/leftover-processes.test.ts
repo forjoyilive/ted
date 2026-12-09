@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, realpath, rm, stat, symlink } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
@@ -142,27 +143,58 @@ test('the start-up sweep ends processes in a moved cache and removes its Task fo
   await mkdir(path.join(drive, 'tasks', 'NB-8', 'cache'), { recursive: true })
   await mkdir(path.join(drive, 'tasks', 'not-a-task'), { recursive: true })
   const real = await realpath(path.join(drive, 'tasks'))
-  const lists: number[] = []
-  const list = async () => {
-    lists.push(lists.length)
-    return lists.length === 1 ? [{ pid: 2 ** 30, path: path.join(real, 'NB-7', 'cache') }] : []
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  try {
+    const list = async () =>
+      child.exitCode === null && child.signalCode === null && child.pid !== undefined
+        ? [{ pid: child.pid, path: path.join(real, 'NB-7', 'cache') }]
+        : []
+
+    const swept = await sweepLeftovers({
+      home,
+      layout: createCacheLayout(home, movedTo(drive, true)),
+      list,
+      graceMs: 2_000,
+      hold: async (name, work) => {
+        if (name !== 'NB-8') await work()
+      },
+    })
+
+    expect(swept).toEqual({ tasks: ['NB-7'], processes: 1, folders: 1 })
+    await exited
+    expect(child.signalCode).toBe('SIGTERM')
+    await expect(stat(path.join(drive, 'tasks', 'NB-7'))).rejects.toThrow()
+    expect((await stat(path.join(drive, 'tasks', 'NB-8'))).isDirectory()).toBe(true)
+    expect((await stat(path.join(drive, 'tasks', 'not-a-task'))).isDirectory()).toBe(true)
+  } finally {
+    child.kill('SIGKILL')
   }
+})
+
+test('the start-up sweep removes nothing under a moved root replaced by a link during the sweep', async () => {
+  const home = path.join(dir, 'home')
+  const drive = path.join(dir, 'drive')
+  const outside = path.join(dir, 'outside')
+  await mkdir(path.join(home, 'worktrees'), { recursive: true })
+  await mkdir(path.join(drive, 'tasks', 'NB-7', 'cache'), { recursive: true })
+  await mkdir(path.join(outside, 'NB-7', 'kept'), { recursive: true })
 
   const swept = await sweepLeftovers({
     home,
     layout: createCacheLayout(home, movedTo(drive, true)),
-    list,
+    list: async () => [],
     graceMs: 0,
-    hold: async (name, work) => {
-      if (name !== 'NB-8') await work()
+    hold: async (_name, work) => {
+      await rename(path.join(drive, 'tasks'), path.join(drive, 'old'))
+      await symlink(outside, path.join(drive, 'tasks'))
+      await work()
     },
   })
 
-  expect(swept).toEqual({ tasks: ['NB-7'], processes: 0, folders: 1 })
-  expect(lists.length).toBe(2)
-  await expect(stat(path.join(drive, 'tasks', 'NB-7'))).rejects.toThrow()
-  expect((await stat(path.join(drive, 'tasks', 'NB-8'))).isDirectory()).toBe(true)
-  expect((await stat(path.join(drive, 'tasks', 'not-a-task'))).isDirectory()).toBe(true)
+  expect(swept).toEqual({ tasks: ['NB-7'], processes: 0, folders: 0 })
+  expect((await stat(path.join(outside, 'NB-7', 'kept'))).isDirectory()).toBe(true)
+  expect((await stat(path.join(drive, 'old', 'NB-7', 'cache'))).isDirectory()).toBe(true)
 })
 
 test('the start-up sweep never follows a link on the moved cache drive', async () => {

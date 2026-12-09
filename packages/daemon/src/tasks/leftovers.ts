@@ -20,7 +20,7 @@ function taskRoots(home: string, moved: string | undefined): string[] {
 
 async function movedRoot(layout: CacheLayout | undefined): Promise<string | undefined> {
   return layout?.movedCachesRoot().catch((error: Error) => {
-    console.error('couldn’t reach the moved cache drive, skipping it:', error)
+    console.error(`couldn’t reach the moved cache drive, skipping it: ${error.message}`)
     return undefined
   })
 }
@@ -68,13 +68,19 @@ export async function sweepLeftovers(options: {
 }): Promise<SweepResult> {
   const { signal } = options
   const list = options.list ?? processPaths
-  const roots: { real: string }[] = []
+  const roots: { path: string; real: string }[] = []
   const names = new Set<string>()
-  const allRoots = taskRoots(options.home, await movedRoot(options.layout))
+  const moved = await movedRoot(options.layout)
+  const allRoots = taskRoots(options.home, moved)
   for (const root of allRoots) {
     const entry = await lstat(root).catch(() => undefined)
     if (!entry?.isDirectory()) continue
-    roots.push({ real: await realpath(root) })
+    const real = await realpath(root).catch((error: Error) => {
+      console.error(`couldn’t read ${root}, skipping it: ${error.message}`)
+      return undefined
+    })
+    if (real === undefined) continue
+    roots.push({ path: root, real })
     for (const name of await readdir(root).catch((): string[] => [])) {
       if (taskName.test(name)) names.add(name)
     }
@@ -87,6 +93,20 @@ export async function sweepLeftovers(options: {
     },
   )
   if (signal?.aborted) return result
+  const changed = new Set<string>()
+  async function unchanged(root: { path: string; real: string }): Promise<boolean> {
+    if (changed.has(root.path)) return false
+    const entry = await lstat(root.path).catch(() => undefined)
+    const same =
+      entry?.isDirectory() === true &&
+      (await realpath(root.path).catch(() => undefined)) === root.real &&
+      (root.path !== moved || (await movedRoot(options.layout)) === moved)
+    if (!same) {
+      changed.add(root.path)
+      console.error(`${root.path} changed during the sweep, skipping it`)
+    }
+    return same
+  }
   const withProcesses = new Set<string>()
   for (const { path: file } of running) {
     for (const { real } of roots) {
@@ -107,9 +127,11 @@ export async function sweepLeftovers(options: {
           list,
           ...(options.graceMs !== undefined && { graceMs: options.graceMs }),
         })
-      for (const { real } of roots) {
+      for (const root of roots) {
+        const { real } = root
         const target = path.join(real, name)
         if (!(await lstat(target).catch(() => undefined))) continue
+        if (!(await unchanged(root))) continue
         await removeInside(real, name).catch((error: unknown) => {
           console.error(`couldn’t remove ${name} from ${path.basename(real)}:`, error)
         })
