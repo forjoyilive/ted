@@ -1,9 +1,13 @@
 import {
+  busyHold,
+  checkHoldReason,
   isChat,
   type Priority,
   priorities,
+  providerOffReason,
   type QueuedForSlot,
   type SlotHolder,
+  waitingForProvider,
 } from '@ted/protocol'
 import { defaultStagePriority, skipsBusyHoldByDefault } from '@ted/protocol/stage'
 import type { WorkflowSettings } from '../workflow/check.ts'
@@ -106,10 +110,64 @@ export function queueOrder<T extends QueueEntry>(entries: readonly T[]): T[] {
   )
 }
 
+export interface Holds {
+  newWork?: string
+  check?: string
+  busy?: true
+}
+
+export type Waiter =
+  | { as: 'task'; place: number; skipsBusy: boolean; providerOff?: string; startHold?: string }
+  | { as: 'sub-agent'; providerOff?: string }
+  | { as: 'start'; skipsBusy: boolean; working: number }
+
+export type QueueHold =
+  | { kind: 'provider-off'; agent: string }
+  | { kind: 'start-hold'; reason: string }
+  | { kind: 'provider' }
+  | { kind: 'new-work'; reason: string }
+  | { kind: 'check'; check: string }
+  | { kind: 'busy' }
+
+export function queueHold(waiter: Waiter, holds: Holds): QueueHold | undefined {
+  if (waiter.as !== 'start' && waiter.providerOff !== undefined)
+    return { kind: 'provider-off', agent: waiter.providerOff }
+  if (waiter.as === 'task') {
+    if (waiter.startHold !== undefined) return { kind: 'start-hold', reason: waiter.startHold }
+    if (waiter.place === 0) return { kind: 'provider' }
+  }
+  if (holds.newWork !== undefined) return { kind: 'new-work', reason: holds.newWork }
+  const skipsBusy = waiter.as !== 'sub-agent' && waiter.skipsBusy
+  if (skipsBusy) return undefined
+  if (holds.check !== undefined) return { kind: 'check', check: holds.check }
+  const busy = holds.busy === true && (waiter.as !== 'start' || waiter.working > 0)
+  return busy ? { kind: 'busy' } : undefined
+}
+
+export function queueHoldText(hold: QueueHold): string {
+  switch (hold.kind) {
+    case 'provider-off':
+      return providerOffReason(hold.agent)
+    case 'start-hold':
+    case 'new-work':
+      return hold.reason
+    case 'provider':
+      return waitingForProvider
+    case 'check':
+      return checkHoldReason(hold.check)
+    case 'busy':
+      return busyHold
+  }
+}
+
 export function startsNow<T extends QueueEntry>(ordered: readonly T[], use: SlotUse): T[] {
   let working = use.working
   const byFactory = { ...use.byFactory }
   const started: T[] = []
+  const holds: Holds = {
+    ...(use.checkHeld && { check: '' }),
+    ...(use.busy && { busy: true as const }),
+  }
   for (const entry of ordered) {
     if (isChat(entry.kind)) {
       started.push(entry)
@@ -122,7 +180,7 @@ export function startsNow<T extends QueueEntry>(ordered: readonly T[], use: Slot
       !use.handoffs?.has(entry.id)
     ) {
       if (working >= use.limit) continue
-      if (!entry.skipsBusy && ((use.busy && working > 0) || use.checkHeld)) continue
+      if (queueHold({ as: 'start', skipsBusy: entry.skipsBusy === true, working }, holds)) continue
       const cap = factory === undefined ? undefined : use.caps[factory]
       if (factory !== undefined && cap !== undefined && (byFactory[factory] ?? 0) >= cap) continue
     }

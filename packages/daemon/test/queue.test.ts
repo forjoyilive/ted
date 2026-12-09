@@ -9,6 +9,10 @@ import {
 } from '../src/busy.ts'
 import {
   continuationFlags,
+  type Holds,
+  type QueueHold,
+  queueHold,
+  queueHoldText,
   queueOrder,
   recentContinuationMs,
   stageQueue,
@@ -778,5 +782,113 @@ describe('continuations after Checks or an answer', () => {
       { id: 'recent', kind: 'continuation', priority: 'low', rank: 2, recent: true },
     ])
     expect(order.map((e) => e.id)).toEqual(['recent', 'old', 'new'])
+  })
+})
+
+describe('queueHold', () => {
+  const all: Holds = { newWork: 'Ted is updating', check: 'Nightly', busy: true }
+  const task = { as: 'task', place: 2, skipsBusy: false } as const
+  const start = { as: 'start', skipsBusy: false, working: 1 } as const
+  const cases: [string, Parameters<typeof queueHold>[0], Holds, QueueHold | undefined][] = [
+    ['a Task with no holds waits for a slot', task, {}, undefined],
+    [
+      'a Provider that is off comes first',
+      { ...task, providerOff: 'codex', startHold: 'Pi needs a model' },
+      all,
+      { kind: 'provider-off', agent: 'codex' },
+    ],
+    [
+      'a start hold comes before Ted-wide holds',
+      { ...task, startHold: 'Pi needs a model' },
+      all,
+      { kind: 'start-hold', reason: 'Pi needs a model' },
+    ],
+    [
+      'a held Run with no place waits for a Provider',
+      { ...task, place: 0 },
+      all,
+      { kind: 'provider' },
+    ],
+    [
+      'new work held comes before a Scheduled Check',
+      task,
+      all,
+      { kind: 'new-work', reason: 'Ted is updating' },
+    ],
+    [
+      'new work held applies even to a Task that skips the busy hold',
+      { ...task, skipsBusy: true },
+      all,
+      { kind: 'new-work', reason: 'Ted is updating' },
+    ],
+    [
+      'a Scheduled Check comes before busy',
+      task,
+      { check: 'Nightly', busy: true },
+      { kind: 'check', check: 'Nightly' },
+    ],
+    [
+      'a Task that skips the busy hold also skips a Scheduled Check',
+      { ...task, skipsBusy: true },
+      { check: 'Nightly', busy: true },
+      undefined,
+    ],
+    ['a busy computer holds a Task', task, { busy: true }, { kind: 'busy' }],
+    [
+      'a sub-agent with its Provider off',
+      { as: 'sub-agent', providerOff: 'claude' },
+      all,
+      { kind: 'provider-off', agent: 'claude' },
+    ],
+    [
+      'a sub-agent waits for a Scheduled Check',
+      { as: 'sub-agent' },
+      { check: 'Nightly', busy: true },
+      { kind: 'check', check: 'Nightly' },
+    ],
+    [
+      'a sub-agent shows busy even with nothing running',
+      { as: 'sub-agent' },
+      { busy: true },
+      { kind: 'busy' },
+    ],
+    [
+      'a start waits for a Scheduled Check',
+      start,
+      { check: 'Nightly' },
+      { kind: 'check', check: 'Nightly' },
+    ],
+    ['a start waits while busy and something runs', start, { busy: true }, { kind: 'busy' }],
+    [
+      'a start goes ahead while busy when nothing runs',
+      { ...start, working: 0 },
+      { busy: true },
+      undefined,
+    ],
+    [
+      'a start that skips the busy hold passes a Scheduled Check',
+      { ...start, skipsBusy: true },
+      { check: 'Nightly', busy: true },
+      undefined,
+    ],
+  ]
+
+  test.each(cases)('%s', (_name, waiter, holds, expected) => {
+    expect(queueHold(waiter, holds)).toEqual(expected)
+  })
+
+  test('each hold has its text', () => {
+    expect(queueHoldText({ kind: 'provider-off', agent: 'codex' })).toBe(
+      'codex is off. Enable it in Settings → Providers.',
+    )
+    expect(queueHoldText({ kind: 'provider' })).toBe('Waiting for a Provider')
+    expect(queueHoldText({ kind: 'start-hold', reason: 'Pi needs a model' })).toBe(
+      'Pi needs a model',
+    )
+    expect(queueHoldText({ kind: 'check', check: 'Nightly' })).toBe(
+      'Waiting for the scheduled check “Nightly” to finish',
+    )
+    expect(queueHoldText({ kind: 'busy' })).toBe('computer is busy')
+    expect(queueHoldText({ kind: 'new-work', reason: 'Ted is updating' })).toBe('Ted is updating')
   })
 })

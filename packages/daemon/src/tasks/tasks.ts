@@ -29,7 +29,6 @@ import type {
   BrowserReply,
   BrowserRequest,
   BrowserResult,
-  BusyHold,
   CheckingTask,
   CheckRun,
   CheckRunReport,
@@ -1668,7 +1667,6 @@ export function createTasks(options: {
   let again = false
   let shownSlots = ''
   let publishedSlots: RunSlots | undefined
-  let heldBusy: BusyHold | undefined
   let busyPending = false
   let busyTimer: NodeJS.Timeout | undefined
   const autoStartFailures = new Set<string>()
@@ -1853,7 +1851,7 @@ export function createTasks(options: {
         candidates,
         holders.map((h) => h.task.id),
       ),
-      busy: heldBusy !== undefined || busyPending,
+      busy: store.busyHold() !== undefined || busyPending,
       checkHeld: store.checkHold() !== undefined,
     }
     return { use, holders, others, candidates }
@@ -2240,7 +2238,6 @@ export function createTasks(options: {
 
   async function checkBusy(waiting: boolean): Promise<void> {
     const held = waiting ? await busy.check() : undefined
-    heldBusy = held
     busyPending = waiting && busy.pending()
     if (waiting && store.settings().waitWhenBusy) {
       if (!busyTimer) {
@@ -2384,6 +2381,15 @@ export function createTasks(options: {
     })
   }
 
+  function orderedQueue(): QueueEntry[] {
+    return queueOrder<QueueEntry>([
+      ...subAgents.queued(),
+      ...continuationsReady(true),
+      ...placedQueue(),
+      ...sources.flatMap((source) => source.queued()),
+    ])
+  }
+
   function publishQueueActivity(): void {
     const queuedRuns = new Set(subAgents.queued().map((entry) => entry.id))
     for (const source of sources) {
@@ -2396,12 +2402,7 @@ export function createTasks(options: {
     for (const request of store.subAgentRequests()) {
       if (!queuedRuns.has(request.id)) startingRuns.add(request.id)
     }
-    const ordered = queueOrder<QueueEntry>([
-      ...subAgents.queued(),
-      ...continuationsReady(true),
-      ...placedQueue(),
-      ...sources.flatMap((source) => source.queued()),
-    ])
+    const ordered = orderedQueue()
     for (const entry of ordered) {
       if (entry.kind !== 'continuation') continue
       const runId = taskNow(entry.id)?.leadRunId
@@ -2468,12 +2469,7 @@ export function createTasks(options: {
     const sourceOf = new Map(
       sources.flatMap((source) => source.queued().map((q) => [q.id, source] as const)),
     )
-    const ordered = queueOrder<QueueEntry>([
-      ...subAgents.queued(),
-      ...continuationsReady(true),
-      ...placedQueue(),
-      ...sources.flatMap((source) => source.queued()),
-    ])
+    const ordered = orderedQueue()
     const byId = new Map(candidates.map((t) => [t.id, t]))
     const missing = new Set(
       ordered
@@ -2515,6 +2511,7 @@ export function createTasks(options: {
     })
     for (const [i, entry] of queue.entries()) entry.place = i + 1
     const checkHold = store.checkHold()
+    const busyNow = store.busyHold()
     return {
       limit: use.limit,
       working: use.working,
@@ -2539,7 +2536,7 @@ export function createTasks(options: {
         return cap === undefined ? [] : [{ factoryId, cap, working: use.byFactory[factoryId] ?? 0 }]
       }),
       checks: checksNow(),
-      ...(heldBusy !== undefined && { busy: heldBusy }),
+      ...(busyNow !== undefined && { busy: busyNow }),
       ...(checkHold !== undefined && { checkHold }),
     }
   }

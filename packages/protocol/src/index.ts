@@ -1078,7 +1078,16 @@ export type {
   SlotChecks,
   SlotHolder,
 } from './slots.ts'
-export { busyHold, busyMarks, chatKinds, checkHoldReason, isChat, noChecks } from './slots.ts'
+export {
+  busyHold,
+  busyMarks,
+  chatKinds,
+  checkHoldReason,
+  isChat,
+  noChecks,
+  providerOffReason,
+  waitingForProvider,
+} from './slots.ts'
 export {
   type ProfileRequest,
   type ProfileResult,
