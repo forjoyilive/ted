@@ -882,6 +882,9 @@ describe('queueHold', () => {
       'codex is off. Enable it in Settings → Providers.',
     )
     expect(queueHoldText({ kind: 'provider' })).toBe('Waiting for a Provider')
+    expect(queueHoldText({ kind: 'start-hold', reason: 'Pi needs a model' })).toBe(
+      'Pi needs a model',
+    )
     expect(queueHoldText({ kind: 'check', check: 'Nightly' })).toBe(
       'Waiting for the scheduled check “Nightly” to finish',
     )
