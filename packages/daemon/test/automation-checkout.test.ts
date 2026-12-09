@@ -2,13 +2,14 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 import { createCheckouts } from '../src/automations/checkout.ts'
 import type { CacheLocations } from '../src/cache-layout.ts'
 import { RequestError } from '../src/errors.ts'
 
 let scratch: string | undefined
 afterEach(async () => {
+  vi.restoreAllMocks()
   if (scratch) await rm(scratch, { recursive: true, force: true })
   scratch = undefined
 })
@@ -60,8 +61,13 @@ test('removing an Automation while the drive is disconnected leaves the moved ca
   const moved = path.join(drive, 'tasks', 'automation-a1', 'cache')
   for (const dir of [local, moved]) await mkdir(dir, { recursive: true })
 
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+
   await checkouts(home, movedTo(drive, false)).forget('a1')
 
   expect(existsSync(path.dirname(local))).toBe(false)
   expect(existsSync(moved)).toBe(true)
+  expect(logged).toHaveBeenCalledWith(
+    expect.stringMatching(/Automation a1.*Storage folder unavailable/),
+  )
 })

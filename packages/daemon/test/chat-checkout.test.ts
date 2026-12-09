@@ -2,13 +2,14 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 import type { CacheLocations } from '../src/cache-layout.ts'
 import { discard } from '../src/chats/checkout.ts'
 import { RequestError } from '../src/errors.ts'
 
 let scratch: string | undefined
 afterEach(async () => {
+  vi.restoreAllMocks()
   if (scratch) await rm(scratch, { recursive: true, force: true })
   scratch = undefined
 })
@@ -71,10 +72,13 @@ test('discarding a chat while the drive is disconnected leaves its moved caches'
   const moved = path.join(drive, 'tasks', 'chat-c1', 'cache')
   await mkdir(moved, { recursive: true })
 
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+
   await discard([], folder, scratch, movedTo(drive, false))
 
   expect(existsSync(folder)).toBe(false)
   expect(existsSync(moved)).toBe(true)
+  expect(logged).toHaveBeenCalledWith(expect.stringMatching(/chat-c1.*Storage folder unavailable/))
 })
 
 test('discarding a chat never follows a moved drive folder that is a link', async () => {
