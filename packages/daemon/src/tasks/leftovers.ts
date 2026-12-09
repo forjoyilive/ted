@@ -96,11 +96,18 @@ export async function sweepLeftovers(options: {
   const changed = new Set<string>()
   async function unchanged(root: { path: string; real: string }): Promise<boolean> {
     if (changed.has(root.path)) return false
+    if (root.path === moved) {
+      const now = await movedRoot(options.layout)
+      if (now !== moved) {
+        changed.add(root.path)
+        if (now !== undefined) console.error(`${root.path} changed during the sweep, skipping it`)
+        return false
+      }
+    }
     const entry = await lstat(root.path).catch(() => undefined)
     const same =
       entry?.isDirectory() === true &&
-      (await realpath(root.path).catch(() => undefined)) === root.real &&
-      (root.path !== moved || (await movedRoot(options.layout)) === moved)
+      (await realpath(root.path).catch(() => undefined)) === root.real
     if (!same) {
       changed.add(root.path)
       console.error(`${root.path} changed during the sweep, skipping it`)

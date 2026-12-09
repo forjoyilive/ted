@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { createCacheLayout } from '../src/cache-layout.ts'
 import { lsofArgs, parseLsof, processesInside, taskFolder } from '../src/leftover-processes.ts'
 import { sweepLeftovers } from '../src/tasks/leftovers.ts'
@@ -216,6 +216,42 @@ test('the start-up sweep never follows a link on the moved cache drive', async (
 
   expect(swept.tasks).toEqual(['NB-7'])
   expect((await stat(path.join(outside, 'kept'))).isDirectory()).toBe(true)
+})
+
+test('the start-up sweep removes nothing on a moved cache drive that fails its owner check during the sweep', async () => {
+  const home = path.join(dir, 'home')
+  const drive = path.join(dir, 'drive')
+  await mkdir(path.join(home, 'worktrees', 'NB-7'), { recursive: true })
+  await mkdir(path.join(drive, 'tasks', 'NB-7', 'cache'), { recursive: true })
+  let available = true
+  const errors: unknown[][] = []
+  const spy = vi.spyOn(console, 'error').mockImplementation((...args) => {
+    errors.push(args)
+  })
+  try {
+    const swept = await sweepLeftovers({
+      home,
+      layout: createCacheLayout(home, {
+        configured: () => drive,
+        requireAvailable: async () => {
+          if (!available) throw new Error('Storage folder unavailable.')
+        },
+      }),
+      list: async () => [],
+      graceMs: 0,
+      hold: async (_name, work) => {
+        available = false
+        await work()
+      },
+    })
+
+    expect(swept).toEqual({ tasks: ['NB-7'], processes: 0, folders: 1 })
+    await expect(stat(path.join(home, 'worktrees', 'NB-7'))).rejects.toThrow()
+    expect((await stat(path.join(drive, 'tasks', 'NB-7', 'cache'))).isDirectory()).toBe(true)
+    expect(errors).toHaveLength(1)
+  } finally {
+    spy.mockRestore()
+  }
 })
 
 test('with the moved cache drive unavailable, the sweep still cleans home and leaves the drive alone', async () => {
