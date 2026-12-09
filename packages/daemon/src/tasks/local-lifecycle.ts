@@ -480,13 +480,17 @@ export function createLocalLifecycle(options: {
 
   async function endProcesses(ref: ExecutionRef): Promise<void> {
     const task = await ready(ref)
-    await endTaskProcesses(path.dirname(options.worktreesDir), task.displayId)
+    const home = path.dirname(options.worktreesDir)
+    await endTaskProcesses(home, task.displayId, {
+      layout: createCacheLayout(home, options.locations),
+    })
   }
 
   async function cleanFolders(ref: ExecutionRef): Promise<void> {
     const task = await ready(ref)
     const home = path.dirname(options.worktreesDir)
-    await endTaskProcesses(home, task.displayId)
+    const layout = createCacheLayout(home, options.locations)
+    await endTaskProcesses(home, task.displayId, { layout })
     const worktrees = await lstat(options.worktreesDir).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
       return undefined
@@ -502,7 +506,7 @@ export function createLocalLifecycle(options: {
     await plain(home, sandboxDir, false, true)
     await removeInside(options.worktreesDir, task.displayId)
     await removeInside(sandboxDir, task.displayId)
-    const taskCaches = await createCacheLayout(home, options.locations).movedCachesRoot()
+    const taskCaches = await layout.movedCachesRoot()
     if (taskCaches) {
       await plain(path.dirname(taskCaches), taskCaches, false, true)
       await removeInside(taskCaches, task.displayId)

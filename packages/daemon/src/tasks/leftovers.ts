@@ -1,6 +1,6 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import path from 'node:path'
-import { taskFoldersRoot } from '../cache-layout.ts'
+import { type CacheLayout, taskFoldersRoot } from '../cache-layout.ts'
 import {
   type EndOptions,
   endProcessesInside,
@@ -13,25 +13,43 @@ import { removeInside } from './remove-files.ts'
 
 export const taskName = /^[A-Z][A-Z0-9]{1,4}-[1-9][0-9]*$/
 
-function taskRoots(home: string): string[] {
-  return [path.join(home, 'worktrees'), taskFoldersRoot(home)]
+function taskRoots(home: string, moved: string | undefined): string[] {
+  const roots = [path.join(home, 'worktrees'), taskFoldersRoot(home)]
+  return moved === undefined ? roots : [...roots, moved]
 }
 
-export async function endTaskProcesses(
-  home: string,
+async function movedRoot(layout: CacheLayout | undefined): Promise<string | undefined> {
+  return layout?.movedCachesRoot().catch((error: Error) => {
+    console.error('couldn’t reach the moved cache drive, skipping it:', error)
+    return undefined
+  })
+}
+
+async function endInRoots(
+  roots: readonly string[],
   displayId: string,
-  options: EndOptions = {},
+  options: EndOptions,
 ): Promise<number> {
   if (!taskName.test(displayId)) return 0
-  const folders = (
-    await Promise.all(taskRoots(home).map((root) => taskFolder(root, displayId)))
-  ).filter((folder) => folder !== undefined)
+  const folders = (await Promise.all(roots.map((root) => taskFolder(root, displayId)))).filter(
+    (folder) => folder !== undefined,
+  )
   const ended = await endProcessesInside(folders, options).catch((error: unknown) => {
     console.error(`couldn’t end processes left in ${displayId}’s folders:`, error)
     return 0
   })
   if (ended > 0) console.log(`ended ${ended} processes left in ${displayId}’s folders`)
   return ended
+}
+
+export async function endTaskProcesses(
+  home: string,
+  displayId: string,
+  options: EndOptions & { layout?: CacheLayout } = {},
+): Promise<number> {
+  if (!taskName.test(displayId)) return 0
+  const { layout, ...end } = options
+  return endInRoots(taskRoots(home, await movedRoot(layout)), displayId, end)
 }
 
 export interface SweepResult {
@@ -43,6 +61,7 @@ export interface SweepResult {
 export async function sweepLeftovers(options: {
   home: string
   hold: (displayId: string, work: () => Promise<void>) => Promise<void>
+  layout?: CacheLayout
   list?: () => Promise<ProcessPath[]>
   graceMs?: number
   signal?: AbortSignal
@@ -51,7 +70,8 @@ export async function sweepLeftovers(options: {
   const list = options.list ?? processPaths
   const roots: { real: string }[] = []
   const names = new Set<string>()
-  for (const root of taskRoots(options.home)) {
+  const allRoots = taskRoots(options.home, await movedRoot(options.layout))
+  for (const root of allRoots) {
     const entry = await lstat(root).catch(() => undefined)
     if (!entry?.isDirectory()) continue
     roots.push({ real: await realpath(root) })
@@ -83,7 +103,7 @@ export async function sweepLeftovers(options: {
     await options.hold(name, async () => {
       result.tasks.push(name)
       if (withProcesses.has(name))
-        result.processes += await endTaskProcesses(options.home, name, {
+        result.processes += await endInRoots(allRoots, name, {
           list,
           ...(options.graceMs !== undefined && { graceMs: options.graceMs }),
         })
