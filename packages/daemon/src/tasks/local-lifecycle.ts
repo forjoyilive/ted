@@ -19,6 +19,7 @@ import { worktreeCommandEnv } from '../command-env.ts'
 import { RequestError } from '../errors.ts'
 import { clonePath, ensureClone } from '../factories.ts'
 import * as git from '../git.ts'
+import { type EndOptions, endProcessesInFolder } from '../leftover-processes.ts'
 import { acquireFactoryPermissions, factoryPermissions } from '../permissions.ts'
 import { factoryCacheFolder, type Sandbox, type SandboxGrants } from '../sandbox.ts'
 import type { StorageLocations } from '../storage-locations.ts'
@@ -611,10 +612,12 @@ export async function removeMovedCache(
   home: string,
   locations: CacheLocations | undefined,
   name: string,
+  processes?: EndOptions,
 ): Promise<void> {
   const root = await createCacheLayout(home, locations).movedCachesRoot()
   if (!root) return
   await plain(path.dirname(root), root, false, true)
+  await endProcessesInFolder(root, name, processes)
   await removeInside(root, name)
 }
 

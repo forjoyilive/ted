@@ -7,6 +7,7 @@ import type { Banners } from '../banners.ts'
 import { type CacheLocations, createCacheLayout } from '../cache-layout.ts'
 import { freshFolder, makeCopy, removeCopy } from '../code-copy.ts'
 import * as git from '../git.ts'
+import { endProcessesInFolder } from '../leftover-processes.ts'
 import { redactSecrets } from '../redact.ts'
 import { type Sandbox, type SandboxGrants, type SandboxScope, sandboxGrants } from '../sandbox.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
@@ -242,6 +243,7 @@ export function createCheckouts(options: {
             `couldn’t remove the caches of Automation ${automationId}: ${String(error)}`,
           ),
         )
+      await endProcessesInFolder(sandboxRoot, name).catch(failed)
       await removeInside(sandboxRoot, name).catch(failed)
       await removeMovedCache(options.home, options.locations, name).catch(failed)
     },

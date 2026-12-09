@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -51,6 +52,27 @@ test('removing an Automation removes its caches on a moved drive and nothing els
   expect(existsSync(path.dirname(moved))).toBe(false)
   expect(existsSync(other)).toBe(true)
   expect(existsSync(task)).toBe(true)
+})
+
+test('removing an Automation ends processes running from its local and moved caches before removing them', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-automation-checkout-'))
+  const home = path.join(scratch, 'home')
+  const drive = path.join(scratch, 'drive')
+  const local = path.join(home, 'sandbox', 'automation-a1', 'cache')
+  const moved = path.join(drive, 'tasks', 'automation-a1', 'cache')
+  for (const dir of [local, moved]) await mkdir(dir, { recursive: true })
+  const children = [local, moved].map((cwd) => spawn('sleep', ['30'], { cwd, stdio: 'ignore' }))
+  const exited = children.map((child) => new Promise((resolve) => child.once('exit', resolve)))
+  try {
+    await checkouts(home, movedTo(drive)).forget('a1')
+
+    await Promise.all(exited)
+    expect(children.map((child) => child.signalCode)).toEqual(['SIGTERM', 'SIGTERM'])
+    expect(existsSync(path.dirname(local))).toBe(false)
+    expect(existsSync(path.dirname(moved))).toBe(false)
+  } finally {
+    for (const child of children) child.kill('SIGKILL')
+  }
 })
 
 test('removing an Automation while the drive is disconnected leaves the moved caches and still removes local ones', async () => {
