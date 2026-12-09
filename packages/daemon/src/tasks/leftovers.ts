@@ -1,5 +1,6 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import path from 'node:path'
+import { taskFoldersRoot } from '../cache-layout.ts'
 import {
   type EndOptions,
   endProcessesInside,
@@ -12,6 +13,10 @@ import { removeInside } from './remove-files.ts'
 
 export const taskName = /^[A-Z][A-Z0-9]{1,4}-[1-9][0-9]*$/
 
+function taskRoots(home: string): string[] {
+  return [path.join(home, 'worktrees'), taskFoldersRoot(home)]
+}
+
 export async function endTaskProcesses(
   home: string,
   displayId: string,
@@ -19,9 +24,7 @@ export async function endTaskProcesses(
 ): Promise<number> {
   if (!taskName.test(displayId)) return 0
   const folders = (
-    await Promise.all(
-      ['worktrees', 'sandbox'].map((root) => taskFolder(path.join(home, root), displayId)),
-    )
+    await Promise.all(taskRoots(home).map((root) => taskFolder(root, displayId)))
   ).filter((folder) => folder !== undefined)
   const ended = await endProcessesInside(folders, options).catch((error: unknown) => {
     console.error(`couldn’t end processes left in ${displayId}’s folders:`, error)
@@ -48,7 +51,7 @@ export async function sweepLeftovers(options: {
   const list = options.list ?? processPaths
   const roots: { real: string }[] = []
   const names = new Set<string>()
-  for (const root of ['worktrees', 'sandbox'].map((name) => path.join(options.home, name))) {
+  for (const root of taskRoots(options.home)) {
     const entry = await lstat(root).catch(() => undefined)
     if (!entry?.isDirectory()) continue
     roots.push({ real: await realpath(root) })

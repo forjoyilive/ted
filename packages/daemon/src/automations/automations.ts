@@ -45,6 +45,7 @@ import type { MemoryWatch } from '../memory-kills.ts'
 import { redactSecrets } from '../redact.ts'
 import type { RunManager } from '../runs/run-manager.ts'
 import type { Sandbox } from '../sandbox.ts'
+import type { StorageLocations } from '../storage-locations.ts'
 import type {
   AutomationTaskRecord,
   StoredAutomation,
@@ -104,6 +105,7 @@ export interface AutomationsOptions {
   apps: Pick<Tasks, 'setRunAppOwner' | 'stopRunApps'>
   reposDir: string
   sandbox: Sandbox
+  storageLocations?: StorageLocations
   env: () => NodeJS.ProcessEnv
   idle?: IdleTimer
   systemTimeZone?: () => string
@@ -262,6 +264,7 @@ export function createAutomations(options: AutomationsOptions): Automations {
     banners,
     workflows,
     sandbox: options.sandbox,
+    ...(options.storageLocations && { locations: options.storageLocations }),
     env: options.env,
     stopApps: (runId) => options.apps.stopRunApps(runId),
   })

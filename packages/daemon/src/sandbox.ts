@@ -23,6 +23,7 @@ import {
   type SandboxAccess,
   tedPaths,
 } from '@ted/protocol'
+import { CacheLayoutError, createCacheLayout } from './cache-layout.ts'
 import { nodeEntry } from './node-entry.ts'
 import { protectedPaths } from './protected-folders.ts'
 import { redactSecrets } from './redact.ts'
@@ -586,11 +587,13 @@ async function volumeSaveFolder(dir: string, userTemp: string): Promise<string |
 }
 
 async function cacheFolder(home: string, given: string, dir: string, locations?: StorageLocations) {
-  const mapped = (await locations?.cachePath(dir)) ?? dir
-  if (mapped === dir) return { root: home, dir: await plainFolder(home, given, dir, true) }
-  const root = locations?.configured('sandbox-caches')
-  if (!root) throw new SandboxUnavailable('Sandbox cache location is unavailable.')
-  return { root, dir: await plainFolder(root, root, mapped, true) }
+  const root = await createCacheLayout(given, locations)
+    .movedRootOf(dir)
+    .catch((error: Error) => {
+      throw error instanceof CacheLayoutError ? new SandboxUnavailable(error.message) : error
+    })
+  if (root === undefined) return { root: home, dir: await plainFolder(home, given, dir, true) }
+  return { root, dir: await plainFolder(root, root, dir, true) }
 }
 
 async function sandboxPaths(

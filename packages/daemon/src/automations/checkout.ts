@@ -4,10 +4,12 @@ import { tedPaths } from '@ted/protocol'
 import type { AppTask } from '../apps/apps.ts'
 import type { AppDeclaration } from '../apps/declared.ts'
 import type { Banners } from '../banners.ts'
+import { createCacheLayout } from '../cache-layout.ts'
 import { freshFolder, makeCopy, removeCopy } from '../code-copy.ts'
 import * as git from '../git.ts'
 import { redactSecrets } from '../redact.ts'
 import { type Sandbox, type SandboxGrants, type SandboxScope, sandboxGrants } from '../sandbox.ts'
+import type { StorageLocations } from '../storage-locations.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
 import { removeInside } from '../tasks/remove-files.ts'
 import { type FactoryRepoEntry, factoryRepos } from '../tasks/repos.ts'
@@ -63,6 +65,7 @@ export function createCheckouts(options: {
   banners: Banners
   workflows: Workflows
   sandbox: Sandbox
+  locations?: StorageLocations
   env: () => NodeJS.ProcessEnv
   stopApps(runId: string): Promise<void>
 }): Checkouts {
@@ -73,8 +76,7 @@ export function createCheckouts(options: {
 
   const folderOf = (runId: string) => path.join(root, runId)
   const tmpRootOf = (runId: string) => path.join(sandboxRoot, runId)
-  const cacheOf = (automationId: string) =>
-    path.join(sandboxRoot, `automation-${automationId}`, 'cache')
+  const cacheLayout = createCacheLayout(options.home, options.locations)
 
   async function entriesOf(factory: StoredFactory) {
     const { workflow } = await options.workflows.resolve(factory, { fetch: false })
@@ -111,11 +113,11 @@ export function createCheckouts(options: {
     }
   }
 
-  function scopeOf(checkout: Checkout): Omit<SandboxScope, 'tmp'> {
+  async function scopeOf(checkout: Checkout): Promise<Omit<SandboxScope, 'tmp'>> {
     return {
       writable: checkout.repos.map((r) => r.worktree),
       readable: [...new Set(checkout.repos.map((r) => r.clone))],
-      cache: cacheOf(checkout.automationId),
+      cache: await cacheLayout.cache(`automation-${checkout.automationId}`),
       ...checkout.grants,
     }
   }
@@ -133,7 +135,7 @@ export function createCheckouts(options: {
       factoryId: checkout.factoryId,
       sandbox: options.sandbox,
       banners: options.banners,
-      scope: scopeOf(checkout),
+      scope: await scopeOf(checkout),
       tmpRoot: tmpRootOf(checkout.runId),
       logDir: tmpRootOf(checkout.runId),
       env: options.env(),
@@ -200,7 +202,7 @@ export function createCheckouts(options: {
     async appTask(runId) {
       const checkout = live.get(runId)
       if (!checkout) throw new Error(`no checkout for Run ${runId}`)
-      const scope = scopeOf(checkout)
+      const scope = await scopeOf(checkout)
       return {
         displayId: checkout.name,
         factoryId: checkout.factoryId,

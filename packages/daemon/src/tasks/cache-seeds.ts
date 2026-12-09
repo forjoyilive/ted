@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { cachePlaces, homeSeedsRoot } from '../cache-layout.ts'
 import { type CopiedRepo, makeCopy, removeCopy } from '../code-copy.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import { clonePath } from '../factories.ts'
@@ -82,11 +83,13 @@ export function createCacheSeeds(options: {
 }): CacheSeeds {
   const { store } = options
   const platform = options.platform ?? process.platform
-  const localRoots = path.join(options.home, 'seeds')
+  const localRoots = homeSeedsRoot(options.home)
   const configured = options.locations?.configured('sandbox-caches')
-  const rootsHome = configured ?? options.home
-  const root = path.join(rootsHome, 'seeds')
-  const sandboxRoot = path.join(configured ?? options.home, configured ? 'tasks' : 'sandbox')
+  const {
+    base: rootsHome,
+    seedsRoot: root,
+    cachesRoot: sandboxRoot,
+  } = cachePlaces(options.home, configured)
   const available = () => options.locations?.requireAvailable('sandbox-caches')
   const locks = new Map<string, Promise<void>>()
   const fills = new Map<string, { done: Promise<void>; stop: AbortController }>()
@@ -316,12 +319,11 @@ export function createCacheSeeds(options: {
     async startCache(factoryId, cache) {
       if (!usable(factoryId)) return
       await available()
-      const actual = (await options.locations?.cachePath(cache)) ?? cache
       try {
-        if (!(await lstat(actual).catch(() => undefined)) && (await canClone())) {
+        if (!(await lstat(cache).catch(() => undefined)) && (await canClone())) {
           await locked(factoryId, async () => {
             if (usable(factoryId) && (await seedReady(factoryId))) {
-              await cloneInto(factoryId, actual)
+              await cloneInto(factoryId, cache)
             }
           })
         }

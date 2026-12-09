@@ -21,6 +21,12 @@ import type {
   StorageFolderKind,
   StorageFolderLocation,
 } from '@ted/protocol/storage'
+import {
+  homeSeedsRoot,
+  movedSeedsFolder,
+  movedTasksFolder,
+  taskFoldersRoot,
+} from './cache-layout.ts'
 import { RequestError } from './errors.ts'
 
 interface Location {
@@ -129,7 +135,7 @@ export async function openStorageLocations(tedHome: string, { apply = true } = {
   }
 
   const defaultPath = (kind: StorageFolderKind) =>
-    path.join(home, kind === 'backups' ? 'backups' : 'sandbox')
+    kind === 'backups' ? path.join(home, 'backups') : taskFoldersRoot(home)
   const directory = (kind: StorageFolderKind, target: Location | null | undefined) =>
     target === null || target === undefined
       ? defaultPath(kind)
@@ -155,7 +161,7 @@ export async function openStorageLocations(tedHome: string, { apply = true } = {
         if ((await plain(dir)) && (await plain(cache))) await rm(cache, { recursive: true })
       }
     }
-    const seeds = path.join(home, 'seeds')
+    const seeds = homeSeedsRoot(home)
     if (await plain(seeds)) await rm(seeds, { recursive: true })
   }
 
@@ -210,7 +216,7 @@ export async function openStorageLocations(tedHome: string, { apply = true } = {
       if (kind === 'backups') {
         await copyBackups(source, destination, id)
       } else if (target) {
-        for (const name of ['tasks', 'seeds']) {
+        for (const name of [movedTasksFolder, movedSeedsFolder]) {
           const dir = path.join(target.path, name)
           await mkdir(dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== 'EEXIST') throw error
@@ -248,14 +254,6 @@ export async function openStorageLocations(tedHome: string, { apply = true } = {
     active,
     configured: (kind: StorageFolderKind) => state[kind]?.path,
     requireAvailable,
-    async cachePath(dir: string) {
-      const target = state['sandbox-caches']
-      if (!target) return dir
-      const relative = path.relative(path.join(tedHome, 'sandbox'), dir)
-      if (!/^[a-zA-Z0-9_-]+[/\\]cache$/.test(relative)) return dir
-      await requireAvailable('sandbox-caches')
-      return path.join(target.path, 'tasks', relative)
-    },
     async status(kind: StorageFolderKind): Promise<StorageFolderLocation> {
       const available = await requireAvailable(kind).then(
         () => true,

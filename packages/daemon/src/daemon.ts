@@ -732,6 +732,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       const automationOptions = options.automations ?? {}
       const automations = createAutomations({
         home: paths.home,
+        storageLocations: locations,
         store,
         runs,
         agents,
@@ -758,6 +759,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       const chatBuiltIns = await builtInAgents()
       const chatCommands = createChatCommands({
         home: paths.home,
+        locations,
         store,
         checkSlots,
         sandbox,
