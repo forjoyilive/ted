@@ -21,7 +21,6 @@ import {
   autopilotEnabled,
   type BacklogStarts,
   type BusyHold,
-  busyHold,
   type CheckResult,
   type CheckRun,
   type CheckRunOutcome,
@@ -38,7 +37,6 @@ import {
   type CopySkip,
   type CreatedBy,
   chatRequestKinds,
-  checkHoldReason,
   type DaemonEvent,
   type DesignReview,
   type DiffRow,
@@ -113,7 +111,7 @@ import { type MoveAsk, readMoveAsk } from '@ted/protocol/task-move'
 import { Effect, Fiber, Stream } from 'effect'
 import { totalMemory } from '../busy.ts'
 import { isDiskFullError } from '../disk.ts'
-import { queueOrder } from '../tasks/queue.ts'
+import { type Holds, type QueueHold, queueHold, queueHoldText, queueOrder } from '../tasks/queue.ts'
 import {
   commentBox,
   commentDelivery,
@@ -324,6 +322,26 @@ function publicPermission(json: string): NonNullable<Comment['permission']> {
     ...(details !== undefined && { details }),
     ...(repo !== undefined && { repo }),
   }
+}
+
+function queueFact(
+  hold: QueueHold | undefined,
+  place: number,
+  skipsBusy: boolean,
+): { place: number; skipsBusy?: true } | { hold: string } {
+  return hold === undefined || hold.kind === 'busy'
+    ? { place, ...(skipsBusy && { skipsBusy: true as const }) }
+    : { hold: queueHoldText(hold) }
+}
+
+function subAgentHold(
+  agent: string,
+  enabledAgents: readonly string[],
+  holds: Holds,
+): { hold?: string } {
+  const providerOff = !enabledAgents.includes(agent)
+  const hold = queueHold({ as: 'sub-agent', ...(providerOff && { providerOff: agent }) }, holds)
+  return hold === undefined ? {} : { hold: queueHoldText(hold) }
 }
 
 function headlineOf(title: string | null, body: string): string {
@@ -1143,6 +1161,12 @@ export async function openContext({
       heldAnswer ||
       pendingMessages.some((message) => message.waitForSlot && message.after !== undefined)
     const checkHold = [...storeState.checkHolds.values()].at(0)
+    const holds: Holds = {
+      ...(storeState.newWorkHeld !== undefined && { newWork: storeState.newWorkHeld }),
+      ...(checkHold !== undefined && { check: checkHold }),
+      ...(storeState.heldBusy && { busy: true as const }),
+    }
+    const enabledAgents = reads.settings().enabledAgents
     const place =
       queued || queuedContinuation
         ? (placed?.place ?? (queued ? reads.queue().findIndex((q) => q.id === row.id) + 1 : 0))
@@ -1189,6 +1213,20 @@ export async function openContext({
         ? { merged: mergedRepos.map((r) => r.name), open: openRepos.map((r) => r.name) }
         : undefined
     const appStarting = appsStarting.get(row.id)
+    const waitingAgent = leadAgent ?? held?.agent
+    const startHold = storeState.queueActivity.startHolds?.get(row.id)
+    const taskHold = queueHold(
+      {
+        as: 'task',
+        place,
+        skipsBusy,
+        ...(waitingAgent &&
+          !enabledAgents.some((agent) => agent === waitingAgent) &&
+          (!leadLive || lead?.agent !== waitingAgent) && { providerOff: waitingAgent }),
+        ...(startHold !== undefined && { startHold }),
+      },
+      holds,
+    )
     const facts: TaskFacts = {
       ...(preparation === 'preparing' && { preparing: true }),
       ...(snoozedUntil !== null && { snoozedUntil }),
@@ -1223,37 +1261,14 @@ export async function openContext({
         !recovering &&
         !waitsForBlockers &&
         repos.some((r) => !r.removed) && { leadExitedOnFailure: true }),
-      ...((place > 0 || held) && {
-        queue:
-          (leadAgent ?? held?.agent) &&
-          !reads.settings().enabledAgents.includes((leadAgent ?? held?.agent) as AgentKind) &&
-          (!leadLive || lead?.agent !== (leadAgent ?? held?.agent))
-            ? { hold: `${leadAgent ?? held?.agent} is off. Enable it in Settings → Providers.` }
-            : storeState.queueActivity.startHolds?.has(row.id)
-              ? { hold: storeState.queueActivity.startHolds.get(row.id) ?? '' }
-              : place > 0
-                ? storeState.newWorkHeld !== undefined
-                  ? { hold: storeState.newWorkHeld }
-                  : checkHold !== undefined && !skipsBusy
-                    ? { hold: checkHoldReason(checkHold) }
-                    : { place, ...(skipsBusy && { skipsBusy: true as const }) }
-                : { hold: 'Waiting for a Provider' },
-      }),
+      ...((place > 0 || held) && { queue: queueFact(taskHold, place, skipsBusy) }),
       ...(place > 0 && storeState.heldBusy && { busy: storeState.heldBusy }),
       queuedSubAgents: reads.subAgentRequests(row.id).map((r) => ({
         id: r.id,
         ...(paused[r.agent as AgentKind] !== undefined && {
           paused: paused[r.agent as AgentKind],
         }),
-        ...(!reads.settings().enabledAgents.includes(r.agent as AgentKind)
-          ? { hold: `${r.agent} is off. Enable it in Settings → Providers.` }
-          : storeState.newWorkHeld !== undefined
-            ? { hold: storeState.newWorkHeld }
-            : checkHold !== undefined
-              ? { hold: checkHoldReason(checkHold) }
-              : storeState.heldBusy
-                ? { hold: busyHold }
-                : {}),
+        ...subAgentHold(r.agent, enabledAgents, holds),
       })),
       pausedRuns,
       runs: stoppingTasks.has(row.id) ? [] : live.map((r) => r.state as RunState),

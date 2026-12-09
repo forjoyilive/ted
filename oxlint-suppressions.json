@@ -2281,7 +2281,7 @@
       "count": 6
     },
     "anti-slop/require-safety-comment-for-type-assertion": {
-      "count": 88
+      "count": 86
     }
   },
   "packages/daemon/src/store/coordinator-change.ts": {

@@ -1,4 +1,4 @@
-import { type AgentKind, piSandboxQuestion } from '@ted/protocol'
+import { type AgentKind, piSandboxQuestion, providerOffReason } from '@ted/protocol'
 import type { Agents } from './agents/index.ts'
 import { RequestError } from './errors.ts'
 import { factoryPermissions } from './permissions.ts'
@@ -33,8 +33,7 @@ export function agentStartHold(
   scope: StartScope,
 ): string | undefined {
   const live = runId !== undefined && store.getRun(runId) !== undefined
-  if (!store.settings().enabledAgents.includes(agent) && !live)
-    return `${agent} is off. Enable it in Settings → Providers.`
+  if (!store.settings().enabledAgents.includes(agent) && !live) return providerOffReason(agent)
   if (agent !== 'pi') return undefined
   const bypass =
     scope.alwaysAuto !== true &&

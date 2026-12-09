@@ -2,6 +2,12 @@ import type { Priority } from './task.ts'
 
 export const busyHold = 'computer is busy'
 
+export function providerOffReason(agent: string): string {
+  return `${agent} is off. Enable it in Settings → Providers.`
+}
+
+export const waitingForProvider = 'Waiting for a Provider'
+
 export function checkHoldReason(check: string): string {
   return `Waiting for the scheduled check “${check}” to finish`
 }
