@@ -67,6 +67,7 @@ import type { RunTokens } from '../run-token.ts'
 import type { Sandbox } from '../sandbox.ts'
 import { sideFolder } from '../side-chats/context.ts'
 import { signalGroup, signalProcess } from '../signal.ts'
+import type { StorageLocations } from '../storage-locations.ts'
 import type { RunFlags, TedStore } from '../store/index.ts'
 import { isReservedEnvName } from '../workflow/check.ts'
 import { fixedPromptTexts } from '../workflow/workflow.ts'
@@ -115,6 +116,7 @@ export interface RunManagerOptions {
   mkdir?: MakeDirectory
   sandbox?: Pick<Sandbox, 'problem'>
   sandboxProgram?: string
+  storageLocations?: StorageLocations
 }
 
 export interface DispatchOptions {
@@ -312,6 +314,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     }
     const { scope, env } = await piSandboxScope({
       home,
+      ...(options.storageLocations && { locations: options.storageLocations }),
       store,
       runId,
       taskId,

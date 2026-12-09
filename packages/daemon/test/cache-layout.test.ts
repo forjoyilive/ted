@@ -67,6 +67,8 @@ test('a disconnected drive refuses every moved path', async () => {
     () => layout.movedRootOf(path.join(drive, 'tasks', 'NB-1', 'cache')),
   ])
     await expect(lookup()).rejects.toThrow('Reconnect the drive')
+  expect(await layout.movedRootOf('/ted/factories/f1/sandbox/cache')).toBeUndefined()
+  expect(await layout.movedRootOf('/ted/runs/r1/cache')).toBeUndefined()
 })
 
 test('a name that isn’t a Task ID or sandbox name is refused', async () => {

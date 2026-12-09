@@ -372,6 +372,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       store.setPiSandboxProblem(await sandbox.problem())
       const startedRuns = await startRunManager({
         sandbox,
+        storageLocations: locations,
         ...(sandboxProgram && { sandboxProgram }),
         home: paths.home,
         store,

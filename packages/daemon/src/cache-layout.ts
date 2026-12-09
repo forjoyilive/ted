@@ -84,9 +84,10 @@ export function createCacheLayout(home: string, locations?: CacheLocations): Cac
       return cachePlaces(home, await movedRoot()).seedsRoot
     },
     async movedRootOf(dir) {
-      const drive = await movedRoot()
+      const drive = locations?.configured('sandbox-caches')
       if (drive === undefined) return undefined
       if (isInside(drive, dir)) {
+        await locations?.requireAvailable('sandbox-caches')
         const name = path.basename(path.dirname(dir))
         if (
           safeName.test(name) &&
