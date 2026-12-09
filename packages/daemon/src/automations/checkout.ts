@@ -4,13 +4,13 @@ import { tedPaths } from '@ted/protocol'
 import type { AppTask } from '../apps/apps.ts'
 import type { AppDeclaration } from '../apps/declared.ts'
 import type { Banners } from '../banners.ts'
-import { createCacheLayout } from '../cache-layout.ts'
+import { type CacheLocations, createCacheLayout } from '../cache-layout.ts'
 import { freshFolder, makeCopy, removeCopy } from '../code-copy.ts'
 import * as git from '../git.ts'
 import { redactSecrets } from '../redact.ts'
 import { type Sandbox, type SandboxGrants, type SandboxScope, sandboxGrants } from '../sandbox.ts'
-import type { StorageLocations } from '../storage-locations.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
+import { removeMovedCache } from '../tasks/local-lifecycle.ts'
 import { removeInside } from '../tasks/remove-files.ts'
 import { type FactoryRepoEntry, factoryRepos } from '../tasks/repos.ts'
 import { runScratchSetup } from '../tasks/scratch-setup.ts'
@@ -65,7 +65,7 @@ export function createCheckouts(options: {
   banners: Banners
   workflows: Workflows
   sandbox: Sandbox
-  locations?: StorageLocations
+  locations?: CacheLocations
   env: () => NodeJS.ProcessEnv
   stopApps(runId: string): Promise<void>
 }): Checkouts {
@@ -235,13 +235,15 @@ export function createCheckouts(options: {
       return done
     },
     async forget(automationId) {
-      await removeInside(sandboxRoot, `automation-${automationId}`).catch((error: unknown) =>
+      const name = `automation-${automationId}`
+      const failed = (error: unknown) =>
         console.error(
           redactSecrets(
             `couldn’t remove the caches of Automation ${automationId}: ${String(error)}`,
           ),
-        ),
-      )
+        )
+      await removeInside(sandboxRoot, name).catch(failed)
+      await removeMovedCache(options.home, options.locations, name).catch(failed)
     },
     async sweep(keep) {
       const names = await readdir(root).catch(() => [] as string[])

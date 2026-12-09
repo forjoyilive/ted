@@ -770,6 +770,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       })
       const createdPlans = createPlans({
         home: paths.home,
+        locations,
         builtInAgents: chatBuiltIns,
         commands: chatCommands,
         store,
@@ -789,6 +790,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       plans = options.wrap?.plans?.(createdPlans) ?? createdPlans
       const createdCoordinators = createCoordinators({
         home: paths.home,
+        locations,
         builtInAgents: chatBuiltIns,
         commands: chatCommands,
         env: environment.current,

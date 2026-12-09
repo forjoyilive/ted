@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, test } from 'vitest'
+import type { CacheLocations } from '../src/cache-layout.ts'
 import { discard } from '../src/chats/checkout.ts'
+import { RequestError } from '../src/errors.ts'
 
 let scratch: string | undefined
 afterEach(async () => {
@@ -32,4 +34,60 @@ test('discarding a checkout never follows a link out of its parent folder', asyn
   await discard([], plain, scratch)
   expect(existsSync(plain)).toBe(false)
   expect(existsSync(sandbox)).toBe(false)
+})
+
+function movedTo(drive: string, connected = true): CacheLocations {
+  return {
+    configured: (kind) => (kind === 'sandbox-caches' ? drive : undefined),
+    async requireAvailable() {
+      if (!connected) throw new RequestError(409, 'Storage folder unavailable.')
+    },
+  }
+}
+
+test('discarding a chat removes its caches on a moved drive and nothing else there', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-chat-checkout-'))
+  const drive = path.join(scratch, 'drive')
+  const folder = path.join(scratch, 'chat-code', 'c1')
+  await mkdir(path.join(folder, 'repo'), { recursive: true })
+  const moved = path.join(drive, 'tasks', 'chat-c1', 'cache')
+  const other = path.join(drive, 'tasks', 'chat-c2', 'cache')
+  const task = path.join(drive, 'tasks', 'NB-1', 'cache')
+  for (const dir of [moved, other, task]) await mkdir(dir, { recursive: true })
+
+  await discard([], folder, scratch, movedTo(drive))
+
+  expect(existsSync(folder)).toBe(false)
+  expect(existsSync(path.dirname(moved))).toBe(false)
+  expect(existsSync(other)).toBe(true)
+  expect(existsSync(task)).toBe(true)
+})
+
+test('discarding a chat while the drive is disconnected leaves its moved caches', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-chat-checkout-'))
+  const drive = path.join(scratch, 'drive')
+  const folder = path.join(scratch, 'chat-code', 'c1')
+  await mkdir(path.join(folder, 'repo'), { recursive: true })
+  const moved = path.join(drive, 'tasks', 'chat-c1', 'cache')
+  await mkdir(moved, { recursive: true })
+
+  await discard([], folder, scratch, movedTo(drive, false))
+
+  expect(existsSync(folder)).toBe(false)
+  expect(existsSync(moved)).toBe(true)
+})
+
+test('discarding a chat never follows a moved drive folder that is a link', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-chat-checkout-'))
+  const drive = path.join(scratch, 'drive')
+  const outside = path.join(scratch, 'outside')
+  await mkdir(path.join(outside, 'chat-c1', 'cache'), { recursive: true })
+  await mkdir(drive)
+  await symlink(outside, path.join(drive, 'tasks'))
+  const folder = path.join(scratch, 'chat-code', 'c1')
+  await mkdir(folder, { recursive: true })
+
+  await discard([], folder, scratch, movedTo(drive))
+
+  expect(existsSync(path.join(outside, 'chat-c1', 'cache'))).toBe(true)
 })
