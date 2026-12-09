@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -62,6 +63,26 @@ test('discarding a chat removes its caches on a moved drive and nothing else the
   expect(existsSync(path.dirname(moved))).toBe(false)
   expect(existsSync(other)).toBe(true)
   expect(existsSync(task)).toBe(true)
+})
+
+test('discarding a chat ends processes running from its moved caches before removing them', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-chat-checkout-'))
+  const drive = path.join(scratch, 'drive')
+  const folder = path.join(scratch, 'chat-code', 'c1')
+  await mkdir(path.join(folder, 'repo'), { recursive: true })
+  const moved = path.join(drive, 'tasks', 'chat-c1', 'cache')
+  await mkdir(moved, { recursive: true })
+  const child = spawn('sleep', ['30'], { cwd: moved, stdio: 'ignore' })
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  try {
+    await discard([], folder, scratch, movedTo(drive))
+
+    await exited
+    expect(child.signalCode).toBe('SIGTERM')
+    expect(existsSync(path.dirname(moved))).toBe(false)
+  } finally {
+    child.kill('SIGKILL')
+  }
 })
 
 test('discarding a chat while the drive is disconnected leaves its moved caches', async () => {

@@ -45,6 +45,16 @@ export async function processesInside(
   return [...found]
 }
 
+export async function endProcessesInFolder(
+  root: string,
+  name: string,
+  options: EndOptions = {},
+): Promise<number> {
+  const folder = await taskFolder(root, name)
+  if (folder === undefined || !(await lstat(folder).catch(() => undefined))) return 0
+  return endProcessesInside([folder], options)
+}
+
 export async function endProcessesInside(
   folders: readonly string[],
   options: EndOptions = {},
