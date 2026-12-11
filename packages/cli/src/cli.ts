@@ -376,14 +376,25 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
     banners: string[]
     stops: boolean
   }> {
-    const { banners, factories } = await withDaemon(home, async (client) => ({
+    const { banners, factories, agents } = await withDaemon(home, async (client) => ({
       banners: await client.listBanners(),
       factories: await client.listFactories(),
+      agents: runTokenFrom(env) === undefined ? await client.agentHealth() : [],
     }))
     const pid = (await readDaemonInfoFor(home, runTokenFrom(env)))?.pid
+    const signIns = agents.flatMap((health) =>
+      health.state === 'signed-out' && health.fix
+        ? [
+            `${printable(health.reason ?? health.agent)}. To sign in, run: ${printable(health.fix.command)}`,
+          ]
+        : [],
+    )
     return {
       pid,
-      banners: formatBanners(banners, factories),
+      banners:
+        banners.length === 0 && signIns.length > 0
+          ? signIns
+          : [...formatBanners(banners, factories), ...signIns],
       stops: banners.some((b) => b.severity === 'stops-work'),
     }
   }

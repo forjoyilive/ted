@@ -816,7 +816,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       const shown = [...windows.values()]
       tellObservers(runId, (observer, run) => observer.planUsage?.(run, shown))
     }
-    if (usage) {
+    if (usage && (usage.limited || !authFailed)) {
       const signal = usage
       tellObservers(runId, (observer, run) => observer.usage?.(run, signal))
     }
