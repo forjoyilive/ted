@@ -717,7 +717,7 @@ describe('the texts Ted writes for a round', () => {
 
 describe('a reviewer that gave no review', () => {
   test(
-    'frees the visit’s review even when stopped after a follow-up, and can’t take follow-ups once a newer reviewer holds it',
+    'frees the visit’s review, the freed reviewer can’t take follow-ups once a newer one holds it, and a third start is refused',
     async () => {
       const client = await start({
         '.ted/workflow.yaml': `${flow}stages:\n  validate: { max_back: 5, loop_check: false }\n`,
@@ -734,15 +734,11 @@ describe('a reviewer that gave no review', () => {
           '1|2) ted outcome advance;;',
           `3) first=$(ted run start --reviewer --prompt-file ${silent});`,
           `echo "FIRST: $(ted run wait ${id('first')} 2>&1; echo "code $?")";`,
-          `ted run send ${id('first')} "Your findings?" >/dev/null;`,
-          `ted run stop ${id('first')} >/dev/null;`,
-          `second=$(ted run start --reviewer --prompt-file ${silent} 2>&1);`,
+          `second=$(ted run start --reviewer --prompt-file ${prompt} 2>&1);`,
           'echo "SECOND: $second";',
-          `ted run wait ${id('second')} >/dev/null 2>&1;`,
-          `third=$(ted run start --reviewer --prompt-file ${prompt} 2>&1);`,
-          'echo "THIRD: $third";',
-          `ted run wait ${id('third')};`,
-          `echo "LATE: $(ted run send ${id('second')} "Your findings?" 2>&1)";`,
+          `ted run wait ${id('second')};`,
+          `echo "THIRD: $(ted run start --reviewer --prompt-file ${prompt} 2>&1)";`,
+          `echo "LATE: $(ted run send ${id('first')} "Your findings?" 2>&1)";`,
           'ted outcome advance;;',
           'esac',
         ].join(' '),
@@ -754,16 +750,16 @@ describe('a reviewer that gave no review', () => {
         /FIRST: ted: sub-agent “Reviewer · Validate” ended its turn without a final message\s+code 1/,
       )
       expect(output).toMatch(/SECOND: Started sub-agent/)
-      expect(output).toMatch(/THIRD: Started sub-agent/)
+      expect(output).toMatch(/THIRD: .*this Validate visit already has its reviewer/)
       expect(output).toMatch(/LATE: .*this Validate visit’s review now belongs to Run /)
       const runs = await taskRuns(client, task)
-      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(3)
+      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(2)
     },
     slow,
   )
 
   test(
-    'frees the visit’s review when its final message is only whitespace',
+    'frees the visit’s review when its final message is only whitespace, even when stopped after a follow-up',
     async () => {
       const client = await start({
         '.ted/workflow.yaml':
@@ -783,6 +779,8 @@ describe('a reviewer that gave no review', () => {
           '1|2) ted outcome advance;;',
           `3) blank=$(ted run start --reviewer --prompt-file ${blank});`,
           `echo "BLANK: $(ted run wait "$(echo "$blank" | ${runIdOf})" 2>&1; echo "code $?")";`,
+          `ted run send "$(echo "$blank" | ${runIdOf})" "Your findings?" >/dev/null;`,
+          `ted run stop "$(echo "$blank" | ${runIdOf})" >/dev/null;`,
           `next=$(ted run start --reviewer --prompt-file ${prompt} 2>&1);`,
           'echo "NEXT: $next";',
           `ted run wait "$(echo "$next" | ${runIdOf})";`,

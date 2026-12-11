@@ -222,6 +222,7 @@ import { createCacheLayout, taskFolder } from '../cache-layout.ts'
 import { proposalRows } from '../chats/requests.ts'
 import type { InstructionTries } from '../check-tries.ts'
 import { type Clock, clockWait, systemClock, type Timer } from '../clock.ts'
+import { createOwnerFiles } from '../code-copy.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import type { FileStore } from '../downloads.ts'
 import { AlreadyStartedError, RequestError } from '../errors.ts'
@@ -423,6 +424,7 @@ import {
   createInstructionChecks,
   firstReportLog,
   type InstructionCheck,
+  providerWaitAnswered,
 } from './instruction-checks.ts'
 import {
   type AutomationIntake,
@@ -1011,6 +1013,7 @@ export function createTasks(options: {
   } = options
   const execution = createTaskExecution(store)
   const cacheLayout = createCacheLayout(path.dirname(worktreesDir), options.storageLocations)
+  const ownerFiles = createOwnerFiles(path.dirname(worktreesDir), options.storageLocations)
   const seeds = createCacheSeeds({
     home: path.dirname(worktreesDir),
     ...(options.storageLocations && { locations: options.storageLocations }),
@@ -1257,6 +1260,7 @@ export function createTasks(options: {
   const apps = options.wrapApps?.(createdApps) ?? createdApps
   const pairedPreviews = createPairedPreviews({
     root: path.join(path.dirname(worktreesDir), 'paired-previews'),
+    files: ownerFiles,
     reposDir,
     apps,
     store,
@@ -4047,6 +4051,14 @@ export function createTasks(options: {
     stopping: stopping.signal,
   })
 
+  const providerWaiters = new Set<{ agent: AgentKind; resolve: (ready: boolean) => void }>()
+  health.onReady((agent) => {
+    for (const waiter of [...providerWaiters]) {
+      if (waiter.agent !== agent) continue
+      providerWaiters.delete(waiter)
+      waiter.resolve(true)
+    }
+  })
   const instructionChecks = createInstructionChecks({
     store,
     subAgents,
@@ -4057,6 +4069,25 @@ export function createTasks(options: {
     drafts,
     find,
     stopping: stopping.signal,
+    providerPaused: async (agent, recheck) => {
+      if (recheck) await health.check([agent]).catch(() => undefined)
+      return store.agentPauses()[agent]
+    },
+    providerReady: (agent, signal) =>
+      new Promise<boolean>((resolve) => {
+        if (signal.aborted) return resolve(false)
+        if (store.agentPauses()[agent] === undefined) return resolve(true)
+        const waiter = { agent, resolve }
+        providerWaiters.add(waiter)
+        signal.addEventListener(
+          'abort',
+          () => {
+            providerWaiters.delete(waiter)
+            resolve(false)
+          },
+          { once: true },
+        )
+      }),
     choose: (task, check) =>
       reviewerFor(task, {
         ...(check.agent !== undefined && { agent: check.agent }),
@@ -9526,8 +9557,9 @@ export function createTasks(options: {
     memoryKilled: checkKilledForMemory,
     runInstruction: instructionChecks.attempt,
     reportMissing: instructionChecks.ask,
-    reportAsked: (taskId) =>
-      openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id,
+    reportAsked: (taskId, since) =>
+      openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id ??
+      providerWaitAnswered(store.listComments(taskId), since),
     takeCheckSlot: async (taskId, checkRunId) => {
       const wait = new AbortController()
       checkWaits.set(taskId, wait)
@@ -9633,8 +9665,7 @@ export function createTasks(options: {
     'remove what closed Tasks left behind',
     async () => {
       const swept = await sweepLeftovers({
-        home: path.dirname(worktreesDir),
-        layout: cacheLayout,
+        files: ownerFiles,
         hold: holdLeftBehind,
         signal: stopping.signal,
       })
