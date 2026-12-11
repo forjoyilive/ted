@@ -222,6 +222,7 @@ import { createCacheLayout, taskFolder } from '../cache-layout.ts'
 import { proposalRows } from '../chats/requests.ts'
 import type { InstructionTries } from '../check-tries.ts'
 import { type Clock, clockWait, systemClock, type Timer } from '../clock.ts'
+import { createOwnerFiles } from '../code-copy.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import type { FileStore } from '../downloads.ts'
 import { AlreadyStartedError, RequestError } from '../errors.ts'
@@ -1014,6 +1015,7 @@ export function createTasks(options: {
   } = options
   const execution = createTaskExecution(store)
   const cacheLayout = createCacheLayout(path.dirname(worktreesDir), options.storageLocations)
+  const ownerFiles = createOwnerFiles(path.dirname(worktreesDir), options.storageLocations)
   const seeds = createCacheSeeds({
     home: path.dirname(worktreesDir),
     ...(options.storageLocations && { locations: options.storageLocations }),
@@ -1260,6 +1262,7 @@ export function createTasks(options: {
   const apps = options.wrapApps?.(createdApps) ?? createdApps
   const pairedPreviews = createPairedPreviews({
     root: path.join(path.dirname(worktreesDir), 'paired-previews'),
+    files: ownerFiles,
     reposDir,
     apps,
     store,
@@ -9680,8 +9683,7 @@ export function createTasks(options: {
     'remove what closed Tasks left behind',
     async () => {
       const swept = await sweepLeftovers({
-        home: path.dirname(worktreesDir),
-        layout: cacheLayout,
+        files: ownerFiles,
         hold: holdLeftBehind,
         signal: stopping.signal,
       })
