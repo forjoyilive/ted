@@ -167,7 +167,9 @@ describe('Agent health', () => {
       return h?.state === 'signed-out' ? h : undefined
     }, 'Codex to offer sign-in for Ted storage')
     const folder = path.join(home, 'codex')
-    const command = `env CODEX_HOME='${folder}' CODEX_SQLITE_HOME='${folder}' codex login`
+    const fromHome = path.relative(process.env.HOME ?? '/', folder)
+    const shown = fromHome.startsWith('..') ? `'${folder}'` : `"$HOME/${fromHome}"`
+    const command = `env CODEX_HOME=${shown} CODEX_SQLITE_HOME=${shown} codex login`
     expect(codex.fix).toEqual({ label: 'Sign in', command })
     await client.ok('POST', '/agents/codex/fix')
     expect(opened).toEqual(['claude auth login', command])

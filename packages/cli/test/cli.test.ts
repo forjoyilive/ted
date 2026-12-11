@@ -727,7 +727,7 @@ describe('ted status and ted doctor', () => {
     const status = (await ted(['status'])).stdout
     expect(status).toContain('Claude Code isn’t signed in. To sign in, run: claude auth login')
     expect(status).toMatch(
-      /Warning {2}widgets {2}No checks set up · Validate relies on the agent alone {2}\[Open Configuration\] {2}\(dismissed until /,
+      /Warning +widgets +No checks set up · Validate relies on the agent alone {2}\[Open Configuration\] {2}\(dismissed until /,
     )
 
     const doctor = await ted(['doctor'])
