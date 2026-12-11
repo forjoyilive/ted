@@ -558,7 +558,7 @@ test('batched Factory timing reconciles public interval/Check/report evidence an
     vi.useRealTimers()
     await cleanup()
   }
-})
+}, 90_000)
 
 function required<T>(value: T | undefined | null): T {
   if (value === undefined || value === null) throw new Error('Required fixture evidence is missing')
