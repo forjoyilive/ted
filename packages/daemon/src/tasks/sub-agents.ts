@@ -119,6 +119,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   const awaitingTurn = new Map<string, number>()
   const ended = new Set<string>()
   const cancelled = new Set<string>()
+  const signingOut = new Set<string>()
   let allocating: Promise<unknown> = Promise.resolve()
   let closed = false
 
@@ -445,6 +446,29 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       } finally {
         wake(run.id)
       }
+    },
+    authFailed(run) {
+      if (run.parentRunId === undefined || run.state === 'finished' || closed) return
+      if (forCheck(run.id) || signingOut.has(run.id)) return
+      signingOut.add(run.id)
+      const name = agentDisplayNames[run.agent]
+      store.failRun(
+        run.id,
+        `${name} needs signing in again. Sign in to ${name} under Settings → Providers, then start the sub-agent again.`,
+      )
+      const parent = store.getRun(run.parentRunId)
+      deps.inBackground('end a sub-agent that can’t sign in', async () => {
+        try {
+          await runs.stop(run.id)
+        } finally {
+          signingOut.delete(run.id)
+        }
+        if (parent && parent.state !== 'finished' && !waits.has(parent.id))
+          await runs.send(
+            parent.id,
+            `Your sub-agent “${run.name ?? 'Sub-agent'}” (Run ${shortReference(run.id)}) failed: ${name} needs signing in again. Ted ended it; start it again once ${name} is signed in.`,
+          )
+      })
     },
   })
 
