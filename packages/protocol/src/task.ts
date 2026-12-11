@@ -774,6 +774,7 @@ export type RequestPurpose =
   | { kind: 'model'; runId: string }
   | { kind: 'tracker-closed'; tracker: string }
   | { kind: 'tracker-group'; tracker: string; group: TrackerGroup }
+  | { kind: 'check-report'; checkRunId?: string; position?: number }
   | {
       kind:
         | 'question'
@@ -792,7 +793,6 @@ export type RequestPurpose =
         | 'asana-unfinished'
         | 'cleanup-failure'
         | 'memory-kill'
-        | 'check-report'
         | 'archive'
         | 'move'
         | 'idle-run'

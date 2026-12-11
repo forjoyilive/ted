@@ -9549,9 +9549,9 @@ export function createTasks(options: {
     memoryKilled: checkKilledForMemory,
     runInstruction: instructionChecks.attempt,
     reportMissing: instructionChecks.ask,
-    reportAsked: (taskId, since) =>
+    reportAsked: (taskId, check) =>
       openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id ??
-      providerWaitAnswered(store.listComments(taskId), since),
+      providerWaitAnswered(store.listComments(taskId), check),
     takeCheckSlot: async (taskId, checkRunId) => {
       const wait = new AbortController()
       checkWaits.set(taskId, wait)

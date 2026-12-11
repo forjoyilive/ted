@@ -464,11 +464,19 @@ describe('an instruction Check with no verdict', () => {
       const asking = checks.ask(task.id, run.id, missing)
       const asked = await question()
       await checks.answer(task, asked, 'Wait for Codex', '')
-      const found = providerWaitAnswered(store.listComments(task.id), run.startedAt)
+      const found = providerWaitAnswered(store.listComments(task.id), {
+        checkRunId: run.id,
+        position: 0,
+        since: run.startedAt,
+      })
       expect(found).toBe(asked.id)
-      expect(providerWaitAnswered(store.listComments(task.id), '9999-01-01T00:00:00Z')).toBe(
-        undefined,
-      )
+      expect(
+        providerWaitAnswered(store.listComments(task.id), {
+          checkRunId: 'other-run',
+          position: 0,
+          since: run.startedAt,
+        }),
+      ).toBe(undefined)
       const restarted = checks.ask(
         task.id,
         run.id,
@@ -478,6 +486,106 @@ describe('an instruction Check with no verdict', () => {
       ready(true)
       await expect(asking).resolves.toBe('retry')
       await expect(restarted).resolves.toBe('retry')
+    })
+
+    async function reopen() {
+      await store.close()
+      store = await openStore({ directory: path.join(dir, 'store') })
+    }
+
+    function providerQuestionFor(checkRunId: string, position: number): Promise<Comment> {
+      return vi.waitFor(() => {
+        const found = store
+          .listComments(task.id)
+          .find(
+            (c) =>
+              c.purpose?.kind === 'check-report' &&
+              c.purpose.checkRunId === checkRunId &&
+              c.purpose.position === position,
+          )
+        if (!found) throw new Error('no question yet')
+        return found
+      })
+    }
+
+    test('a restart after the missing report is saved and before the question still asks about the Provider', async () => {
+      const { run, check } = checkRun()
+      store.checkStarted(run.id, 0)
+      store.checkReportMissing(run.id, 0, { reason: trouble.reason, durationMs: 1, trouble })
+      await store.persisted()
+      await reopen()
+      const saved = store.awaitedReport(run.id)
+      expect(saved).toEqual({ position: 0, reason: trouble.reason, durationMs: 1, trouble })
+      if (!saved) throw new Error('no saved report')
+      const { checks } = setUp([], { paused: trouble.reason })
+      const asked = providerWaitAnswered(store.listComments(task.id), {
+        checkRunId: run.id,
+        position: 0,
+        since: run.startedAt,
+      })
+      const asking = checks.ask(task.id, run.id, { ...saved, check }, asked)
+      const posted = await providerQuestionFor(run.id, 0)
+      expect(posted.choices).toEqual([checkRetryChoice, 'Wait for Codex'])
+      await checks.answer(task, posted, checkRetryChoice, '')
+      await expect(asking).resolves.toBe('retry')
+    })
+
+    test('after a restart, an earlier Check’s Wait answer in the same Check run doesn’t decide the next Check’s Provider', async () => {
+      let ready: (value: boolean) => void = () => undefined
+      const first = setUp([], {
+        paused: trouble.reason,
+        ready: new Promise((resolve) => {
+          ready = resolve
+        }),
+      })
+      const check: InstructionCheck = {
+        name: 'Review',
+        instruction: 'Look again.',
+        timeout: '20m',
+        state: 'waiting',
+      }
+      const second: InstructionCheck = { ...check, name: 'Docs', agent: 'claude' }
+      const run = store.startChecks({
+        taskId: task.id,
+        trigger: 'validate',
+        stage: 'validate',
+        checks: [check, second],
+      })
+      const waiting = first.checks.ask(task.id, run.id, {
+        position: 0,
+        check,
+        reason: trouble.reason,
+        durationMs: 1,
+        trouble,
+      })
+      const earlier = await providerQuestionFor(run.id, 0)
+      await first.checks.answer(task, earlier, 'Wait for Codex', '')
+      ready(true)
+      await expect(waiting).resolves.toBe('retry')
+
+      const claude: AgentTrouble = {
+        agent: 'claude',
+        cause: 'usage-limit',
+        reason: 'Claude reached its usage limit',
+      }
+      store.checkStarted(run.id, 1)
+      store.checkReportMissing(run.id, 1, { reason: claude.reason, durationMs: 2, trouble: claude })
+      await store.persisted()
+      await reopen()
+      const saved = store.awaitedReport(run.id)
+      if (!saved) throw new Error('no saved report')
+      const lookup = { checkRunId: run.id, since: run.startedAt }
+      expect(providerWaitAnswered(store.listComments(task.id), { ...lookup, position: 0 })).toBe(
+        earlier.id,
+      )
+      const asked = providerWaitAnswered(store.listComments(task.id), { ...lookup, position: 1 })
+      expect(asked).toBe(undefined)
+      const { checks } = setUp([], { paused: claude.reason })
+      const asking = checks.ask(task.id, run.id, { ...saved, check: second }, asked)
+      const posted = await providerQuestionFor(run.id, 1)
+      expect(posted.choices).toEqual([checkRetryChoice, 'Wait for Claude Code'])
+      await checks.answer(task, posted, checkRetryChoice, '')
+      await expect(asking).resolves.toBe('retry')
     })
 
     test('a Check held for a paused Provider runs again without a question once the Provider is ready', async () => {

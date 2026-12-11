@@ -4,6 +4,7 @@ import {
   type AcceptRefusal,
   type AgentKind,
   type AgentStageId,
+  agentKinds,
   type CheckRun,
   type CheckRunOutcome,
   type CheckRunTiming,
@@ -23,8 +24,10 @@ import {
   type StageId,
   type Task,
 } from '@ted/protocol'
+import { isObject, isOneOf, isString, parseJson } from '@ted/protocol/parse'
 import { mergesHere, validates } from '@ted/protocol/stage'
 import { offeredFailureChoices } from '../tasks/failure-choices.ts'
+import type { AgentTrouble } from '../tasks/sub-agents.ts'
 import type { StoreContext } from './context.ts'
 import { sendBackSeverities } from './dashboard.ts'
 import type { FailureStore } from './failures.ts'
@@ -112,7 +115,7 @@ export interface ChecksArea {
   checkReportMissing(
     checkRunId: string,
     position: number,
-    missing: { reason: string; durationMs: number },
+    missing: { reason: string; durationMs: number; trouble?: AgentTrouble },
   ): CheckRun
   checkRetried(
     checkRunId: string,
@@ -121,7 +124,7 @@ export interface ChecksArea {
   ): CheckRun
   awaitedReport(
     checkRunId: string,
-  ): { position: number; reason: string; durationMs: number } | undefined
+  ): { position: number; reason: string; durationMs: number; trouble?: AgentTrouble } | undefined
   passedChangeKey(taskId: string, name: string): string | undefined
   finishChecks(checkRunId: string, outcome: CheckRunOutcome): CheckRun
   getCheckRun(id: string): CheckRun | undefined
@@ -537,15 +540,16 @@ export function checksArea(ctx: StoreContext): ChecksArea {
         events.checkChangeKeyRecorded({ checkRunId, position, key, at: new Date().toISOString() }),
       )
     },
-    checkReportMissing(checkRunId, position, { reason, durationMs }) {
+    checkReportMissing(checkRunId, position, { reason, durationMs, trouble }) {
       const run = requireCheckRun(checkRunId)
       commit(
-        events.checkReportMissing({
+        events.checkReportMissingV2({
           taskId: run.taskId,
           checkRunId,
           position,
           reason,
           durationMs,
+          ...(trouble !== undefined && { trouble }),
           at: new Date().toISOString(),
         }),
       )
@@ -576,7 +580,12 @@ export function checksArea(ctx: StoreContext): ChecksArea {
           result.noReport !== null && result.state === 'running' && !started.has(result.position),
       )
       if (!row || row.noReport === null) return undefined
-      return { position: row.position, reason: row.noReport, durationMs: row.noReportMs ?? 0 }
+      return {
+        position: row.position,
+        reason: row.noReport,
+        durationMs: row.noReportMs ?? 0,
+        ...(row.noReportTrouble !== null && troubleOf(row.noReportTrouble)),
+      }
     },
     passedChangeKey(taskId, name) {
       for (const row of [...checkRunRows(taskId)].reverse()) {
@@ -773,4 +782,20 @@ export function checksArea(ctx: StoreContext): ChecksArea {
       noteActivity()
     },
   }
+}
+
+const troubleCauses: readonly AgentTrouble['cause'][] = [
+  'sign-in',
+  'usage-limit',
+  'provider',
+  'paused',
+]
+
+function troubleOf(text: string): { trouble: AgentTrouble } | undefined {
+  const parsed = parseJson(text)
+  if (!isObject(parsed)) return undefined
+  const { agent, cause, reason, resetsAt } = parsed
+  if (!isOneOf(agent, agentKinds) || !isOneOf(cause, troubleCauses) || !isString(reason))
+    return undefined
+  return { trouble: { agent, cause, reason, ...(isString(resetsAt) && { resetsAt }) } }
 }
