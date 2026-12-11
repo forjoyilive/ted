@@ -1,6 +1,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -239,4 +240,74 @@ test('removing a Task ends its processes in all three places, then removes them 
   } finally {
     for (const child of children) child.kill('SIGKILL')
   }
+})
+
+test('removing a Task passes on a folder it couldn’t remove, while a chat logs it', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-code-copy-'))
+  const home = await realpath(scratch)
+  const worktrees = path.join(home, 'worktrees')
+  await mkdir(path.join(worktrees, 'NB-1', 'app'), { recursive: true })
+  const chats = path.join(home, 'plans')
+  await mkdir(path.join(chats, 'one', 'app'), { recursive: true })
+  const files = createOwnerFiles(home)
+  await chmod(worktrees, 0o500)
+  await chmod(chats, 0o500)
+  try {
+    await expect(files.remove({ kind: 'task', displayId: 'NB-1' })).rejects.toThrow()
+    await expect(files.remove({ kind: 'chat', folder: path.join(chats, 'one') })).resolves.toBe(
+      undefined,
+    )
+    expect(existsSync(path.join(worktrees, 'NB-1'))).toBe(true)
+    expect(existsSync(path.join(chats, 'one'))).toBe(true)
+  } finally {
+    await chmod(worktrees, 0o700)
+    await chmod(chats, 0o700)
+  }
+})
+
+test('ending a Task’s processes finds one still running in its deleted folder', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-code-copy-'))
+  const home = await realpath(scratch)
+  await mkdir(path.join(home, 'worktrees'))
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' })
+  const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+    child.once('exit', (_, signal) => resolve(signal)),
+  )
+  let running = true
+  child.once('exit', () => {
+    running = false
+  })
+  const list = async () =>
+    running ? [{ pid: child.pid ?? 0, path: path.join(home, 'worktrees', 'NB-1', 'app') }] : []
+  try {
+    const ended = await createOwnerFiles(home).endProcesses(
+      { kind: 'task', displayId: 'NB-1' },
+      { list, graceMs: 2_000 },
+    )
+    expect(ended).toBe(1)
+    expect(await exited).toBe('SIGTERM')
+  } finally {
+    child.kill('SIGKILL')
+  }
+})
+
+test('removing a copy whose folder is already gone still drops its worktree records', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-code-copy-'))
+  const home = await realpath(scratch)
+  const clone = path.join(home, 'clone')
+  await mkdir(clone)
+  await git(clone, 'init', '-b', 'main')
+  await git(clone, 'commit', '--allow-empty', '-m', 'first')
+  const root = path.join(home, 'tries')
+  const worktree = path.join(root, 'try-1', 'app')
+  await mkdir(path.join(root, 'try-1'), { recursive: true })
+  await git(clone, 'worktree', 'add', '--detach', worktree)
+  await rm(path.join(root, 'try-1'), { recursive: true, force: true })
+
+  await createOwnerFiles(home).remove({ kind: 'copy', root, name: 'try-1' }, [{ clone, worktree }])
+
+  const records = (await git(clone, 'worktree', 'list', '--porcelain'))
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+  expect(records).toHaveLength(1)
 })

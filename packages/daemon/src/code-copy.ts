@@ -189,11 +189,17 @@ export function createOwnerFiles(home: string, locations?: CacheLocations): Owne
     }
   }
 
-  async function endIn(found: Places, options: EndOptions | undefined): Promise<number> {
+  async function endIn(
+    found: Places,
+    options: EndOptions | undefined,
+    onlyPresent: boolean,
+  ): Promise<number> {
     const folders: string[] = []
     for (const place of [...(found.code ? [found.code] : []), ...found.caches]) {
       const folder = await taskFolder(place.root, place.name)
-      if (folder !== undefined && (await lstat(folder).catch(() => undefined))) folders.push(folder)
+      if (folder === undefined) continue
+      if (onlyPresent && !(await lstat(folder).catch(() => undefined))) continue
+      folders.push(folder)
     }
     if (folders.length === 0) return 0
     return endProcessesInside(folders, options)
@@ -201,7 +207,9 @@ export function createOwnerFiles(home: string, locations?: CacheLocations): Owne
 
   async function movedRoot(): Promise<string | undefined> {
     return layout.movedCachesRoot().catch((error: Error) => {
-      console.error(`couldn’t reach the moved cache drive, skipping it: ${error.message}`)
+      console.error(
+        redactSecrets(`couldn’t reach the moved cache drive, skipping it: ${error.message}`),
+      )
       return undefined
     })
   }
@@ -211,17 +219,19 @@ export function createOwnerFiles(home: string, locations?: CacheLocations): Owne
       const found = await places(owner)
       const all = [...(found.code ? [found.code] : []), ...found.caches]
       for (const place of all) await requirePlainRoot(place.root)
-      await endIn(found, options.processes).catch((error) =>
+      const failed = (folder: string, error: Error): void => {
+        if (owner.kind === 'task') throw error
+        console.error(redactSecrets(`couldn’t remove ${folder}: ${String(error)}`))
+      }
+      await endIn(found, options.processes, owner.kind !== 'task').catch((error) =>
         console.error(
           redactSecrets(`couldn’t end the processes left in ${found.label}: ${String(error)}`),
         ),
       )
-      if (found.code) await removeCode(found.code, worktrees)
+      if (found.code) await removeCode(found.code, worktrees, failed)
       for (const place of found.caches) {
         await removeInside(place.root, place.name).catch((error) =>
-          console.error(
-            redactSecrets(`couldn’t remove ${path.join(place.root, place.name)}: ${String(error)}`),
-          ),
+          failed(path.join(place.root, place.name), error),
         )
       }
       if (found.unreachable !== undefined)
@@ -232,8 +242,10 @@ export function createOwnerFiles(home: string, locations?: CacheLocations): Owne
     async endProcesses(owner, options) {
       const found = await places(owner)
       if (found.unreachable !== undefined)
-        console.error(`couldn’t reach the moved cache drive, skipping it: ${found.unreachable}`)
-      return endIn(found, options)
+        console.error(
+          redactSecrets(`couldn’t reach the moved cache drive, skipping it: ${found.unreachable}`),
+        )
+      return endIn(found, options, false)
     },
     async roots() {
       const moved = await movedRoot()
@@ -251,18 +263,24 @@ async function requirePlainRoot(root: string): Promise<void> {
   if (entry && !entry.isDirectory()) throw new RequestError(409, `${root} isn’t a plain folder`)
 }
 
-async function removeCode(code: Place, worktrees: readonly MadeWorktree[]): Promise<void> {
+async function removeCode(
+  code: Place,
+  worktrees: readonly MadeWorktree[],
+  failed: (folder: string, error: Error) => void,
+): Promise<void> {
   const folder = path.join(code.root, code.name)
+  const inside = worktrees.filter(({ worktree }) => isInside(worktree, folder))
   const stat = await lstat(folder).catch(() => undefined)
-  if (!stat) return
+  if (!stat) {
+    await removeWorktrees(inside)
+    return
+  }
   const parent = await realpath(code.root).catch(() => undefined)
   const real = await realpath(folder).catch(() => undefined)
   if (!stat.isDirectory() || !parent || real !== path.join(parent, code.name)) {
-    console.error(`not removing ${folder}: it isn’t a plain folder`)
+    console.error(redactSecrets(`not removing ${folder}: it isn’t a plain folder`))
     return
   }
-  await removeWorktrees(worktrees.filter(({ worktree }) => isInside(worktree, folder)))
-  await removeInside(code.root, code.name).catch((error) =>
-    console.error(redactSecrets(`couldn’t remove ${folder}: ${String(error)}`)),
-  )
+  await removeWorktrees(inside)
+  await removeInside(code.root, code.name).catch((error) => failed(folder, error))
 }
