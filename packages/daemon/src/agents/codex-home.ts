@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { isObject, isString, parseJson } from '@ted/protocol/parse'
 
@@ -57,9 +57,22 @@ export function rememberCodexSession(home: string, id: string): void {
 export function codexSignInStamp(home: string): string | undefined {
   const file = path.join(home, 'auth.json')
   if (!plainFile(file)) return undefined
-  const text = readFileSync(file, 'utf8')
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch {
+    return undefined
+  }
   const auth = parseJson(text)
   const tokens = isObject(auth) ? auth.tokens : undefined
   const refresh = isObject(tokens) && isString(tokens.refresh_token) ? tokens.refresh_token : text
   return createHash('sha256').update(refresh).digest('hex')
+}
+
+export function codexSignInChangedAt(home: string): number | undefined {
+  try {
+    return statSync(path.join(home, 'auth.json'), { throwIfNoEntry: false })?.mtimeMs
+  } catch {
+    return undefined
+  }
 }

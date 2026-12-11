@@ -20,6 +20,7 @@ import { runRows, type StoreContext, storedPermission } from './context.ts'
 import { type PhoneChatRetry, phoneChatCommit } from './phones.ts'
 import { joinPrompt, type PromptPart, splitPrompt } from './prompt-parts.ts'
 import {
+  agentPauses,
   comments,
   conversationTabs,
   events,
@@ -132,6 +133,7 @@ export interface RunsArea {
   closeTab(taskId: string, runId: string): Task
   pauseAgent(agent: AgentKind, reason: string | undefined): void
   agentPauses(): Partial<Record<AgentKind, string>>
+  agentPausedSince(agent: AgentKind): string | undefined
   holdTaskRun(held: HeldRun): void
   releaseTaskRun(taskId: string): void
   heldRuns(): HeldRun[]
@@ -849,6 +851,7 @@ export function runsArea(ctx: StoreContext): RunsArea {
       noteActivity()
     },
     agentPauses: pauses,
+    agentPausedSince: (agent) => store.query(queryDb(agentPauses.where({ agent })))[0]?.since,
     holdTaskRun({ taskId, agent, sessionId, pickUp, carried }) {
       const current = heldRow(taskId)
       if (

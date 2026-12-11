@@ -269,6 +269,10 @@ describe('Agent health', () => {
       fix: { label: 'Sign in' },
     })
 
+    await daemon?.stop()
+    client = await start({ codex: true, restart: true })
+    expect(await codexState()).toBe('signed-out')
+
     await auth('first', '2')
     expect(await codexState()).toBe('signed-out')
     await client.ok('POST', `/banners/${encodeURIComponent(banner.id)}/action`)
@@ -276,10 +280,8 @@ describe('Agent health', () => {
     expect(await codexState()).toBe('signed-out')
 
     await daemon?.stop()
-    client = await start({ codex: true, restart: true })
-    expect(await codexState()).toBe('signed-out')
-
     await auth('second', '3')
+    client = await start({ codex: true, restart: true })
     expect(await codexState()).toBe('ready')
     expect(await agentBanner(client, 'codex')).toBeUndefined()
 
@@ -297,6 +299,14 @@ describe('Agent health', () => {
       async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
       'Codex to be ready once a Run gets past sign-in',
     )
+
+    await failSignIn()
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'signed-out' || undefined,
+      'Codex to be signed out a third time',
+    )
+    await auth('third', '4')
+    expect(await codexState()).toBe('ready')
   })
 
   test('a held Task Lead waits for a free slot before it continues', async () => {

@@ -2,6 +2,7 @@ import {
   type AgentHealth,
   type AgentHealthState,
   type AgentKind,
+  agentDisplayNames,
   agentKinds,
   agentProblem,
   agentShortNames,
@@ -132,8 +133,21 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
     isBilledAgent(kind) ? store.settings().billing[kind] : 'subscription'
   const pausesFor = (kind: AgentKind) => agents.get(kind).health.ignoresOfflineAndLimits !== true
   for (const kind of agentKinds) {
-    if (store.agentPauses()[kind] === pausedReason(kind, 'signed-out', undefined, store.settings()))
-      runSignOuts.set(kind, { stamp: signInStamp(kind), tryNext: false })
+    const reason = store.agentPauses()[kind]
+    const signedOut = [
+      pausedReason(kind, 'signed-out', undefined, store.settings()),
+      `${agentDisplayNames[kind]} is signed out`,
+    ]
+    if (reason === undefined || !signedOut.includes(reason)) continue
+    const agent = agents.get(kind)
+    const changedAt = agent.health.signInChangedAt?.(
+      agent.environment(options.runEnv(), billing(kind)),
+    )
+    const since = Date.parse(store.agentPausedSince(kind) ?? '')
+    runSignOuts.set(kind, {
+      stamp: signInStamp(kind),
+      tryNext: changedAt !== undefined && !(changedAt <= since),
+    })
   }
 
   function fixFor(kind: AgentKind, state: AgentHealthState): FixCommand | undefined {
@@ -644,6 +658,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
     },
     authFailed(kind) {
       runSignOuts.set(kind, { stamp: signInStamp(kind), tryNext: false })
+      if (inspected.has(kind)) publish(kind)
       checkOne(kind).catch((error: unknown) => console.error('agent health check failed:', error))
     },
     limited,

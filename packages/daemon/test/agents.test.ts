@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -155,6 +155,8 @@ describe('agent kinds', () => {
       await auth('second', '2')
       expect(codexSignInStamp(folder)).not.toBe(first)
       expect(codexSignInStamp(folder)).not.toContain('second')
+      await chmod(path.join(folder, 'auth.json'), 0o000)
+      expect(codexSignInStamp(folder)).toBeUndefined()
     } finally {
       await rm(folder, { recursive: true, force: true })
     }
