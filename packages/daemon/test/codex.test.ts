@@ -217,10 +217,11 @@ describe('Codex Runs', () => {
         '-c',
         'shell_environment_policy.ignore_default_excludes=true',
         '-c',
-        'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]',
+        'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY","CODEX_HOME","CODEX_SQLITE_HOME"]',
       ])
       expect(env.CODEX_API_KEY).toBeUndefined()
       expect(env.OPENAI_API_KEY).toBeUndefined()
+      expect(env.CODEX_HOME).toBe(path.join(home, 'codex'))
       expect(env.TED_RUN).toBe(run.id)
       expect(env.TED_RUN_CAPABILITY).toMatch(new RegExp(`^${run.id}\\.[0-9a-f]{64}$`))
       expect(env.PATH?.split(':')[0]).toBe(path.join(home, 'bin'))

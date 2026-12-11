@@ -1,24 +1,12 @@
 import { appendFile, open } from 'node:fs/promises'
 import { type SandboxAccess, type SandboxGroup, sandboxGroupNames } from '@ted/protocol'
 import { redactSecrets } from './redact.ts'
-
-const perUserTemp = String.raw`/(?:private/)?var/folders/[^/\s]+/[^/\s]+/T/`
-const uuid = '[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}'
-const xcodeSavers =
-  'xcodebuild|SWBBuildService|XCBBuildService|actool|ibtool|ibtoold|swift-build|swift-run|swift-test'
+import { namesXcodePlace } from './sandbox-xcode.ts'
 
 const groupPaths: Record<
-  Exclude<SandboxGroup, 'network' | 'android-emulator' | 'factory-cache'>,
+  Exclude<SandboxGroup, 'network' | 'android-emulator' | 'factory-cache' | 'ios-xcode'>,
   RegExp
 > = {
-  'ios-xcode': new RegExp(
-    [
-      `${perUserTemp}(?:TemporaryItems/NSIRD_(?:${xcodeSavers})_|TemporaryDirectory\\.[A-Za-z0-9]{6}|ResultBundle_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{4}\\.xcresult|swbuild\\.tmp\\.[A-Za-z0-9]{8}|actool-sprite-atlas-scratch-|ibtoold-[0-9]+|Untitled-[A-Za-z0-9]{8}\\.uicatalog|${uuid}|\\.?[^/\\s]+_${uuid}-[0-9]+-[0-9A-F]{16}\\.png)`,
-      '/org\\.swift\\.swiftpm/manifests/ManifestLoading/',
-      '/(?:private/)?var/folders/[^/\\s]+/[^/\\s]+/C/clang/ModuleCache/',
-    ].join('|'),
-    'i',
-  ),
   'shared-tmp': /(?<![\w./~-])\/(?:private\/)?tmp(?:\/|$|[\s'"`:,)])/m,
   electron: /com\.apple\.(?:coreservices\.launchservicesd|windowserver\.active)/i,
   'ios-simulator':
@@ -43,7 +31,7 @@ const networkRefused =
   /connect EPERM|getaddrinfo (?:ENOTFOUND|EAI_AGAIN)|could not resolve host|nodename nor servname provided|temporary failure in name resolution/i
 
 const groupRefusals: Record<SandboxGroup, (line: string) => boolean> = {
-  'ios-xcode': (line) => refused.test(line) && groupPaths['ios-xcode'].test(line),
+  'ios-xcode': (line) => refused.test(line) && namesXcodePlace(line),
   'shared-tmp': (line) => refused.test(line) && groupPaths['shared-tmp'].test(line),
   electron: (line) => refused.test(line) && groupPaths.electron.test(line),
   'ios-simulator': (line) =>

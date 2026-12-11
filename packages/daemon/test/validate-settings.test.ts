@@ -715,14 +715,108 @@ describe('the texts Ted writes for a round', () => {
   })
 })
 
+describe('a reviewer that gave no review', () => {
+  test(
+    'frees the visit’s review even when stopped after a follow-up, and can’t take follow-ups once a newer reviewer holds it',
+    async () => {
+      const client = await start({
+        '.ted/workflow.yaml': `${flow}stages:\n  validate: { max_back: 5, loop_check: false }\n`,
+      })
+      const prompt = await promptFile()
+      const silent = path.join(scratch, 'silent-review.md')
+      await writeFile(silent, `# Review the whole branch\n\n${steps({ endTurn: true })}\n`)
+      const id = (out: string) => `"$(echo "$${out}" | ${runIdOf})"`
+      const task = await startTask(
+        client,
+        [
+          counter,
+          'case $n in',
+          '1|2) ted outcome advance;;',
+          `3) first=$(ted run start --reviewer --prompt-file ${silent});`,
+          `echo "FIRST: $(ted run wait ${id('first')} 2>&1; echo "code $?")";`,
+          `ted run send ${id('first')} "Your findings?" >/dev/null;`,
+          `ted run stop ${id('first')} >/dev/null;`,
+          `second=$(ted run start --reviewer --prompt-file ${silent} 2>&1);`,
+          'echo "SECOND: $second";',
+          `ted run wait ${id('second')} >/dev/null 2>&1;`,
+          `third=$(ted run start --reviewer --prompt-file ${prompt} 2>&1);`,
+          'echo "THIRD: $third";',
+          `ted run wait ${id('third')};`,
+          `echo "LATE: $(ted run send ${id('second')} "Your findings?" 2>&1)";`,
+          'ted outcome advance;;',
+          'esac',
+        ].join(' '),
+      )
+      await waitForStage(client, task, 'review')
+
+      const output = await outputWith(client, task, 'LATE:')
+      expect(output).toMatch(
+        /FIRST: ted: sub-agent “Reviewer · Validate” ended its turn without a final message\s+code 1/,
+      )
+      expect(output).toMatch(/SECOND: Started sub-agent/)
+      expect(output).toMatch(/THIRD: Started sub-agent/)
+      expect(output).toMatch(/LATE: .*this Validate visit’s review now belongs to Run /)
+      const runs = await taskRuns(client, task)
+      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(3)
+    },
+    slow,
+  )
+
+  test(
+    'frees the visit’s review when its final message is only whitespace',
+    async () => {
+      const client = await start({
+        '.ted/workflow.yaml':
+          'version: 1\norder: [intake, work, validate, review, merge]\nreviewer: { agent: codex }\nstages:\n  validate: { max_back: 5, loop_check: false }\n',
+      })
+      const prompt = await promptFile()
+      const blank = path.join(scratch, 'blank-review.md')
+      await writeFile(
+        blank,
+        `# Review the whole branch\n\n${steps({ say: '   ' }, { endTurn: true })}\n`,
+      )
+      const task = await startTask(
+        client,
+        [
+          counter,
+          'case $n in',
+          '1|2) ted outcome advance;;',
+          `3) blank=$(ted run start --reviewer --prompt-file ${blank});`,
+          `echo "BLANK: $(ted run wait "$(echo "$blank" | ${runIdOf})" 2>&1; echo "code $?")";`,
+          `next=$(ted run start --reviewer --prompt-file ${prompt} 2>&1);`,
+          'echo "NEXT: $next";',
+          `ted run wait "$(echo "$next" | ${runIdOf})";`,
+          'ted outcome advance;;',
+          'esac',
+        ].join(' '),
+      )
+      await waitForStage(client, task, 'review')
+
+      const output = await outputWith(client, task, 'NEXT:')
+      expect(output).toMatch(
+        /BLANK: ted: sub-agent “Reviewer · Validate” ended its turn without a final message\s+code 1/,
+      )
+      expect(output).toMatch(/NEXT: Started sub-agent/)
+      const runs = await taskRuns(client, task)
+      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(2)
+    },
+    slow,
+  )
+})
+
 describe('stages.validate.sub_agents', () => {
   test(
-    'true lets the Task Lead start another sub-agent in Validate, and the visit still gets one reviewer',
+    'true lets the Task Lead start another sub-agent in Validate, and the visit still gets one reviewer that reported',
     async () => {
       const client = await start({
         '.ted/workflow.yaml': `${flow}stages:\n  validate: { max_back: 5, loop_check: false, sub_agents: true }\n`,
       })
       const prompt = await promptFile()
+      const broken = path.join(scratch, 'broken-review.md')
+      await writeFile(
+        broken,
+        `# Review the whole branch\n\n${steps({ emit: { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 500 Internal server error' } })}\n`,
+      )
       const task = await startTask(
         client,
         [
@@ -731,6 +825,8 @@ describe('stages.validate.sub_agents', () => {
           '1|2) ted outcome advance;;',
           `3) plain=$(ted run start --agent claude --name 'Slow tests' --prompt-file ${prompt});`,
           `ted run wait "$(echo "$plain" | ${runIdOf})";`,
+          `bad=$(ted run start --reviewer --prompt-file ${broken});`,
+          `echo "BROKEN: $(ted run wait "$(echo "$bad" | ${runIdOf})" 2>&1; echo "code $?")";`,
           review(prompt),
           `echo "SECOND: $(ted run start --reviewer --prompt-file ${prompt} 2>&1)";`,
           `echo "FLAGS: $(ted run start --reviewer --agent codex --prompt-file ${prompt} 2>&1)";`,
@@ -741,6 +837,9 @@ describe('stages.validate.sub_agents', () => {
       await waitForStage(client, task, 'review')
 
       const output = await outputWith(client, task, 'FLAGS:')
+      expect(output).toMatch(
+        /BROKEN: ted: sub-agent “Reviewer · Validate” failed: API Error: 500 Internal server error\s+code 1/,
+      )
       expect(output).toMatch(/SECOND: .*this Validate visit already has its reviewer \(Run /)
       expect(output).toMatch(/FLAGS: .*come from the `reviewer` setting/)
       const runs = await taskRuns(client, task)
@@ -749,7 +848,7 @@ describe('stages.validate.sub_agents', () => {
       expect(userMessages(await client.getRun(plain?.id ?? ''))[0]).toContain(
         '# Your instructions from the Task Lead of NB-1',
       )
-      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(1)
+      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(2)
     },
     slow,
   )
