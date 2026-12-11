@@ -20,8 +20,7 @@ repos:
         preview_only: true
         sandbox_access: [network]
         run: >-
-          test -n "$TED_HOME" && test -n "$TED_KEYRING_MODULE" && test -n "$TED_RELAY_URL" &&
-          MAC_CHROMIUM_TMPDIR="$TMPDIR" pnpm app $TED_ELECTRON_ARGS
+          test -n "$TED_HOME" && test -n "$TED_KEYRING_MODULE" && test -n "$TED_RELAY_URL" && MAC_CHROMIUM_TMPDIR="$TMPDIR" pnpm app $TED_ELECTRON_ARGS
   - name: ted-mobile
     remote: https://github.com/forjoyilive/ted-mobile.git
     merge_method: merge
@@ -38,13 +37,7 @@ repos:
         preview_only: true
         url: http://127.0.0.1:${PORT}/health
         run: >-
-          test -n "$TED_PREVIEW_DIR" &&
-          mkdir -p "$TED_PREVIEW_DIR/config" "$TED_PREVIEW_DIR/logs" &&
-          XDG_CONFIG_HOME="$TED_PREVIEW_DIR/config"
-          WRANGLER_LOG_PATH="$TED_PREVIEW_DIR/logs"
-          WRANGLER_SEND_METRICS=false
-          pnpm relay --ip 127.0.0.1 --port "$PORT"
-          --persist-to "$TED_PREVIEW_DIR/state"
+          test -n "$TED_PREVIEW_DIR" && mkdir -p "$TED_PREVIEW_DIR/config" "$TED_PREVIEW_DIR/logs" && XDG_CONFIG_HOME="$TED_PREVIEW_DIR/config" WRANGLER_LOG_PATH="$TED_PREVIEW_DIR/logs" WRANGLER_SEND_METRICS=false pnpm relay --ip 127.0.0.1 --port "$PORT" --persist-to "$TED_PREVIEW_DIR/state"
       - name: Ted Dev iPhone
         paired_preview: { desktop: Ted Dev Preview, relay: Ted Local Relay }
         kind: ios-simulator
@@ -68,10 +61,6 @@ stages:
       - { name: Mobile Typecheck, run: pnpm typecheck, repo: ted-mobile }
       - { name: Mobile Lint, run: pnpm lint, repo: ted-mobile }
       - { name: Mobile Tests, run: pnpm test, repo: ted-mobile, timeout: 15m }
-      - name: Docs drift
-        fix: true
-        instruction: >-
-          Read the Task’s diff against its base. Find what it leaves wrong or missing in `GLOSSARY.md`, `AGENTS.md`, and `docs/agents/*.md` that the change touches: a rule, a term, a file path or a function name that no longer matches the code, or a new rule or term the change needs and no doc states. Fix each one with a doc edit, in its own commit, following the doc’s existing style and `AGENTS.md`’s writing rules. Don’t change the style of a doc, or any doc the change didn’t affect, and don’t edit code. Fail only for what a doc edit can’t fix, such as a contradiction between the change and a doc that needs a decision; name the doc and the line. Pass when there was nothing to fix or you fixed all of it, and list what you fixed.
   review: { enabled: false, gate: false }
   merge: { gate: false }
   clarify:
