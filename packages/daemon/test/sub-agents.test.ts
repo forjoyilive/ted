@@ -516,6 +516,45 @@ describe('sub-agents', () => {
     )
   })
 
+  test('a sub-agent whose Provider fails sign-in ends as failed with the reason, and the same sub-agent starts at most twice per Stage visit', async () => {
+    const client = await startTed()
+    const signedOut = await promptFile(
+      'signed-out.md',
+      'Signed out',
+      { authError: true },
+      {
+        endTurn: true,
+      },
+    )
+    const quick = await promptFile('quick.md', 'Quick', { say: 'Done' }, { endTurn: true })
+    const task = await startTask(
+      client,
+      steps(
+        { run: ['sh', '-c', startAndWait(`--agent codex --prompt-file ${signedOut}`)] },
+        {
+          run: [
+            'sh',
+            '-c',
+            `${startAndWait(`--prompt-file ${quick}`)} && ${startAndWait(`--prompt-file ${quick}`)} && ted run start --prompt-file ${quick}`,
+          ],
+        },
+        { endTurn: true },
+      ),
+    )
+    const [failed, repeated] = await waitForResults(client, task, 2)
+    expect(failed?.code).toBe(1)
+    expect(failed?.stderr).toContain(
+      'ted: sub-agent “Signed out” failed: Codex isn’t signed in. Sign in to Codex again under Settings → Providers',
+    )
+    const runs = await waitUntil(async () => {
+      const all = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
+      return all.find((r) => r.name === 'Signed out')?.state === 'finished' ? all : undefined
+    }, 'Ted to stop the signed-out sub-agent')
+    expect(repeated?.code).toBe(1)
+    expect(repeated?.stderr).toContain('“Quick” has already started 2 times since')
+    expect(runs.filter((r) => r.name === 'Quick')).toHaveLength(2)
+  })
+
   test('the human stops a sub-agent, and the waiting Task Lead hears it', async () => {
     const client = await startTed()
     const prompt = await promptFile(

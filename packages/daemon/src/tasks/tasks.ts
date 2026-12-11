@@ -4047,6 +4047,14 @@ export function createTasks(options: {
     stopping: stopping.signal,
   })
 
+  const providerWaiters = new Set<{ agent: AgentKind; resolve: (ready: boolean) => void }>()
+  health.onReady((agent) => {
+    for (const waiter of [...providerWaiters]) {
+      if (waiter.agent !== agent) continue
+      providerWaiters.delete(waiter)
+      waiter.resolve(true)
+    }
+  })
   const instructionChecks = createInstructionChecks({
     store,
     subAgents,
@@ -4057,6 +4065,25 @@ export function createTasks(options: {
     drafts,
     find,
     stopping: stopping.signal,
+    providerPaused: async (agent, recheck) => {
+      if (recheck) await health.check([agent]).catch(() => undefined)
+      return store.agentPauses()[agent]
+    },
+    providerReady: (agent, signal) =>
+      new Promise<boolean>((resolve) => {
+        if (signal.aborted) return resolve(false)
+        if (store.agentPauses()[agent] === undefined) return resolve(true)
+        const waiter = { agent, resolve }
+        providerWaiters.add(waiter)
+        signal.addEventListener(
+          'abort',
+          () => {
+            providerWaiters.delete(waiter)
+            resolve(false)
+          },
+          { once: true },
+        )
+      }),
     choose: (task, check) =>
       reviewerFor(task, {
         ...(check.agent !== undefined && { agent: check.agent }),

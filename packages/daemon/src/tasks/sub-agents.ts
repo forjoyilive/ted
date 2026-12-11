@@ -65,11 +65,13 @@ export interface SubAgents {
 }
 
 export interface AgentTrouble {
-  cause: 'sign-in' | 'usage-limit'
+  agent: AgentKind
+  cause: 'sign-in' | 'usage-limit' | 'provider' | 'paused'
   reason: string
+  resetsAt?: string
 }
 
-const troubleLines = 20
+export const maxStartsPerVisit = 2
 
 export interface ReviewerChoice {
   lead: TaskLead
@@ -235,6 +237,79 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
 
   function reported(run: Run): boolean {
     return run.failure === undefined && finalMessage(run) !== undefined && !turnError(run)
+  }
+
+  function latestTurn(run: Run): string[] {
+    const agent = agents.get(run.agent)
+    const lines = runs.output.entries(run.id).map((e) => e.line)
+    const start = lines.findLastIndex((line) => agent.acceptedTextFrom(line) !== undefined)
+    return lines.slice(start + 1)
+  }
+
+  function trouble(run: Run): AgentTrouble | undefined {
+    const agent = agents.get(run.agent)
+    const name = agentDisplayNames[run.agent]
+    const lines = latestTurn(run)
+    if (lines.some((line) => agent.authErrorFrom(line)))
+      return {
+        agent: run.agent,
+        cause: 'sign-in',
+        reason: `${name} isn’t signed in. Sign in to ${name} again under Settings → Providers`,
+      }
+    const usage = lines.map((line) => agent.usageFrom(line)).findLast((u) => u !== undefined)
+    if (usage?.limited === true)
+      return {
+        agent: run.agent,
+        cause: 'usage-limit',
+        reason: `${name} reached its usage limit`,
+        ...(usage.resetsAt !== undefined && { resetsAt: usage.resetsAt }),
+      }
+    const error = turnError(run)
+    return error === undefined ? undefined : { agent: run.agent, cause: 'provider', reason: error }
+  }
+
+  function providerFailed(run: Run, found: AgentTrouble): void {
+    store.failRun(run.id, found.reason)
+    deps.inBackground(`stop sub-agent “${run.name ?? 'Sub-agent'}” after a Provider error`, () =>
+      runs.stop(run.id),
+    )
+    if (run.parentRunId === undefined || forCheck(run.id)) return
+    const parent = store.getRun(run.parentRunId)
+    if (!parent || parent.state === 'finished' || waits.has(parent.id)) return
+    deps.inBackground('tell the Task Lead a sub-agent hit a Provider error', () =>
+      runs.send(
+        parent.id,
+        `Your sub-agent “${run.name ?? 'Sub-agent'}” (Run ${shortReference(run.id)}) couldn’t do its turn: ${found.reason}. Ted stopped it. Don’t start it again with ${agentDisplayNames[run.agent]} until that’s fixed; ask the user if you need it.`,
+      ),
+    )
+  }
+
+  function startsThisVisit(task: StoredTask, name: string): number {
+    const since = deps.visitStart(task)
+    const started = store
+      .taskRunList(task.id)
+      .filter((r) => r.parentRunId !== undefined && r.name === name && r.startedAt >= since)
+    const queued = store
+      .subAgentRequests()
+      .filter((r) => r.taskId === task.id && r.name === name && r.at >= since)
+    return started.length + queued.length
+  }
+
+  function refuseRepeat(task: StoredTask, name: string, agent: AgentKind, reviewer: boolean): void {
+    const paused = store.agentPauses()[agent]
+    if (paused !== undefined) {
+      const providerName = agentDisplayNames[agent]
+      throw new RequestError(
+        409,
+        `${providerName} can’t take work now (${paused}), so Ted won’t start “${name}”. ${reviewer ? 'Wait until' : 'Start it with another Provider (`--provider`), or wait until'} Settings → Providers shows ${providerName} ready.`,
+      )
+    }
+    if (startsThisVisit(task, name) >= maxStartsPerVisit) {
+      throw new RequestError(
+        409,
+        `“${name}” has already started ${maxStartsPerVisit} times since ${task.displayId} entered ${stageTitle(task.stage)}, so Ted won’t start it again. \`ted run wait <Run>\` shows why the earlier ones ended. Ask the user what to do with \`ted outcome ask\`.`,
+      )
+    }
   }
 
   function ownWorktree(
@@ -408,9 +483,11 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       if (run.state === 'finished' && !endedBefore && !ended.has(run.id)) return undefined
       if (run.state === 'idle' && !turnEndedSinceSend(run)) return undefined
       const message = finalMessage(run)
-      const error = run.failure ?? turnError(run)
+      const found = run.failure === undefined ? trouble(run) : undefined
+      const error = run.failure ?? found?.reason
       return {
         ...describe(run),
+        ...(error !== undefined && { state: 'failed' as const }),
         done: true,
         ...(message !== undefined && { message }),
         ...(error !== undefined && { error }),
@@ -470,6 +547,11 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   })
 
   runs.observe({
+    turnEnded(run) {
+      if (closed || run.parentRunId === undefined || run.failure !== undefined) return
+      const found = trouble(run)
+      if (found) providerFailed(run, found)
+    },
     finished(run, ending) {
       try {
         ended.add(run.id)
@@ -485,20 +567,16 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     { stopped, lastLines }: { stopped: boolean; lastLines: string[] },
   ) {
     if (run.parentRunId === undefined || stopped || closed) return
-    if (forCheck(run.id)) {
-      store.failRun(
-        run.id,
-        [
-          'The sub-agent’s process ended before it finished its turn.',
-          ...lastLines.slice(-10),
-        ].join('\n'),
+    if (run.failure !== undefined) return
+    const error =
+      trouble(run)?.reason ??
+      ['The sub-agent’s process ended before it finished its turn.', ...lastLines.slice(-10)].join(
+        '\n',
       )
+    if (forCheck(run.id)) {
+      store.failRun(run.id, error)
       return
     }
-    const error = [
-      'The sub-agent’s process ended before it finished its turn.',
-      ...lastLines.slice(-10),
-    ].join('\n')
     store.failRun(run.id, error)
     const parent = store.getRun(run.parentRunId)
     if (parent && parent.state !== 'finished' && !waits.has(parent.id)) {
@@ -542,12 +620,14 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
             `this Validate visit already has its reviewer (Run ${shortReference(earlier)}), and each visit gets one review. Wait for its findings with \`ted run wait ${shortReference(earlier)}\`, or send it a follow-up with \`ted run send ${shortReference(earlier)} "<text>"\`.`,
           )
         }
+        const reviewerName = `Reviewer · ${stageTitle(task.stage)}`
+        refuseRepeat(task, reviewerName, choice.lead.agent, true)
         const id = crypto.randomUUID()
         const request = store.requestSubAgent({
           id,
           taskId: task.id,
           parentRunId: leadRun.id,
-          name: `Reviewer · ${stageTitle(task.stage)}`,
+          name: reviewerName,
           agent: choice.lead.agent,
           ...(choice.lead.model !== undefined && { model: choice.lead.model }),
           ...(choice.lead.effort !== undefined && { effort: choice.lead.effort }),
@@ -587,6 +667,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         0,
         maxNameLength,
       )
+      refuseRepeat(task, name, agent, false)
       if (agent === 'pi') {
         const held = agentStartHold(store, agent, undefined, {
           factoryId: task.factoryId,
@@ -736,21 +817,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     },
     trouble(runId) {
       const run = store.getRun(runId)
-      if (!run) return undefined
-      const agent = agents.get(run.agent)
-      const name = agentDisplayNames[run.agent]
-      const lines = runs.output
-        .entries(run.id)
-        .slice(-troubleLines)
-        .map((entry) => entry.line)
-      if (lines.some((line) => agent.authErrorFrom(line)))
-        return {
-          cause: 'sign-in',
-          reason: `${name} couldn’t sign in. Sign in to ${name} again under Settings → Providers`,
-        }
-      if (lines.some((line) => agent.usageFrom(line)?.limited === true))
-        return { cause: 'usage-limit', reason: `${name} reached its usage limit` }
-      return undefined
+      return run && trouble(run)
     },
     async cancelForCheck(runId) {
       if (!forCheck(runId)) return

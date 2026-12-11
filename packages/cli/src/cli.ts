@@ -312,8 +312,13 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
     const message = result.message === undefined ? '' : printable(result.message).trimEnd()
     if (message !== '') write(`${message}\n`)
     if (result.state === 'failed') {
-      console.error(`ted: sub-agent “${name}” failed`)
-      if (result.error !== undefined) console.error(printable(result.error))
+      const error = result.error === undefined ? undefined : printable(result.error).trimEnd()
+      if (error !== undefined && !error.includes('\n')) {
+        console.error(`ted: sub-agent “${name}” failed: ${error}`)
+      } else {
+        console.error(`ted: sub-agent “${name}” failed`)
+        if (error !== undefined) console.error(error)
+      }
       exitCode = 1
     } else if (result.state === 'stopped') {
       console.error(
