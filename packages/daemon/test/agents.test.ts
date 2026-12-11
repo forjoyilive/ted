@@ -1910,7 +1910,10 @@ describe('Pi', () => {
     const signIns = [
       '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
       'Unauthorized',
-      'Incorrect API key provided: invalid api key',
+      'Incorrect API key provided',
+      'Expired token',
+      'Revoked token',
+      'HTTP 401',
       'OAuth token has expired. Please run /login',
       'Your credentials have been revoked',
       'Authentication failed for this request',
@@ -1920,6 +1923,7 @@ describe('Pi', () => {
     const others = [
       '403 Forbidden',
       '429 rate limit exceeded',
+      '429 rate limit exceeded; retry after 401 seconds',
       'You exceeded your current quota',
       'Provider returned 500',
       'Model not found: x/y',
@@ -1937,6 +1941,14 @@ describe('Pi', () => {
     expect(agent.authProviderFrom?.(JSON.stringify(failed))).toBeUndefined()
 
     expect(agent.usageFrom(JSON.stringify(assistantEnd))).toEqual({ limited: false })
+    const cachedOnly = {
+      ...assistantEnd,
+      message: {
+        ...assistantEnd.message,
+        usage: { input: 0, output: 0, cacheRead: 40, cacheWrite: 0, cost: { total: 0 } },
+      },
+    }
+    expect(agent.usageFrom(JSON.stringify(cachedOnly))).toEqual({ limited: false })
     expect(agent.usageFrom(failing('Unauthorized'))).toBeUndefined()
 
     const reason = agent.health.runSignOutReason?.('anthropic') ?? ''

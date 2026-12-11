@@ -2,7 +2,7 @@ import { readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { type Effort, isModelName } from '@ted/protocol'
-import type { Agent } from './agent.ts'
+import type { Agent, TokenCount } from './agent.ts'
 import { withoutCredentials } from './agent.ts'
 import {
   echoed,
@@ -48,7 +48,7 @@ export function piSessionFile(sessions: string, sessionId: string): string | und
 const modelMissing = /model.*(not found|unknown|unavailable|not available|no such)/i
 
 const signInFailed =
-  /\b401\b|unauthori[sz]ed|invalid[ _-]?(x-)?api[ _-]?key|api[ _-]?key (is )?(invalid|missing|not (set|found|valid))|(no|missing) api[ _-]?key|authentication[ _](error|failed)|(token|credentials?|session) (has |have |is |are )?(expired|been revoked|was revoked|revoked)|\/login\b|(log|sign) ?in (again|first|required)|please (log|sign) ?in/i
+  /(^|\b(status|http|code|error)\W*)401\b|unauthori[sz]ed|(invalid|incorrect)[ _-]?(x-)?api[ _-]?key|api[ _-]?key (is )?(invalid|incorrect|missing|not (set|found|valid))|(no|missing) api[ _-]?key|authentication[ _](error|failed)|(token|credentials?|session) (has |have |is |are )?(expired|been revoked|was revoked|revoked)|(expired|revoked) (token|credentials?|key|session)|\/login\b|(log|sign) ?in (again|first|required)|please (log|sign) ?in/i
 
 const providerNamed = /api key (?:found )?for ["“']?([\w-]+)/i
 
@@ -67,6 +67,16 @@ function errorFrom(line: string): { text: string; provider?: string } | undefine
 function signInError(line: string): { text: string; provider?: string } | undefined {
   const error = errorFrom(line)
   return error !== undefined && signInFailed.test(error.text) ? error : undefined
+}
+
+function piTokens(line: string): TokenCount | undefined {
+  const event = piLine(line)
+  const assistant = event && piAssistant(event)
+  if (!assistant) return undefined
+  const usage = piObject(assistant.usage)
+  const input = piNumber(usage.input) + piNumber(usage.cacheRead) + piNumber(usage.cacheWrite)
+  const output = piNumber(usage.output)
+  return input + output > 0 ? { input, output, total: false } : undefined
 }
 
 const anyProvider = 'its model provider'
@@ -169,15 +179,7 @@ export function piAgent(binary: string, home?: string): Agent {
       const text = errorFrom(line)?.text
       return text !== undefined && modelMissing.test(text) ? 'model-unavailable' : undefined
     },
-    tokensFrom(line) {
-      const event = piLine(line)
-      const assistant = event && piAssistant(event)
-      if (!assistant) return undefined
-      const usage = piObject(assistant.usage)
-      const input = piNumber(usage.input) + piNumber(usage.cacheRead) + piNumber(usage.cacheWrite)
-      const output = piNumber(usage.output)
-      return input + output > 0 ? { input, output, total: false } : undefined
-    },
+    tokensFrom: piTokens,
     authErrorFrom: (line) => signInError(line) !== undefined,
     authProviderFrom(line) {
       const error = signInError(line)
@@ -187,8 +189,7 @@ export function piAgent(binary: string, home?: string): Agent {
       const event = piLine(line)
       const assistant = event && piAssistant(event)
       if (!assistant || assistant.stopReason === 'error') return undefined
-      const usage = piObject(assistant.usage)
-      return piNumber(usage.input) + piNumber(usage.output) > 0 ? { limited: false } : undefined
+      return piTokens(line) === undefined ? undefined : { limited: false }
     },
     credentialFrom: () => undefined,
     retryingFrom(line) {
