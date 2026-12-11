@@ -12433,8 +12433,9 @@ export function createTasks(options: {
         throw error
       }
     },
-    listApps(ref, caller) {
-      return apps.list(appCaller(ref, caller).task.id)
+    async listApps(ref, caller) {
+      const { task } = appCaller(ref, caller)
+      return pairedPreviews.withStep(task.id, await apps.list(task.id))
     },
     startApp(ref, caller, { shutDown, reason, declaration, ...app }) {
       const { task, by, runId } = runnableApps(ref, caller)

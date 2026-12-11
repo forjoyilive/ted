@@ -28,6 +28,7 @@ export {
   isEmulatorApp,
   isLoopbackUrl,
   isSimulatorApp,
+  type PreviewStep,
   type RecordAppRequest,
   type RestartAppRequest,
   type SimulatorAsk,

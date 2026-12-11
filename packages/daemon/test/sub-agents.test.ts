@@ -426,19 +426,35 @@ describe('sub-agents', () => {
     expect(runs.filter((r) => r.role === 'sub-agent')).toHaveLength(0)
   })
 
-  test('a failed sub-agent is reported to the Task Lead, with no Inbox item', async () => {
+  test('a failed sub-agent, or one that can’t sign in, is reported to the Task Lead, with no Inbox item', async () => {
     const client = await startTed()
     const prompt = await promptFile('crash.md', 'Crasher', { say: 'Trying' }, { exit: 3 })
+    const signedOut = await promptFile(
+      'signed-out.md',
+      'Signed out',
+      { authError: true },
+      { waitFor: path.join(scratch, 'never') },
+    )
     const task = await startTask(
       client,
-      steps({ run: ['sh', '-c', startAndWait(`--prompt-file ${prompt}`)] }, { endTurn: true }),
+      steps(
+        { run: ['sh', '-c', startAndWait(`--prompt-file ${prompt}`)] },
+        { run: ['sh', '-c', startAndWait(`--agent codex --prompt-file ${signedOut}`)] },
+        { endTurn: true },
+      ),
     )
-    const [result] = await waitForResults(client, task, 1)
+    const [result, signIn] = await waitForResults(client, task, 2)
     expect(result?.code).toBe(1)
     expect(result?.stderr).toMatch(/sub-agent “Crasher” failed/)
     expect(result?.stdout).toMatch(/Trying/)
+    expect(signIn?.code).toBe(1)
+    expect(signIn?.stderr).toContain('sub-agent “Signed out” failed')
+    expect(signIn?.stderr).toContain('Codex needs signing in again')
     const runs = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
-    expect(runs.find((r) => r.role === 'sub-agent')?.state).toBe('finished')
+    expect(runs.filter((r) => r.role === 'sub-agent').map((r) => r.state)).toEqual([
+      'finished',
+      'finished',
+    ])
     expect(await client.ok<unknown[]>('GET', '/inbox')).toEqual([])
   })
 

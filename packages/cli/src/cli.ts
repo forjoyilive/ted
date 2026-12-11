@@ -74,6 +74,7 @@ import {
   runTokenFrom,
   type SetTaskReposRequest,
   type StartAppRequest,
+  type TaskApp,
   type TaskLead,
   taskOnlyBrowserActions,
   tedEnv,
@@ -86,7 +87,7 @@ import { type Json, parseJson } from '@ted/protocol/parse'
 import { matchReference, shortReference } from '@ted/protocol/reference'
 import { agentKindList } from '@ted/protocol/run'
 import { isCleanup } from '@ted/protocol/stage'
-import { appWaitLine } from './app-wait.ts'
+import { appWait, stillLine, waitReporter, whilePending } from './app-wait.ts'
 import { asanaImportedText, asanaIntakeText, asanaTreeText } from './asana.ts'
 import { AutomationUsageError, automationCommand } from './automation.ts'
 import {
@@ -723,19 +724,44 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
           ? undefined
           : { name: given, ...(options.repo && { repo: options.repo }) }
       if (wanted === undefined) wanted = await findApp(client, owner, undefined)
-      let app = await owner.start(client, {
-        ...wanted,
-        ...(options.reason !== undefined && { reason: options.reason }),
-      })
-      let said: string | undefined
-      const sayWhy = () => {
-        const line = appWaitLine(app, owner.what === 'this Run')
-        if (line === undefined) return
-        const why = printable(line)
-        if (why !== said) console.error(why)
-        said = why
+      const ref = wanted
+      const automationRun = owner.what === 'this Run'
+      const report = waitReporter(Date.now)
+      const sayWhy = async (current: TaskApp, pending = false) => {
+        const wait = appWait(current, automationRun, pending)
+        const said = report(wait)
+        if (said === undefined || wait === undefined) return
+        if ('line' in said) {
+          console.error(printable(said.line))
+          return
+        }
+        const log =
+          wait.log === undefined
+            ? undefined
+            : await owner.log(client, wait.log).then(
+                (found) => found.text,
+                () => undefined,
+              )
+        console.error(printable(stillLine(wait, said.minutes, log)))
       }
-      sayWhy()
+      let app = await whilePending(
+        owner.start(client, {
+          ...ref,
+          ...(options.reason !== undefined && { reason: options.reason }),
+        }),
+        500,
+        async () => {
+          const found = await owner.list(client).then(
+            (apps) =>
+              apps.find(
+                (a) => a.name === ref.name && (ref.repo === undefined || a.repo === ref.repo),
+              ),
+            () => undefined,
+          )
+          if (found !== undefined) await sayWhy(found, true)
+        },
+      )
+      await sayWhy(app)
       while (app.state === 'starting' || app.state === 'waiting' || app.building === true) {
         await sleep(500)
         const current = app
@@ -748,7 +774,7 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
           )
         }
         app = found
-        sayWhy()
+        await sayWhy(app)
       }
       const log =
         app.state === 'running' && app.notReady !== true
