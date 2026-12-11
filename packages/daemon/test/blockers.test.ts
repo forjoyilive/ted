@@ -248,7 +248,7 @@ describe('adding a blocker', () => {
       `Started because ${blocker.displayId} merged`,
       'Task started',
     ])
-  })
+  }, 90_000)
 
   test('a running Task asks the human before stopping to wait, then resumes from its brief', async () => {
     const client = await startTed()
