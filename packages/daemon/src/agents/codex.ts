@@ -26,6 +26,9 @@ import { codexPlanWindows, readCodexPlanUsage } from './codex-usage.ts'
 const driver = fileURLToPath(new URL('./codex-driver.ts', import.meta.url))
 
 const removedEnv = ['CODEX_API_KEY', 'OPENAI_API_KEY']
+// A command Codex sandboxes can't write Ted's Codex home, so a nested codex there would spend
+// the refresh token without saving the new one.
+const codexHomeEnv = ['CODEX_HOME', 'CODEX_SQLITE_HOME']
 
 const sandbox: Record<PermissionMode, string[]> = {
   auto: [
@@ -83,7 +86,7 @@ const textOnly = [
 const environmentPolicy = [
   'shell_environment_policy.inherit="all"',
   'shell_environment_policy.ignore_default_excludes=true',
-  `shell_environment_policy.exclude=${JSON.stringify(removedEnv)}`,
+  `shell_environment_policy.exclude=${JSON.stringify([...removedEnv, ...codexHomeEnv])}`,
 ]
 
 function codexEnvironment(env: NodeJS.ProcessEnv, billing: Billing): NodeJS.ProcessEnv {
