@@ -207,7 +207,8 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   function finalMessage(run: Run): string | undefined {
     const entries = agents.get(run.agent).chat(runs.output.entries(run.id), run.cwd)
     const turnStart = entries.findLastIndex((e) => e.kind === 'user')
-    return entries.slice(turnStart + 1).findLast((e) => e.kind === 'agent')?.text
+    const text = entries.slice(turnStart + 1).findLast((e) => e.kind === 'agent')?.text
+    return text?.trim() ? text : undefined
   }
 
   function turnError(run: Run): string | undefined {
@@ -329,6 +330,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     if (store.subAgentRequests().some((r) => r.id === runId)) return true
     const run = store.getRun(runId)
     if (!run || run.failure !== undefined) return false
+    if (run.state === 'finished') return reported(run)
     if (run.state === 'working' || run.state === 'waiting' || awaitingTurn.has(run.id)) return true
     return reported(run)
   }
@@ -341,6 +343,15 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         (r) =>
           r.purpose === 'review' && validates(r.stage) && r.at >= since && holdsReview(r.runId),
       )?.runId
+  }
+
+  function isVisitReviewer(task: StoredTask, runId: string): boolean {
+    const since = deps.visitStart(task)
+    return store
+      .reviewers(task.id)
+      .some(
+        (r) => r.runId === runId && r.purpose === 'review' && validates(r.stage) && r.at >= since,
+      )
   }
 
   function setWaiting(leadRunId: string, delta: 1 | -1): void {
@@ -733,6 +744,14 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       }
       if (run.state === 'finished') {
         throw new RequestError(409, `sub-agent “${run.name ?? 'Sub-agent'}” has stopped`)
+      }
+      const task = run.taskId === undefined ? undefined : store.getTask(run.taskId)
+      const current = task && validates(task.stage) ? validateReviewer(task) : undefined
+      if (task && current !== undefined && current !== run.id && isVisitReviewer(task, run.id)) {
+        throw new RequestError(
+          409,
+          `this reviewer gave no review, and this Validate visit’s review now belongs to Run ${shortReference(current)}. Send follow-ups to that one with \`ted run send ${shortReference(current)} "<text>"\`.`,
+        )
       }
       awaitingTurn.set(run.id, store.runReadOffset(run.id))
       await runs.send(run.id, text).catch((error: unknown) => {
