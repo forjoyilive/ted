@@ -1,15 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { constants, type Stats } from 'node:fs'
-import {
-  access,
-  type FileHandle,
-  lstat,
-  mkdir,
-  open,
-  readFile,
-  realpath,
-  stat,
-} from 'node:fs/promises'
+import { access, type FileHandle, lstat, mkdir, open, readFile, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +18,8 @@ import { CacheLayoutError, createCacheLayout } from './cache-layout.ts'
 import { nodeEntry } from './node-entry.ts'
 import { protectedPaths } from './protected-folders.ts'
 import { redactSecrets } from './redact.ts'
+import { escapeRegex, inside, real } from './sandbox-paths.ts'
+import { type XcodeFolders, xcodeFolders, xcodeRules } from './sandbox-xcode.ts'
 import type { StorageLocations } from './storage-locations.ts'
 
 export interface SandboxScope {
@@ -238,46 +231,25 @@ export function createSandbox(options: {
       const named = new Map((scope.sockets ?? []).map((socket) => [socket.name, socket.path]))
       const missingSockets = asked.filter((name) => !named.has(name))
       let perUserTemp: string | undefined
+      let xcodeFound: XcodeFolders | undefined
       if (platform === 'darwin') {
         userTemp ??= darwinUserFolder('DARWIN_USER_TEMP_DIR')
         perUserTemp = await userTemp
-        if (perUserTemp !== undefined) {
-          const saves = path.join(perUserTemp, 'TemporaryItems')
-          paths.unlisted = [perUserTemp, saves]
-          const [first = ''] = path.relative(perUserTemp, paths.tedHome).split(path.sep)
-          if (xcode) {
-            paths.saves = []
-            if (!inside(saves, paths.tedHome) && !inside(paths.tedHome, saves))
-              paths.saves.push(saves)
-            for (const dir of [...paths.writable, paths.tmp, paths.cache]) {
-              const found = await (options.volumeSaves ?? volumeSaveFolder)(dir, perUserTemp)
-              if (
-                found === undefined ||
-                paths.saves.includes(found) ||
-                [paths.tedHome, ...paths.externalStorage].some((root) => overlaps(root, found))
-              )
-                continue
-              paths.saves.push(found)
-              paths.unlisted.push(found)
-            }
-            if (!inside(paths.tedHome, perUserTemp) && !xcodeTempNames.test(first))
-              paths.userTemp = perUserTemp
-          }
-        }
+        if (perUserTemp !== undefined)
+          paths.unlisted = [perUserTemp, path.join(perUserTemp, 'TemporaryItems')]
         if (xcode || simulator)
           paths.simulatorRuntimes = options.simulatorRuntimes ?? simulatorRuntimeMounts
-        const logs = xcode ? await manifestLogFolder(env) : undefined
-        if (logs !== undefined && !inside(paths.tedHome, logs) && !inside(logs, paths.tedHome))
-          paths.manifestLogs = logs
         if (xcode) {
-          userCache ??= darwinUserFolder('DARWIN_USER_CACHE_DIR')
-          const modules = await moduleCacheFolder(await userCache)
-          if (
-            modules !== undefined &&
-            !inside(paths.tedHome, modules) &&
-            !inside(modules, paths.tedHome)
-          )
-            paths.moduleCache = modules
+          xcodeFound = await xcodeFolders({
+            env,
+            perUserTemp,
+            userCache: () => (userCache ??= darwinUserFolder('DARWIN_USER_CACHE_DIR')),
+            tedHome: paths.tedHome,
+            externalStorage: paths.externalStorage,
+            own: [...paths.writable, paths.tmp, paths.cache],
+            ...(options.volumeSaves !== undefined && { volumeSaves: options.volumeSaves }),
+          })
+          paths.unlisted?.push(...xcodeFound.unlisted)
         }
       }
       const sockets = await listedPaths(
@@ -310,7 +282,7 @@ export function createSandbox(options: {
       if (platform === 'darwin') {
         const umask = process.umask()
         const pipeMode =
-          paths.userTemp !== undefined && (umask & 0o001) === 0
+          xcodeFound?.userTemp !== undefined && (umask & 0o001) === 0
             ? 0o777 & ~(umask | 0o001)
             : undefined
         return {
@@ -331,7 +303,9 @@ export function createSandbox(options: {
                 ...(simulator ? macSimulatorServices : []),
               ],
               await personalFolders(env),
-              pipeMode,
+              xcodeFound === undefined
+                ? []
+                : xcodeRules(xcodeFound, [...paths.writable, paths.tmp, paths.cache], pipeMode),
               networkOf(scope),
               android,
             ),
@@ -445,92 +419,11 @@ interface SandboxPaths {
   factoryCache?: string
   externalStorage: string[]
   sharedTmp?: string
-  saves?: string[]
-  userTemp?: string
   unlisted?: string[]
-  manifestLogs?: string
-  moduleCache?: string
   simulatorRuntimes?: string
 }
 
 const simulatorRuntimeMounts = '/private/var/run/com.apple.security.cryptexd/mnt'
-
-const xcodeSavers =
-  'xcodebuild|SWBBuildService|XCBBuildService|actool|ibtool|ibtoold|swift-build|swift-run|swift-test'
-const xcodeTempNames =
-  /^(TemporaryDirectory\.[A-Za-z0-9]{6}|ResultBundle_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{4}\.xcresult|swbuild\.tmp\.[A-Za-z0-9]{8}|(actool-sprite-atlas-scratch-)?[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}|ibtoold-[0-9]+)$/i
-const ownTemp = 'file-read-data file-read-xattr file-write*'
-const chars = (set: string, count: number) => `[${set}]`.repeat(count)
-const uuid = [8, 4, 4, 4, 12].map((count) => chars('0-9A-F', count)).join('-')
-const resultBundle = `ResultBundle_${[
-  [4, 2, 2],
-  [2, 2, 4],
-]
-  .map((part) => part.map((count) => chars('0-9', count)).join('-'))
-  .join('_')}\\.xcresult`
-
-// The user's own ibtoold pipes are named in its arguments, which a sandboxed command can read. Sandboxed commands
-// run with others-execute masked, so only items with exactly the mode that umask gives are writable.
-function ownPipes(pattern: string, mode: number): string[] {
-  const types = '(require-any (vnode-type DIRECTORY) (vnode-type FIFO))'
-  const bits = [0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001]
-  const exact = [
-    `(file-mode #o${mode.toString(8).padStart(4, '0')})`,
-    ...bits.flatMap((bit) =>
-      (mode & bit) === 0 ? [`(require-not (file-mode #o${bit.toString(8).padStart(4, '0')}))`] : [],
-    ),
-  ].join(' ')
-  return [
-    `(allow file-read-data file-read-xattr (require-all (regex #"${pattern}") ${types}))`,
-    `(allow file-write-create (require-all (regex #"${pattern}") ${types}))`,
-    `(allow file-write* (require-all (regex #"${pattern}") ${types} ${exact}))`,
-    `(deny file-link (regex #"${pattern}"))`,
-  ]
-}
-
-function actoolTempRules(userTemp: string, pipeMode: number | undefined): string[] {
-  const at = (pattern: string) => `^${escapeRegex(userTemp)}/${pattern}`
-  const noLinks = (pattern: string, types: string[]) => [
-    `(allow ${ownTemp} (require-all (regex #"${pattern}") (require-any ${types.map((type) => `(vnode-type ${type})`).join(' ')})))`,
-    `(deny file-link (regex #"${pattern}"))`,
-  ]
-  return [
-    ...noLinks(at(`actool-sprite-atlas-scratch-${uuid}(/|$)`), ['DIRECTORY', 'REGULAR-FILE']),
-    ...noLinks(at(`${uuid}$`), ['DIRECTORY']),
-    ...noLinks(at(`${uuid}/assets\\.uicatalog(-journal)?$`), ['REGULAR-FILE']),
-    ...noLinks(at(`${uuid}/[^/]+\\.icon\\.xcassets(/|$)`), ['DIRECTORY', 'REGULAR-FILE']),
-    ...(pipeMode !== undefined
-      ? ownPipes(at(`ibtoold-[0-9]+(/IB(/${uuid}\\.(HostToRemote|RemoteToHost))?)?$`), pipeMode)
-      : []),
-    `(deny file-read-data (regex #"${at('ibtoold-[0-9]+(/IB)?/?$')}"))`,
-    ...noLinks(at(`${uuid}\\.storyboard$`), ['REGULAR-FILE']),
-    ...noLinks(at(`Untitled-${chars('A-Za-z0-9', 8)}\\.uicatalog(-journal)?$`), ['REGULAR-FILE']),
-    ...noLinks(
-      at(
-        `(${uuid}/)?\\.?[^/]+_${uuid}-[0-9]+-${chars('0-9A-F', 16)}\\.png(-${chars('A-Za-z0-9', 6)})?$`,
-      ),
-      ['REGULAR-FILE'],
-    ),
-  ]
-}
-
-function packageLockRules(userTemp: string, folders: string[]): string[] {
-  const at = (name: string) => `^${escapeRegex(userTemp)}/${name}_[^/]+\\.lock$`
-  return [
-    ...folders.flatMap((dir) =>
-      /["\n\r]/.test(dir)
-        ? []
-        : [
-            `(allow ${ownTemp} (require-all (regex #"${at(escapeRegex(dir.replaceAll('/', '_')))}") (vnode-type REGULAR-FILE)))`,
-          ],
-    ),
-    `(deny file-link (regex #"${at('_[^/]*')}"))`,
-  ]
-}
-
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
 
 function darwinUserFolder(
   name: 'DARWIN_USER_TEMP_DIR' | 'DARWIN_USER_CACHE_DIR',
@@ -542,48 +435,6 @@ function darwinUserFolder(
       real(dir).then((found) => resolve(/["\n\r]/.test(found) ? undefined : found))
     })
   })
-}
-
-// Foundation saves a file on a volume other than the per-user temp folder's through that volume's own
-// .TemporaryItems/folders.<uid>/TemporaryItems, so Xcode's saves into a cache on another drive land there.
-async function volumeSaveFolder(dir: string, userTemp: string): Promise<string | undefined> {
-  try {
-    const device = (await stat(dir)).dev
-    if ((await stat(userTemp)).dev === device) return undefined
-    let mount = dir
-    for (let parent = path.dirname(mount); parent !== mount; parent = path.dirname(mount)) {
-      if ((await stat(parent)).dev !== device) break
-      mount = parent
-    }
-    const uid = process.getuid?.()
-    if (uid === undefined) return undefined
-    const top = await lstat(path.join(mount, '.TemporaryItems'))
-    if (
-      !top.isDirectory() ||
-      top.isSymbolicLink() ||
-      (top.uid !== uid && top.uid !== 0) ||
-      ((top.mode & 0o022) !== 0 && (top.mode & 0o1000) === 0)
-    )
-      return undefined
-    let current = path.join(mount, '.TemporaryItems')
-    for (const part of [`folders.${uid}`, 'TemporaryItems']) {
-      current = path.join(current, part)
-      await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'EEXIST') throw error
-      })
-      const entry = await lstat(current)
-      if (
-        !entry.isDirectory() ||
-        entry.isSymbolicLink() ||
-        entry.uid !== uid ||
-        (entry.mode & 0o022) !== 0
-      )
-        return undefined
-    }
-    return /["\n\r]/.test(current) ? undefined : current
-  } catch {
-    return undefined
-  }
 }
 
 async function cacheFolder(home: string, given: string, dir: string, locations?: StorageLocations) {
@@ -642,37 +493,6 @@ async function sandboxPaths(
     tedHome: home,
     ...(sharedTmp !== undefined && !inside(sharedTmp, daemonTmp) && { sharedTmp }),
   }
-}
-
-async function manifestLogFolder(env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  const home = await real(env.HOME?.startsWith('/') ? env.HOME : homedir())
-  const dir = path.join(
-    home,
-    'Library',
-    'Caches',
-    'org.swift.swiftpm',
-    'manifests',
-    'ManifestLoading',
-  )
-  const made = await mkdir(dir, { recursive: true }).then(
-    () => true,
-    () => false,
-  )
-  if (!made || /["\n\r]/.test(dir)) return undefined
-  const found = await realpath(dir).catch(() => undefined)
-  return found === dir ? dir : undefined
-}
-
-async function moduleCacheFolder(userCache: string | undefined): Promise<string | undefined> {
-  if (userCache === undefined) return undefined
-  const dir = path.join(userCache, 'clang', 'ModuleCache')
-  const made = await mkdir(dir, { recursive: true }).then(
-    () => true,
-    () => false,
-  )
-  if (!made) return undefined
-  const found = await realpath(dir).catch(() => undefined)
-  return found === dir ? dir : undefined
 }
 
 async function personalFolders(env: NodeJS.ProcessEnv): Promise<string[]> {
@@ -881,7 +701,7 @@ function seatbeltArgs(
   unread: readonly string[],
   services: readonly MacService[],
   personal: readonly string[],
-  pipeMode: number | undefined,
+  xcode: readonly string[],
   network: NetworkLevel,
   adb: boolean,
 ): string[] {
@@ -924,39 +744,7 @@ function seatbeltArgs(
     `(deny file-write* file-read-data file-read-xattr ${param('P', personal)})`,
     `(allow file-read-data file-read-xattr ${param('R', [...paths.readable, ...own])})`,
     `(allow file-write* ${param('W', own)})`,
-    ...(paths.saves ?? []).map(
-      (saves) => `(allow ${ownTemp} (regex #"^${escapeRegex(saves)}/NSIRD_(${xcodeSavers})_"))`,
-    ),
-    ...(paths.userTemp === undefined
-      ? []
-      : [
-          // SwiftPM (TemporaryDirectory.XXXXXX) and Swift Build (swbuild.tmp.XXXXXXXX) mkdtemp in the per-user temp folder, ignoring TMPDIR.
-          // Seatbelt regexes have no {n} repeat, so the random characters are written out.
-          `(allow ${ownTemp} (regex #"^${escapeRegex(paths.userTemp)}/TemporaryDirectory\\.${'[A-Za-z0-9]'.repeat(6)}(/|$)"))`,
-          `(allow ${ownTemp} (regex #"^${escapeRegex(paths.userTemp)}/swbuild\\.tmp\\.${'[A-Za-z0-9]'.repeat(8)}(/|$)"))`,
-          // actool’s and ibtool’s helpers write these in the per-user temp folder, ignoring TMPDIR. ibtoold-<pid> names are guessable and stay behind, so links are refused.
-          ...actoolTempRules(paths.userTemp, pipeMode),
-          // xcodebuild writes its result bundle here, ignoring TMPDIR.
-          `(allow ${ownTemp} (require-all (regex #"^${escapeRegex(paths.userTemp)}/${resultBundle}(/|$)") (require-any (vnode-type DIRECTORY) (vnode-type REGULAR-FILE))))`,
-          `(deny file-link (regex #"^${escapeRegex(paths.userTemp)}/${resultBundle}(/|$)"))`,
-          // SwiftPM locks a package folder with a file named after its path, with / as _, in the per-user temp folder.
-          ...packageLockRules(paths.userTemp, [...paths.writable, paths.tmp, paths.cache]),
-        ]),
-    ...(paths.manifestLogs === undefined
-      ? []
-      : [
-          // Xcode’s package resolution writes <package>.dia here whatever its cache options say. Plain files only, so no link can send the user’s own builds elsewhere.
-          `(allow ${ownTemp} (require-all (regex #"^${escapeRegex(paths.manifestLogs)}/[^/]+\\.dia$") (vnode-type REGULAR-FILE)))`,
-          `(deny file-link (regex #"^${escapeRegex(paths.manifestLogs)}/"))`,
-        ]),
-    ...(paths.moduleCache === undefined
-      ? []
-      : [
-          // Xcode’s package resolution compiles Package.swift with this Clang module cache, ignoring CLANG_MODULE_CACHE_PATH.
-          // Folders and plain files only, and no links, so nothing here leads the user’s own builds elsewhere.
-          `(allow ${ownTemp} (require-all (regex #"^${escapeRegex(paths.moduleCache)}(/|$)") (require-any (vnode-type DIRECTORY) (vnode-type REGULAR-FILE))))`,
-          `(deny file-link (regex #"^${escapeRegex(paths.moduleCache)}/"))`,
-        ]),
+    ...xcode,
     ...(paths.simulatorRuntimes === undefined
       ? []
       : [
@@ -1331,24 +1119,6 @@ async function plainFolderStats(
   }
   if (found === undefined) throw new SandboxUnavailable(`${dir} isn’t inside Ted’s folder`)
   return found
-}
-
-async function real(file: string): Promise<string> {
-  return realpath(file).catch(() => path.resolve(file))
-}
-
-// Seatbelt matches these paths without regard to case.
-function overlaps(a: string, b: string): boolean {
-  const within = (folder: string, file: string) => {
-    const relative = path.relative(folder.toLowerCase(), file.toLowerCase())
-    return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..'
-  }
-  return within(a, b) || within(b, a)
-}
-
-function inside(folder: string, file: string): boolean {
-  const relative = path.relative(folder, file)
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
 }
 
 async function onPath(name: string, searchPath: string | undefined): Promise<string | undefined> {

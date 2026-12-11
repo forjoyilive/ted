@@ -308,15 +308,24 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
         if (current.done) return current
       }
     })
-    if (result.message !== undefined) write(`${printable(result.message).trimEnd()}\n`)
+    const name = printable(result.name)
+    const message = result.message === undefined ? '' : printable(result.message).trimEnd()
+    if (message !== '') write(`${message}\n`)
     if (result.state === 'failed') {
-      console.error(`ted: sub-agent “${printable(result.name)}” failed`)
+      console.error(`ted: sub-agent “${name}” failed`)
       if (result.error !== undefined) console.error(printable(result.error))
       exitCode = 1
     } else if (result.state === 'stopped') {
       console.error(
-        `ted: sub-agent “${printable(result.name)}” was stopped${result.error ? `: ${printable(result.error)}` : ''}`,
+        `ted: sub-agent “${name}” was stopped${result.error ? `: ${printable(result.error)}` : ''}`,
       )
+      if (message === '') console.error('It gave no final message.')
+      exitCode = 1
+    } else if (result.error !== undefined) {
+      console.error(`ted: sub-agent “${name}” failed: ${printable(result.error)}`)
+      exitCode = 1
+    } else if (message === '') {
+      console.error(`ted: sub-agent “${name}” ended its turn without a final message`)
       exitCode = 1
     }
   }
