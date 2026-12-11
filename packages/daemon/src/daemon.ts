@@ -26,6 +26,7 @@ import { builtInAgents } from './chats/agents.ts'
 import { createChatCommands } from './chats/commands.ts'
 import { createCheckTries } from './check-tries.ts'
 import type { Clock } from './clock.ts'
+import { createOwnerFiles } from './code-copy.ts'
 import { createEnvironment, loginShell } from './command-env.ts'
 import { type CommandLineOptions, createCommandLine } from './command-line.ts'
 import { type Coordinators, createCoordinators } from './coordinators/coordinators.ts'
@@ -527,6 +528,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       })
       const checkTries = createCheckTries({
         store,
+        files: createOwnerFiles(paths.home, locations),
         checkSlots,
         banners,
         workflows,
