@@ -15,7 +15,7 @@ import {
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { cachePlaces, homeSeedsRoot } from '../cache-layout.ts'
-import { type CopiedRepo, makeCopy, removeCopy } from '../code-copy.ts'
+import { type CopiedRepo, createOwnerFiles, makeCopy } from '../code-copy.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import { clonePath } from '../factories.ts'
 import * as git from '../git.ts'
@@ -84,6 +84,7 @@ export function createCacheSeeds(options: {
   const { store } = options
   const platform = options.platform ?? process.platform
   const localRoots = homeSeedsRoot(options.home)
+  const ownerFiles = createOwnerFiles(options.home, options.locations)
   const configured = options.locations?.configured('sandbox-caches')
   const {
     base: rootsHome,
@@ -311,7 +312,9 @@ export function createCacheSeeds(options: {
       failed.delete(factory.id)
     } finally {
       release()
-      await removeCopy(made, stagingFolder, fillName).catch(() => undefined)
+      await ownerFiles
+        .remove({ kind: 'copy', root: stagingFolder, name: fillName }, made)
+        .catch(() => undefined)
     }
   }
 

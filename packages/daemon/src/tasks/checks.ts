@@ -15,6 +15,7 @@ import { type CheckSettings, isInstructionCheck } from '../workflow/check.ts'
 import { checkCpusEnv } from './check-slots.ts'
 import { type CommandLaunch, runTaskCommand } from './command.ts'
 import { checkSettings } from './settings-check.ts'
+import type { AgentTrouble } from './sub-agents.ts'
 import { durationMs } from './worktree.ts'
 import { readChanges, type WorktreeReads } from './worktree-reads.ts'
 
@@ -40,13 +41,19 @@ export interface CheckRunnerResult {
   outcome: 'passed' | 'failed' | 'interrupted' | 'memory' | 'no-report'
   failed?: { position: number; check: PlannedCheck; state: CheckState; exitCode?: number }
   killed?: { position: number; check: PlannedCheck; lowestMemory: number; durationMs: number }
-  missing?: { position: number; check: PlannedCheck; reason: string; durationMs: number }
+  missing?: {
+    position: number
+    check: PlannedCheck
+    reason: string
+    durationMs: number
+    trouble?: AgentTrouble
+  }
   notFound: string[]
 }
 
 export type InstructionStep =
   | { kind: 'finished'; state: 'passed' | 'failed'; durationMs: number }
-  | { kind: 'missing'; reason: string; durationMs: number }
+  | { kind: 'missing'; reason: string; durationMs: number; trouble?: AgentTrouble }
   | { kind: 'interrupted' }
 
 export const notRerunNote = 'not rerun: the Task’s changes are the same as when it passed'
@@ -208,7 +215,13 @@ export async function runChecks(input: {
       if (step.kind === 'missing') {
         return {
           outcome: 'no-report',
-          missing: { position, check, reason: step.reason, durationMs: step.durationMs },
+          missing: {
+            position,
+            check,
+            reason: step.reason,
+            durationMs: step.durationMs,
+            ...(step.trouble !== undefined && { trouble: step.trouble }),
+          },
           notFound,
         }
       }

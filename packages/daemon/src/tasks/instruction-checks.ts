@@ -2,7 +2,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
+  type AgentKind,
   type Attachment,
+  agentDisplayNames,
+  agentKinds,
   type Comment,
   checkFailedChoice,
   checkRetryChoice,
@@ -20,7 +23,7 @@ import {
 } from './check-questions.ts'
 import type { CheckRunnerResult } from './checks.ts'
 import { oneLine, reviewCommand } from './review-rounds.ts'
-import type { ReviewerChoice, SubAgents } from './sub-agents.ts'
+import type { AgentTrouble, ReviewerChoice, SubAgents } from './sub-agents.ts'
 import { durationMs } from './worktree.ts'
 
 export interface InstructionRepo {
@@ -33,7 +36,14 @@ export type InstructionCheck = PlannedCheck & { instruction: string }
 
 export type InstructionOutcome =
   | { kind: 'finished'; state: 'passed' | 'failed'; durationMs: number; changed: boolean }
-  | { kind: 'missing'; reason: string; durationMs: number; changed: boolean; retryable: boolean }
+  | {
+      kind: 'missing'
+      reason: string
+      durationMs: number
+      changed: boolean
+      retryable: boolean
+      trouble?: AgentTrouble
+    }
   | { kind: 'interrupted' }
 
 interface RepoState {
@@ -176,6 +186,31 @@ export interface InstructionCheckDeps extends CheckQuestionDeps {
   repos(task: StoredTask): Promise<InstructionRepo[]>
   checkLog(task: Task, checkRunId: string, position: number): string
   saveAttachment?: (file: string, name: string, mediaType: string) => Promise<Attachment>
+  providerPaused(agent: AgentKind, recheck: boolean): Promise<string | undefined>
+  providerReady(agent: AgentKind, signal: AbortSignal): Promise<boolean>
+}
+
+export function providerWaitChoice(agent: AgentKind): string {
+  return `Wait for ${agentDisplayNames[agent]}`
+}
+
+function waitsFor(question: Comment): AgentKind | undefined {
+  return agentKinds.find((agent) => question.choices?.includes(providerWaitChoice(agent)))
+}
+
+export function providerWaitAnswered(
+  comments: readonly Comment[],
+  since: string,
+): string | undefined {
+  return comments.findLast((comment) => {
+    const agent = comment.purpose?.kind === 'check-report' ? waitsFor(comment) : undefined
+    return (
+      agent !== undefined &&
+      comment.createdAt >= since &&
+      comment.answer?.kind === 'answered' &&
+      comment.answer.choice === providerWaitChoice(agent)
+    )
+  })?.id
 }
 
 export function createInstructionChecks(deps: InstructionCheckDeps) {
@@ -268,6 +303,19 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       fix: mayFix,
     })
     const choice = await deps.choose(task, check)
+    const paused = await deps.providerPaused(choice.lead.agent, false)
+    if (paused !== undefined) {
+      const trouble: AgentTrouble = { agent: choice.lead.agent, cause: 'paused', reason: paused }
+      await writeReport(log, `Ted didn’t start an agent for this check: ${paused}`)
+      return {
+        kind: 'missing',
+        reason: `Ted couldn’t run its agent: ${paused}`,
+        durationMs: elapsed(),
+        changed: false,
+        retryable: false,
+        trouble,
+      }
+    }
     const held = subAgents.checkHold(task, choice)
     if (held !== undefined) {
       await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
@@ -363,6 +411,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         reason: missing,
         durationMs: elapsed(),
         changed,
+        ...(trouble !== undefined && { trouble }),
         retryable:
           trouble === undefined &&
           !waited.timedOut &&
@@ -437,6 +486,11 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
     const wait = waitFor(taskId)
     try {
       const task = deps.find(taskId)
+      const earlier = asked === undefined ? undefined : store.getComment(asked)
+      const agent = (earlier && waitsFor(earlier)) ?? missing.trouble?.agent
+      if (agent !== undefined && (earlier !== undefined || missing.trouble !== undefined)) {
+        return await askProvider(task, missing, agent, earlier, asked, wait.signal)
+      }
       const fixing =
         missing.check.fix === true && store.getCheckRun(checkRunId)?.trigger === 'validate'
       const question = asked === undefined ? undefined : store.getComment(asked)
@@ -446,6 +500,79 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       return await questions.post(() => store.postComment(input), wait.signal)
     } finally {
       wait.done()
+    }
+  }
+
+  async function askProvider(
+    task: StoredTask,
+    missing: MissingReport,
+    agent: AgentKind,
+    earlier: Comment | undefined,
+    asked: string | undefined,
+    signal: AbortSignal,
+  ): Promise<CheckAnswer> {
+    const waitChoice = providerWaitChoice(agent)
+    const ready = async () => ((await deps.providerReady(agent, signal)) ? 'retry' : 'interrupted')
+    if (asked !== undefined && !earlier) return 'interrupted'
+    if (earlier?.answer) {
+      return earlier.answer.kind === 'answered' && earlier.answer.choice === waitChoice
+        ? await ready()
+        : 'interrupted'
+    }
+    const paused = await deps.providerPaused(agent, true)
+    if (paused === undefined && missing.trouble?.cause === 'paused') return 'retry'
+    const question =
+      earlier ?? store.postComment(providerQuestion(task, missing, agent, paused !== undefined))
+    const race = new AbortController()
+    const both = AbortSignal.any([signal, race.signal])
+    const answered = questions.chosen(question, both)
+    if (!earlier) {
+      try {
+        await store.persisted()
+      } catch (error) {
+        race.abort()
+        await answered
+        throw error
+      }
+    }
+    const first = await Promise.race([
+      answered.then((choice) => ({ choice })),
+      ...(waitsFor(question) === undefined
+        ? []
+        : [deps.providerReady(agent, both).then((ok) => (ok ? ('ready' as const) : undefined))]),
+    ])
+    race.abort()
+    if (first === undefined) return 'interrupted'
+    if (first === 'ready') {
+      await answered
+      return 'retry'
+    }
+    if (first.choice === waitChoice) return await ready()
+    return first.choice === undefined ? 'interrupted' : 'retry'
+  }
+
+  function providerQuestion(
+    task: StoredTask,
+    missing: MissingReport,
+    agent: AgentKind,
+    paused: boolean,
+  ): NewComment {
+    const name = agentDisplayNames[agent]
+    const reason = missing.trouble?.reason ?? missing.reason
+    const why = missing.trouble?.cause === 'provider' ? `${name} failed: ${reason}` : reason
+    return {
+      taskId: task.id,
+      kind: 'question',
+      author: { kind: 'ted' },
+      title: `An instruction check couldn’t run: ${missing.check.name}`,
+      body: [
+        `The instruction check “${missing.check.name}” couldn’t run: ${why}. This says nothing about the Task’s code, so Ted didn’t count it as a failed check, and the Task waits in ${stageTitle(task.stage)}.`,
+        paused
+          ? `Ted runs it again on its own when ${name} is ready. **${checkRetryChoice}** starts a new agent now. **${providerWaitChoice(agent)}** keeps waiting.`
+          : `**${checkRetryChoice}** starts a new agent for this check.`,
+      ].join('\n\n'),
+      choices: paused ? [checkRetryChoice, providerWaitChoice(agent)] : [checkRetryChoice],
+      purpose: { kind: 'check-report' },
     }
   }
 
