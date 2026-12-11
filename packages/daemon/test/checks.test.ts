@@ -33,6 +33,7 @@ import {
   stopDaemonWithin,
   stubClaudePath,
   stubCodexPath,
+  stubPiPath,
   waitUntil,
 } from './helpers.ts'
 import { skipInsideTedSandbox } from './support/ted-sandbox.ts'
@@ -817,7 +818,7 @@ describe('Instruction Checks at Validate', () => {
         '        agent: pi',
       ].join('\n'),
     )
-    const client = await startTed(ted)
+    const client = await startTed(ted, { piBin: stubPiPath })
     const task = await startTask(client, committingLead())
     const asked = await tripWait(
       ted,
