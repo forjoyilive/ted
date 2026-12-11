@@ -202,7 +202,8 @@ const anyBase: Record<Base, string> = {
 const anyPlace = new RegExp(
   [
     ...places.map((place) => `${anyBase[place.base]}${place.path}`),
-    `${anyBase.temp}${packageLock('_[^/]*')}`,
+    // Not packageLock: its two adjacent open runs take quadratic time on a long output line.
+    `${anyBase.temp}/_[^/]*\\.lock`,
   ].join('|'),
   'i',
 )

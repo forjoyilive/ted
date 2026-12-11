@@ -146,6 +146,21 @@ describe('the ios-xcode places', () => {
     }
   })
 
+  test('a long output line is matched in linear time', () => {
+    const long = (name: string) => `${userTemp}/${name}: Operation not permitted`
+    for (const [line, named] of [
+      [long('_'.repeat(200_000)), false],
+      [long(`${'_'.repeat(200_000)}.lock`), true],
+      [long(`${id}/${'_'.repeat(200_000)}`), true],
+      [long(`.${'_'.repeat(200_000)}.png`), false],
+      [`${folders.manifestLogs}/${'_'.repeat(200_000)}: Operation not permitted`, false],
+    ] as const) {
+      const start = performance.now()
+      expect(namesXcodePlace(line)).toBe(named)
+      expect(performance.now() - start).toBeLessThan(1000)
+    }
+  })
+
   test('a lock file is allowed only for the command’s own folders, and links are refused', () => {
     expect(allowedBy(rules, `${userTemp}/_Users_other_sp_workspace-state.json.lock`)).toBe(false)
     expect(rules).toContain(
