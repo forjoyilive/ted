@@ -356,8 +356,10 @@ describe('Agent health', () => {
     }
 
     await auth('second')
-    await client.ok('POST', '/agents/health/check')
-    const first = await waitUntil(() => tested([]), 'Ted to resume one Run as a test')
+    const first = await waitUntil(async () => {
+      await client.ok('POST', '/agents/health/check')
+      return tested([])
+    }, 'Ted to resume one Run as a test')
     expect((await healthOf(client, 'codex'))?.state).toBe('signed-out')
 
     await stopTaskOf(first)
