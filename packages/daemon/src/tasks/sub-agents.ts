@@ -120,6 +120,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   const ended = new Set<string>()
   const cancelled = new Set<string>()
   const signingOut = new Set<string>()
+  const exitedSignedOut = new Set<string>()
   const waitedOn = new Map<string, number>()
   let allocating: Promise<unknown> = Promise.resolve()
   let closed = false
@@ -376,6 +377,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         }
       }
       if (run.state === 'working' || run.state === 'waiting') return undefined
+      if (run.state !== 'finished' && signingOut.has(run.id)) return undefined
       if (run.state === 'finished' && !endedBefore && !ended.has(run.id)) return undefined
       if (run.state === 'idle' && !turnEndedSinceSend(run)) return undefined
       const message = finalMessage(run)
@@ -421,8 +423,10 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   }
 
   const unsubscribe = store.subscribe((event) => {
-    if (event.type === 'run-output') wake(event.runId)
-    if (event.type === 'run-updated' && event.run.state !== 'finished') wake(event.run.id)
+    // RunManager reports a batch's sign-in error after the state it saved, in the same tick.
+    if (event.type === 'run-output') queueMicrotask(() => wake(event.runId))
+    if (event.type === 'run-updated' && event.run.state !== 'finished')
+      queueMicrotask(() => wake(event.run.id))
     if (event.type === 'run-updated' && event.run.state === 'finished') {
       const parentId = event.run.id
       setImmediate(() => {
@@ -449,8 +453,12 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       }
     },
     authFailed(run) {
-      if (run.parentRunId === undefined || run.state === 'finished' || closed) return
-      if (forCheck(run.id) || signingOut.has(run.id)) return
+      if (run.parentRunId === undefined || closed || forCheck(run.id)) return
+      if (run.state === 'finished') {
+        exitedSignedOut.add(run.id)
+        return
+      }
+      if (signingOut.has(run.id)) return
       signingOut.add(run.id)
       store.failRun(run.id, signInFailure(run))
       deps.inBackground('end a sub-agent that can’t sign in', () => runs.stop(run.id))
@@ -460,14 +468,6 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   function signInFailure(run: Run): string {
     const name = agentDisplayNames[run.agent]
     return `${name} needs signing in again. Sign in to ${name} under Settings → Providers, then start the sub-agent again.`
-  }
-
-  function signedOut(run: Run): boolean {
-    const agent = agents.get(run.agent)
-    return runs.output
-      .entries(run.id)
-      .slice(-troubleLines)
-      .some((entry) => agent.authErrorFrom(entry.line))
   }
 
   function tellLead(run: Run, what: string): void {
@@ -487,6 +487,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     { stopped, lastLines }: { stopped: boolean; lastLines: string[] },
   ) {
     if (run.parentRunId === undefined || closed) return
+    const exitedOut = exitedSignedOut.delete(run.id)
     if (signingOut.delete(run.id)) {
       const name = agentDisplayNames[run.agent]
       tellLead(
@@ -496,7 +497,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       return
     }
     if (stopped) return
-    if (!forCheck(run.id) && signedOut(run)) {
+    if (exitedOut) {
       store.failRun(run.id, signInFailure(run))
       const name = agentDisplayNames[run.agent]
       tellLead(run, `${name} needs signing in again. Start it again once ${name} is signed in.`)

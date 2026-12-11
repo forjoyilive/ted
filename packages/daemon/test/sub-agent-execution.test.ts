@@ -252,23 +252,31 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
     })
   const waited = child('Waited on')
   const other = child('Not waited on')
+  const turnEnded = child('Turn ended')
   const exited = child('Exited')
-  const authError = JSON.stringify({
-    method: 'error',
-    params: {
-      error: { message: 'unauthorized', codexErrorInfo: 'unauthorized' },
-      willRetry: false,
-    },
-  })
+  const turnLines = [
+    JSON.stringify({ method: 'turn/started', params: { turn: { id: 't1' } } }),
+    JSON.stringify({
+      method: 'turn/completed',
+      params: {
+        turn: {
+          id: 't1',
+          status: 'failed',
+          error: { message: 'unauthorized', codexErrorInfo: 'unauthorized' },
+        },
+      },
+    }),
+  ].map((line, offset) => ({ offset, line }))
   let observer: Parameters<SubAgentDeps['runs']['observe']>[0] | undefined
   const sent: { runId: string; text: string }[] = []
   const background: Promise<void>[] = []
-  const finish = (runId: string, stopped: boolean) => {
+  const end = (runId: string, stopped: boolean) =>
     store.recordRunOutput(runId, {
-      toOffset: 1,
+      toOffset: 2,
       state: 'finished',
       ending: { how: stopped ? 'stopped' : 'exited', errorLines: [], at: new Date().toISOString() },
     })
+  const tellFinished = (runId: string, stopped: boolean) => {
     const run = store.getRun(runId)
     if (!run) throw new Error('missing Run')
     observer?.finished?.(run, { stopped, lastLines: [] })
@@ -279,7 +287,10 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
       start: async () => {
         throw new Error('no Run should start')
       },
-      stop: async (runId) => finish(runId, true),
+      stop: async (runId) => {
+        end(runId, true)
+        tellFinished(runId, true)
+      },
       send: async (runId, text) => {
         sent.push({ runId, text })
       },
@@ -287,7 +298,7 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
         observer = found
         return () => {}
       },
-      output: { entries: () => [{ offset: 0, line: authError }] },
+      output: { entries: () => turnLines },
     },
     agents: createAgents({}),
     find(ref) {
@@ -344,8 +355,19 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
   })
   expect(sent).toHaveLength(1)
 
-  finish(exited.id, false)
+  const turnEndedWait = children.wait(turnEnded.id, caller, 60_000)
+  store.recordRunOutput(turnEnded.id, { toOffset: 2, state: 'idle' })
+  authFailed(turnEnded.id)
+  await settle()
+  expect(await turnEndedWait).toMatchObject({
+    state: 'failed',
+    error: expect.stringContaining('Codex needs signing in again') as string,
+  })
+  expect(sent).toHaveLength(1)
+
+  end(exited.id, false)
   authFailed(exited.id)
+  tellFinished(exited.id, false)
   await settle()
   expect(store.getRun(exited.id)?.failure).toContain('Codex needs signing in again')
   expect(sent.map((s) => s.text).at(-1)).toContain('“Exited”')
