@@ -122,6 +122,9 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   const awaitingTurn = new Map<string, number>()
   const ended = new Set<string>()
   const cancelled = new Set<string>()
+  const signingOut = new Set<string>()
+  const exitedSignedOut = new Set<string>()
+  const waitedOn = new Map<string, number>()
   let allocating: Promise<unknown> = Promise.resolve()
   let closed = false
 
@@ -256,8 +259,8 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         cause: 'sign-in',
         reason: `${name} isn’t signed in. Sign in to ${name} again under Settings → Providers`,
       }
-    const usage = lines.map((line) => agent.usageFrom(line)).findLast((u) => u !== undefined)
-    if (usage?.limited === true)
+    const usage = lines.map((line) => agent.usageFrom(line)).findLast((u) => u?.limited === true)
+    if (usage)
       return {
         agent: run.agent,
         cause: 'usage-limit',
@@ -273,14 +276,11 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     deps.inBackground(`stop sub-agent “${run.name ?? 'Sub-agent'}” after a Provider error`, () =>
       runs.stop(run.id),
     )
-    if (run.parentRunId === undefined || forCheck(run.id)) return
-    const parent = store.getRun(run.parentRunId)
-    if (!parent || parent.state === 'finished' || waits.has(parent.id)) return
-    deps.inBackground('tell the Task Lead a sub-agent hit a Provider error', () =>
-      runs.send(
-        parent.id,
-        `Your sub-agent “${run.name ?? 'Sub-agent'}” (Run ${shortReference(run.id)}) couldn’t do its turn: ${found.reason}. Ted stopped it. Don’t start it again with ${agentDisplayNames[run.agent]} until that’s fixed; ask the user if you need it.`,
-      ),
+    if (forCheck(run.id)) return
+    const name = agentDisplayNames[run.agent]
+    tellLead(
+      run,
+      `${found.reason}. Ted ended it; don’t start it again with ${name} until that’s fixed, and ask the user if you need it.`,
     )
   }
 
@@ -480,6 +480,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         }
       }
       if (run.state === 'working' || run.state === 'waiting') return undefined
+      if (run.state !== 'finished' && signingOut.has(run.id)) return undefined
       if (run.state === 'finished' && !endedBefore && !ended.has(run.id)) return undefined
       if (run.state === 'idle' && !turnEndedSinceSend(run)) return undefined
       const message = finalMessage(run)
@@ -528,8 +529,10 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   }
 
   const unsubscribe = store.subscribe((event) => {
-    if (event.type === 'run-output') wake(event.runId)
-    if (event.type === 'run-updated' && event.run.state !== 'finished') wake(event.run.id)
+    // RunManager reports a batch's sign-in error after the state it saved, in the same tick.
+    if (event.type === 'run-output') queueMicrotask(() => wake(event.runId))
+    if (event.type === 'run-updated' && event.run.state !== 'finished')
+      queueMicrotask(() => wake(event.run.id))
     if (event.type === 'run-updated' && event.run.state === 'finished') {
       const parentId = event.run.id
       setImmediate(() => {
@@ -550,7 +553,8 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     turnEnded(run) {
       if (closed || run.parentRunId === undefined || run.failure !== undefined) return
       const found = trouble(run)
-      if (found) providerFailed(run, found)
+      if (!found || (found.cause === 'sign-in' && !forCheck(run.id))) return
+      providerFailed(run, found)
     },
     finished(run, ending) {
       try {
@@ -560,13 +564,57 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         wake(run.id)
       }
     },
+    authFailed(run) {
+      if (run.parentRunId === undefined || closed || forCheck(run.id)) return
+      if (run.state === 'finished') {
+        exitedSignedOut.add(run.id)
+        return
+      }
+      if (signingOut.has(run.id)) return
+      signingOut.add(run.id)
+      store.failRun(run.id, signInFailure(run))
+      deps.inBackground('end a sub-agent that can’t sign in', () => runs.stop(run.id))
+    },
   })
+
+  function signInFailure(run: Run): string {
+    const name = agentDisplayNames[run.agent]
+    return `${name} needs signing in again. Sign in to ${name} under Settings → Providers, then start the sub-agent again.`
+  }
+
+  function tellLead(run: Run, what: string): void {
+    if (run.parentRunId === undefined || waitedOn.has(run.id)) return
+    const parent = store.getRun(run.parentRunId)
+    if (!parent || parent.state === 'finished') return
+    deps.inBackground('tell the Task Lead a sub-agent failed', () =>
+      runs.send(
+        parent.id,
+        `Your sub-agent “${run.name ?? 'Sub-agent'}” (Run ${shortReference(run.id)}) failed: ${what}`,
+      ),
+    )
+  }
 
   function subAgentFinished(
     run: Run,
     { stopped, lastLines }: { stopped: boolean; lastLines: string[] },
   ) {
-    if (run.parentRunId === undefined || stopped || closed) return
+    if (run.parentRunId === undefined || closed) return
+    const exitedOut = exitedSignedOut.delete(run.id)
+    if (signingOut.delete(run.id)) {
+      const name = agentDisplayNames[run.agent]
+      tellLead(
+        run,
+        `${name} needs signing in again. Ted ended it; start it again once ${name} is signed in.`,
+      )
+      return
+    }
+    if (stopped) return
+    if (exitedOut) {
+      store.failRun(run.id, signInFailure(run))
+      const name = agentDisplayNames[run.agent]
+      tellLead(run, `${name} needs signing in again. Start it again once ${name} is signed in.`)
+      return
+    }
     if (run.failure !== undefined) return
     const error =
       trouble(run)?.reason ??
@@ -578,15 +626,10 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       return
     }
     store.failRun(run.id, error)
-    const parent = store.getRun(run.parentRunId)
-    if (parent && parent.state !== 'finished' && !waits.has(parent.id)) {
-      deps.inBackground('tell the Task Lead a sub-agent failed', () =>
-        runs.send(
-          parent.id,
-          `Your sub-agent “${run.name ?? 'Sub-agent'}” (Run ${shortReference(run.id)}) failed: its process ended before it finished. Decide what to do next; \`ted run wait ${shortReference(run.id)}\` shows its last message.`,
-        ),
-      )
-    }
+    tellLead(
+      run,
+      `its process ended before it finished. Decide what to do next; \`ted run wait ${shortReference(run.id)}\` shows its last message.`,
+    )
   }
 
   for (const request of store.subAgentRequests()) {
@@ -727,12 +770,19 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       const { run, request } = ownSubAgent(runId, caller)
       runId = run?.id ?? request?.id ?? runId
       const leadRunId = caller.kind === 'run' ? caller.runId : ''
+      const child = runId
       return waitFor(runId, timeoutMs, {
         start: () => {
+          waitedOn.set(child, (waitedOn.get(child) ?? 0) + 1)
           setWaiting(leadRunId, 1)
           deps.pump()
         },
-        end: () => setWaiting(leadRunId, -1),
+        end: () => {
+          const left = (waitedOn.get(child) ?? 0) - 1
+          if (left > 0) waitedOn.set(child, left)
+          else waitedOn.delete(child)
+          setWaiting(leadRunId, -1)
+        },
       })
     },
     async runEnv(run) {
