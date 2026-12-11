@@ -142,7 +142,7 @@ export function pausedReason(
     case 'not-installed':
       return `${name} isn’t installed`
     case 'signed-out':
-      return `${name} is signed out`
+      return `${name} isn’t signed in`
     case 'too-old':
       return `${name} needs an update`
     case 'wrong-credential':

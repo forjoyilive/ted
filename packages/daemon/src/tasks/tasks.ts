@@ -423,6 +423,7 @@ import {
   createInstructionChecks,
   firstReportLog,
   type InstructionCheck,
+  providerWaitAnswered,
 } from './instruction-checks.ts'
 import {
   type AutomationIntake,
@@ -4049,6 +4050,14 @@ export function createTasks(options: {
     stopping: stopping.signal,
   })
 
+  const providerWaiters = new Set<{ agent: AgentKind; resolve: (ready: boolean) => void }>()
+  health.onReady((agent) => {
+    for (const waiter of [...providerWaiters]) {
+      if (waiter.agent !== agent) continue
+      providerWaiters.delete(waiter)
+      waiter.resolve(true)
+    }
+  })
   const instructionChecks = createInstructionChecks({
     store,
     subAgents,
@@ -4059,6 +4068,25 @@ export function createTasks(options: {
     drafts,
     find,
     stopping: stopping.signal,
+    providerPaused: async (agent, recheck) => {
+      if (recheck) await health.check([agent]).catch(() => undefined)
+      return store.agentPauses()[agent]
+    },
+    providerReady: (agent, signal) =>
+      new Promise<boolean>((resolve) => {
+        if (signal.aborted) return resolve(false)
+        if (store.agentPauses()[agent] === undefined) return resolve(true)
+        const waiter = { agent, resolve }
+        providerWaiters.add(waiter)
+        signal.addEventListener(
+          'abort',
+          () => {
+            providerWaiters.delete(waiter)
+            resolve(false)
+          },
+          { once: true },
+        )
+      }),
     choose: (task, check) =>
       reviewerFor(task, {
         ...(check.agent !== undefined && { agent: check.agent }),
@@ -9542,8 +9570,9 @@ export function createTasks(options: {
     memoryKilled: checkKilledForMemory,
     runInstruction: instructionChecks.attempt,
     reportMissing: instructionChecks.ask,
-    reportAsked: (taskId) =>
-      openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id,
+    reportAsked: (taskId, since) =>
+      openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id ??
+      providerWaitAnswered(store.listComments(taskId), since),
     takeCheckSlot: async (taskId, checkRunId) => {
       const wait = new AbortController()
       checkWaits.set(taskId, wait)
@@ -12480,8 +12509,9 @@ export function createTasks(options: {
         throw error
       }
     },
-    listApps(ref, caller) {
-      return apps.list(appCaller(ref, caller).task.id)
+    async listApps(ref, caller) {
+      const { task } = appCaller(ref, caller)
+      return pairedPreviews.withStep(task.id, await apps.list(task.id))
     },
     startApp(ref, caller, { shutDown, reason, declaration, ...app }) {
       const { task, by, runId } = runnableApps(ref, caller)

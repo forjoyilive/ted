@@ -14,6 +14,7 @@ import {
   firstReportLog,
   type InstructionCheck,
   instructionCheckPrompt,
+  providerWaitAnswered,
   reportResult,
 } from '../src/tasks/instruction-checks.ts'
 import { answerTaskRequest } from '../src/tasks/request-answers.ts'
@@ -180,7 +181,14 @@ describe('an instruction Check with no verdict', () => {
 
   function setUp(
     replies: Reply[],
-    options: { running?: boolean; failedSaves?: number; trouble?: AgentTrouble } = {},
+    options: {
+      running?: boolean
+      failedSaves?: number
+      trouble?: AgentTrouble
+      paused?: string
+      pausedOnRecheck?: string | undefined
+      ready?: Promise<boolean>
+    } = {},
   ) {
     let failedSaves = options.failedSaves ?? 0
     const requested: string[] = []
@@ -227,6 +235,15 @@ describe('an instruction Check with no verdict', () => {
         return found
       },
       stopping: stopping.signal,
+      providerPaused: async (_agent, recheck) =>
+        recheck && 'pausedOnRecheck' in options ? options.pausedOnRecheck : options.paused,
+      providerReady: (_agent, signal) =>
+        Promise.race([
+          options.ready ?? new Promise<boolean>(() => undefined),
+          new Promise<boolean>((resolve) =>
+            signal.addEventListener('abort', () => resolve(false), { once: true }),
+          ),
+        ]),
     })
     return { checks, requested }
   }
@@ -291,8 +308,9 @@ describe('an instruction Check with no verdict', () => {
 
   test('an agent that couldn’t sign in isn’t retried, and the report names the reason', async () => {
     const trouble: AgentTrouble = {
+      agent: 'codex',
       cause: 'sign-in',
-      reason: 'Codex couldn’t sign in. Sign in to Codex again under Settings → Providers',
+      reason: 'Codex isn’t signed in. Sign in to Codex again under Settings → Providers',
     }
     const { checks, requested } = setUp([reply(''), reply('')], { trouble })
     const outcome = await checks.attempt(task, checkRun().input)
@@ -301,6 +319,7 @@ describe('an instruction Check with no verdict', () => {
       kind: 'missing',
       reason: `Ted couldn’t run its agent: ${trouble.reason}`,
       retryable: false,
+      trouble,
     })
     expect(await readFile(log, 'utf8')).toContain(
       `No report: Ted couldn’t run its agent: ${trouble.reason}.`,
@@ -385,6 +404,102 @@ describe('an instruction Check with no verdict', () => {
     expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'withdrawn' })
     await expect(checks.answer(task, asked, checkRetryChoice, '')).rejects.toMatchObject({
       status: 409,
+    })
+  })
+
+  test('a Check isn’t started while its Provider is paused, and the outcome names the pause', async () => {
+    const paused = 'Codex reached its usage limit'
+    const { checks, requested } = setUp([], { paused })
+    const outcome = await checks.attempt(task, checkRun().input)
+    expect(requested).toEqual([])
+    expect(outcome).toMatchObject({
+      kind: 'missing',
+      retryable: false,
+      trouble: { agent: 'claude', cause: 'paused', reason: paused },
+    })
+  })
+
+  describe('a Check that couldn’t run because of its Provider', () => {
+    const trouble: AgentTrouble = {
+      agent: 'codex',
+      cause: 'usage-limit',
+      reason: 'Codex reached its usage limit',
+    }
+
+    test('while the Provider is paused, Ted offers Try again or Wait, never Count it as failed, and reruns when it’s ready', async () => {
+      let ready: (value: boolean) => void = () => undefined
+      const { checks } = setUp([], {
+        paused: trouble.reason,
+        ready: new Promise((resolve) => {
+          ready = resolve
+        }),
+      })
+      const { run, check } = checkRun()
+      const missing = { position: 0, check, reason: trouble.reason, durationMs: 1, trouble }
+      const asking = checks.ask(task.id, run.id, missing)
+      const asked = await question()
+      expect(asked).toMatchObject({
+        title: 'An instruction check couldn’t run: Review',
+        choices: [checkRetryChoice, 'Wait for Codex'],
+      })
+      expect(asked.body).toContain('didn’t count it as a failed check')
+      await expect(checks.answer(task, asked, checkFailedChoice, '')).rejects.toMatchObject({
+        status: 400,
+      })
+      ready(true)
+      await expect(asking).resolves.toBe('retry')
+      expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'withdrawn' })
+    })
+
+    test('Wait for the Provider keeps waiting until it’s ready, also after a restart', async () => {
+      let ready: (value: boolean) => void = () => undefined
+      const { checks } = setUp([], {
+        paused: trouble.reason,
+        ready: new Promise((resolve) => {
+          ready = resolve
+        }),
+      })
+      const { run, check } = checkRun()
+      const missing = { position: 0, check, reason: trouble.reason, durationMs: 1, trouble }
+      const asking = checks.ask(task.id, run.id, missing)
+      const asked = await question()
+      await checks.answer(task, asked, 'Wait for Codex', '')
+      const found = providerWaitAnswered(store.listComments(task.id), run.startedAt)
+      expect(found).toBe(asked.id)
+      expect(providerWaitAnswered(store.listComments(task.id), '9999-01-01T00:00:00Z')).toBe(
+        undefined,
+      )
+      const restarted = checks.ask(
+        task.id,
+        run.id,
+        { position: 0, check, reason: trouble.reason, durationMs: 1 },
+        found,
+      )
+      ready(true)
+      await expect(asking).resolves.toBe('retry')
+      await expect(restarted).resolves.toBe('retry')
+    })
+
+    test('a Check held for a paused Provider runs again without a question once the Provider is ready', async () => {
+      const { checks } = setUp([], { paused: trouble.reason, pausedOnRecheck: undefined })
+      const { run, check } = checkRun()
+      const held: AgentTrouble = { agent: 'codex', cause: 'paused', reason: trouble.reason }
+      const missing = { position: 0, check, reason: trouble.reason, durationMs: 1, trouble: held }
+      await expect(checks.ask(task.id, run.id, missing)).resolves.toBe('retry')
+      expect(store.listComments(task.id).some((c) => c.purpose?.kind === 'check-report')).toBe(
+        false,
+      )
+    })
+
+    test('when the Provider isn’t paused, Try again is the only choice', async () => {
+      const { checks } = setUp([])
+      const { run, check } = checkRun()
+      const missing = { position: 0, check, reason: trouble.reason, durationMs: 1, trouble }
+      const asking = checks.ask(task.id, run.id, missing)
+      const asked = await question()
+      expect(asked.choices).toEqual([checkRetryChoice])
+      await checks.answer(task, asked, checkRetryChoice, '')
+      await expect(asking).resolves.toBe('retry')
     })
   })
 

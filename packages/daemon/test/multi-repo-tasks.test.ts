@@ -348,11 +348,17 @@ describe('a multi-repo Task', () => {
         '      - { name: Mobile check, repo: api, run: "true" }',
       ].join('\n'),
     })
+    const previewSteps: (TaskApp['previewStep'] | undefined)[] = []
+    let listTaskApps: (() => Promise<TaskApp[]>) | undefined
     const client = await start({
       wrap: {
         apps: (apps) => ({
           ...apps,
           async start(taskId, ref, by, options) {
+            if (listTaskApps)
+              previewSteps.push(
+                (await listTaskApps()).find((app) => app.name === 'iPhone')?.previewStep,
+              )
             if (ref.name !== 'iPhone') return apps.start(taskId, ref, by, options)
             const listed = await apps.list(taskId)
             const phone = listed.find((app) => app.name === 'iPhone')
@@ -390,8 +396,16 @@ describe('a multi-repo Task', () => {
     expect(checked.at(-1)?.outcome).toBe('passed')
     const list = () => client.ok<TaskApp[]>('GET', `${route}/apps`)
     expect((await list()).map((app) => app.name)).toEqual(['iPhone'])
+    listTaskApps = list
     const started = await lead.call('POST', `${route}/apps/start`, { name: 'iPhone' })
     expect(started.status, JSON.stringify(started.body)).toBe(200)
+    expect(previewSteps).toMatchObject([
+      { step: 'relay', app: { repo: 'api', name: 'Local Relay' } },
+      { step: 'desktop', app: { repo: 'widgets', name: 'Desktop Preview' } },
+      undefined,
+    ])
+    listTaskApps = undefined
+    expect((await list()).find((app) => app.name === 'iPhone')?.previewStep).toBeUndefined()
 
     const listed = await list()
     const desktop = listed.find((app) => app.name === 'Desktop Preview')

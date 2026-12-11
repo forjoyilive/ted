@@ -221,3 +221,155 @@ test('a reviewer request in Validate checks who owns the Task before Ted plans t
   expect(store.subAgentRequests()).toEqual([])
   expect(store.reviewScopes(task.id)).toEqual([])
 })
+
+test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears it once', async () => {
+  const task = await store.createTask({ title: 'Signed out' })
+  const cwd = path.join(dir, 'lead')
+  store.startTask({
+    taskId: task.id,
+    stage: 'work',
+    branch: 'signed-out',
+    worktree: cwd,
+    entry: { layers: [], order: [{ stage: 'work', enabled: true }] },
+    repo: { name: 'widgets', repo: 'acme/widgets', copied: [], skipped: [] },
+  })
+  const lead = store.startRun({
+    id: randomUUID(),
+    agent: 'claude',
+    taskId: task.id,
+    cwd,
+    prompt: 'Lead',
+  })
+  const child = (name: string) =>
+    store.startRun({
+      id: randomUUID(),
+      agent: 'codex',
+      taskId: task.id,
+      cwd,
+      prompt: name,
+      name,
+      parentRunId: lead.id,
+    })
+  const waited = child('Waited on')
+  const other = child('Not waited on')
+  const turnEnded = child('Turn ended')
+  const exited = child('Exited')
+  const turnLines = [
+    JSON.stringify({ method: 'turn/started', params: { turn: { id: 't1' } } }),
+    JSON.stringify({
+      method: 'turn/completed',
+      params: {
+        turn: {
+          id: 't1',
+          status: 'failed',
+          error: { message: 'unauthorized', codexErrorInfo: 'unauthorized' },
+        },
+      },
+    }),
+  ].map((line, offset) => ({ offset, line }))
+  let observer: Parameters<SubAgentDeps['runs']['observe']>[0] | undefined
+  const sent: { runId: string; text: string }[] = []
+  const background: Promise<void>[] = []
+  const end = (runId: string, stopped: boolean) =>
+    store.recordRunOutput(runId, {
+      toOffset: 2,
+      state: 'finished',
+      ending: { how: stopped ? 'stopped' : 'exited', errorLines: [], at: new Date().toISOString() },
+    })
+  const tellFinished = (runId: string, stopped: boolean) => {
+    const run = store.getRun(runId)
+    if (!run) throw new Error('missing Run')
+    observer?.finished?.(run, { stopped, lastLines: [] })
+  }
+  children = createSubAgents({
+    store,
+    runs: {
+      start: async () => {
+        throw new Error('no Run should start')
+      },
+      stop: async (runId) => {
+        end(runId, true)
+        tellFinished(runId, true)
+      },
+      send: async (runId, text) => {
+        sent.push({ runId, text })
+      },
+      observe: (found) => {
+        observer = found
+        return () => {}
+      },
+      output: { entries: () => turnLines },
+    },
+    agents: createAgents({}),
+    find(ref) {
+      const found = store.getTask(ref)
+      if (!found) throw new Error('missing Task')
+      return found
+    },
+    leadFor: async () => ({ agent: 'claude' }),
+    reviewerFor: async () => ({ lead: { agent: 'claude' } }),
+    visitStart: () => '',
+    planReview: async (found, prompt) => ({
+      prompt,
+      scope: { taskId: found.id, scope: 'full', round: 1, commits: [] },
+    }),
+    validateSubAgents: async () => false,
+    envFor: async () => ({}),
+    permissionsFor: async () => 'auto',
+    clonePathFor: () => cwd,
+    runFolder: async () => cwd,
+    prepareExecution: async () => {},
+    worktreesDir: path.join(dir, 'worktrees'),
+    pump() {},
+    inBackground(_what, work) {
+      background.push(work())
+    },
+  })
+  const caller = { kind: 'run' as const, runId: lead.id }
+  const settle = async () => {
+    while (background.length) await background.shift()
+  }
+
+  const waiting = children.wait(waited.id, caller, 60_000)
+  const authFailed = (runId: string) => {
+    const run = store.getRun(runId)
+    if (!run) throw new Error('missing Run')
+    observer?.authFailed?.(run)
+  }
+  authFailed(other.id)
+  await settle()
+  expect(store.getRun(other.id)?.failure).toContain('Codex needs signing in again')
+  expect(sent).toEqual([
+    {
+      runId: lead.id,
+      text: expect.stringContaining('“Not waited on”') as string,
+    },
+  ])
+
+  authFailed(waited.id)
+  await settle()
+  expect(await waiting).toMatchObject({
+    state: 'failed',
+    done: true,
+    error: expect.stringContaining('Codex needs signing in again') as string,
+  })
+  expect(sent).toHaveLength(1)
+
+  const turnEndedWait = children.wait(turnEnded.id, caller, 60_000)
+  store.recordRunOutput(turnEnded.id, { toOffset: 2, state: 'idle' })
+  authFailed(turnEnded.id)
+  await settle()
+  expect(await turnEndedWait).toMatchObject({
+    state: 'failed',
+    error: expect.stringContaining('Codex needs signing in again') as string,
+  })
+  expect(sent).toHaveLength(1)
+
+  end(exited.id, false)
+  authFailed(exited.id)
+  tellFinished(exited.id, false)
+  await settle()
+  expect(store.getRun(exited.id)?.failure).toContain('Codex needs signing in again')
+  expect(sent.map((s) => s.text).at(-1)).toContain('“Exited”')
+  expect(sent).toHaveLength(2)
+})
