@@ -9365,6 +9365,11 @@ export function createTasks(options: {
 
   runs.observe({ turnEnded: leadEnded, finished: leadEnded })
 
+  runs.observe({
+    finished: (run) => health.testEnded(run.agent, run.id),
+    wakeFailed: (run) => health.testEnded(run.agent, run.id),
+  })
+
   health.onReady((agent) => {
     leadLifecycle.ready(agent)
     for (const run of store.liveRuns()) {
