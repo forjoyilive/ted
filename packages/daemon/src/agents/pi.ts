@@ -48,7 +48,7 @@ export function piSessionFile(sessions: string, sessionId: string): string | und
 const modelMissing = /model.*(not found|unknown|unavailable|not available|no such)/i
 
 const signInFailed =
-  /(^|\b(status|http|code|error)\W*)401\b|unauthori[sz]ed|(invalid|incorrect)[ _-]?(x-)?api[ _-]?key|api[ _-]?key (is )?(invalid|incorrect|missing|not (set|found|valid))|(no|missing) api[ _-]?key|authentication[ _](error|failed)|(token|credentials?|session) (has |have |is |are )?(expired|been revoked|was revoked|revoked)|(expired|revoked) (token|credentials?|key|session)|\/login\b|(log|sign) ?in (again|first|required)|please (log|sign) ?in/i
+  /(^|\b(status|http(\/[\d.]+)?|code|error)\W*)401\b|unauthori[sz]ed|(invalid|incorrect)[ _-]?(x-)?api[ _-]?key|api[ _-]?key (is )?(invalid|incorrect|missing|not (set|found|valid))|(no|missing) api[ _-]?key|authentication[ _](error|failed)|(token|credentials?|session) (has |have |is |are )?(expired|been revoked|was revoked|revoked)|(expired|revoked) (token|credentials?|key|session)|\/login\b|(log|sign) ?in (again|first|required)|please (log|sign) ?in/i
 
 const providerNamed = /api key (?:found )?for ["“']?([\w-]+)/i
 

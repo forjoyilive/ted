@@ -1914,6 +1914,8 @@ describe('Pi', () => {
       'Expired token',
       'Revoked token',
       'HTTP 401',
+      'HTTP/2 401',
+      'HTTP/1.1 401',
       'OAuth token has expired. Please run /login',
       'Your credentials have been revoked',
       'Authentication failed for this request',
