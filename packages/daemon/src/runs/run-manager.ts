@@ -142,7 +142,7 @@ export class RunEndedBeforeInput extends Error {
 export interface RunObserver {
   finished?(run: Run, ending: { stopped: boolean; lastLines: string[] }): void
   stoppedOutside?(run: Run, at: string | undefined): void
-  authFailed?(run: Run): void
+  authFailed?(run: Run, provider?: string): void
   accepted?(run: Run, texts: string[]): void
   boundary?(run: Run): void
   settled?(run: Run): void
@@ -347,7 +347,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     }
   }
 
-  function tell(what: 'finished' | 'authFailed', runId: string): void {
+  function tell(what: 'finished' | 'authFailed', runId: string, provider?: string): void {
     const run = store.getRun(runId)
     if (!run) return
     const stopped = run.ended?.how === 'stopped'
@@ -355,7 +355,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     for (const observer of observers) {
       try {
         if (what === 'finished') observer.finished?.(run, { stopped, lastLines })
-        else observer.authFailed?.(run)
+        else observer.authFailed?.(run, provider)
       } catch (error) {
         console.error(`a Run observer failed:`, error)
       }
@@ -690,6 +690,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     let state: RunState | undefined
     let sessionId: string | undefined
     let authFailed = false
+    let authProvider: string | undefined
     let problem: RunProblem | undefined
     let autoMode: AutoModeSignal | undefined
     let boundary = false
@@ -726,6 +727,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
         sessionId = agent.sessionIdFrom(record.line) ?? sessionId
         problem = agent.problemFrom(record.line) ?? problem
         authFailed ||= agent.authErrorFrom(record.line)
+        authProvider = agent.authProviderFrom?.(record.line) ?? authProvider
         autoMode = agent.autoModeFrom(record.line) ?? autoMode
         boundary ||= agent.boundaryFrom(record.line)
         usage = mergeUsage(usage, agent.usageFrom(record.line))
@@ -837,7 +839,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       tellObservers(runId, (observer, run) => observer.settled?.(run))
       if (outdated.has(runId)) void replaceWhenIdle(runId)
     }
-    if (authFailed) tell('authFailed', runId)
+    if (authFailed) tell('authFailed', runId, authProvider)
     if (state === 'finished') {
       heard.delete(runId)
       if (stoppedOutside) {
