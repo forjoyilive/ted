@@ -526,6 +526,15 @@ export function createApps(options: AppsOptions): Apps {
       holder !== undefined && holder.key !== keyOf(taskId, repo, app.name)
         ? { displayId: holder.displayId, app: holder.app }
         : undefined
+    const deviceWait =
+      waiter !== undefined && isDeviceApp(app)
+        ? devicesFor(app.kind)
+            .slots()
+            .waiting.find(
+              (waiting) =>
+                waiting.taskId === taskId && waiting.repo === repo && waiting.app === app.name,
+            )?.waitingFor
+        : undefined
     return {
       repo,
       name: app.name,
@@ -549,6 +558,7 @@ export function createApps(options: AppsOptions): Apps {
         instance?.waitingFor !== undefined && { waitingFor: instance.waitingFor }),
       ...(waitingOn !== undefined && { waitingOn }),
       ...(waiter?.asking === true && { asking: true }),
+      ...(deviceWait !== undefined && { deviceWait }),
       ...(simulator !== undefined && { simulator }),
       ...(app.electron && { electron: true }),
       ...(app.preview !== undefined && { preview: app.preview }),

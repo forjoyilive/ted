@@ -358,6 +358,7 @@ describe('iOS simulator Apps', () => {
     expect(watch).toMatchObject({
       state: 'waiting',
       waitingOn: { displayId: 'NB-1', app: 'iPhone' },
+      deviceWait: { kind: 'build', displayId: 'NB-1', app: 'iPhone' },
     })
     expect((await first.ok<SimulatorSlots>('GET', '/simulators')).waiting).toMatchObject([
       {

@@ -1,7 +1,7 @@
 import { lstat, mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { AppRef, TaskApp } from '@ted/protocol'
+import type { AppRef, PreviewStep, TaskApp } from '@ted/protocol'
 import type { AppRepo, Apps, AppTask } from '../apps/apps.ts'
 import type { AppDeclaration } from '../apps/declared.ts'
 import type { Banners } from '../banners.ts'
@@ -72,6 +72,28 @@ export function createPairedPreviews(options: {
 }) {
   const live = new Map<string, Preview>()
   const pending = new Map<string, Promise<void>>()
+  const steps = new Map<string, { phone: AppRef; step: PreviewStep }>()
+
+  function note(input: PreviewRequest, step: PreviewStep['step'], app?: AppRef): void {
+    steps.set(input.taskId, {
+      phone: input.phone,
+      step: {
+        step,
+        since: new Date().toISOString(),
+        ...(app?.repo !== undefined && { app: { repo: app.repo, name: app.name } }),
+      },
+    })
+  }
+
+  function withStep(taskId: string, apps: TaskApp[]): TaskApp[] {
+    const current = steps.get(taskId)
+    if (!current) return apps
+    return apps.map((app) =>
+      app.repo === current.phone.repo && app.name === current.phone.name
+        ? { ...app, previewStep: current.step }
+        : app,
+    )
+  }
 
   function serial<T>(taskId: string, work: () => Promise<T>): Promise<T> {
     const result = (pending.get(taskId) ?? Promise.resolve()).then(work)
@@ -233,11 +255,13 @@ export function createPairedPreviews(options: {
     try {
       let preview = live.get(taskId)
       if (!preview) {
+        note(input, 'setup')
         preview = await prepare(input)
         live.set(taskId, preview)
       }
       const [relay, desktop] = preview.repos
       assertLive()
+      note(input, 'relay', refOf(relay, relay.apps[0]))
       const startedRelay = await ready(
         taskId,
         await options.apps.start(taskId, refOf(relay, relay.apps[0]), 'task-lead', {
@@ -255,6 +279,7 @@ export function createPairedPreviews(options: {
       preview.relayOrigin = relayOrigin
       desktop.preview.env.TED_RELAY_URL = relayOrigin
       assertLive()
+      note(input, 'desktop', refOf(desktop, desktop.apps[0]))
       await ready(
         taskId,
         await options.apps.start(taskId, refOf(desktop, desktop.apps[0]), 'task-lead', {
@@ -264,15 +289,19 @@ export function createPairedPreviews(options: {
         assertLive,
       )
       assertLive()
+      steps.delete(taskId)
       return await input.startPhone()
     } catch (error) {
       await stop(taskId)
       throw error
+    } finally {
+      steps.delete(taskId)
     }
   }
 
   return {
     repos: (taskId: string) => live.get(taskId)?.repos ?? [],
+    withStep,
     start: (input: PreviewRequest) => serial(input.taskId, () => start(input)),
     removeStale,
     stop: (taskId: string, phone?: AppRef) =>
