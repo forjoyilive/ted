@@ -6939,7 +6939,7 @@ export function createTasks(options: {
     if (
       !canStartFresh(task) ||
       store.getRun(task.leadRunId)?.ended?.how === 'stopped' ||
-      store.tedStopPending(taskId) ||
+      store.leadStoppedByTed(taskId, task.leadRunId) ||
       leadLifecycle.pendingRevive(taskId) ||
       leadLifecycle.recovering(task.leadRunId)
     )

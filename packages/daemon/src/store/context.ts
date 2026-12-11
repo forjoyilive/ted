@@ -294,6 +294,20 @@ export function pendingTedStop(
   return (JSON.parse(last.data) as { runId?: string }).runId === leadRunId ? last.at : undefined
 }
 
+export function stoppedByTed(
+  log: readonly { name: string; data: string; at: string }[],
+  run: { id: string; since: string } | undefined,
+): boolean {
+  if (run === undefined) return false
+  return log.some(
+    (entry) =>
+      entry.name === 'v1.TaskStoppedByTed' &&
+      entry.at >= run.since &&
+      // SAFETY: v1.TaskStoppedByTed is committed with a string runId.
+      (JSON.parse(entry.data) as { runId?: string }).runId === run.id,
+  )
+}
+
 function describeOpenError(error: unknown): string {
   let event: string | undefined
   let message = ''
@@ -1210,7 +1224,12 @@ export async function openContext({
         : undefined
     const leadStopped =
       leadEnding === 'stopped' ||
-      (leadEnding !== undefined && pendingTedStop(reads.log(row.id), lead?.id) !== undefined)
+      (lead !== undefined &&
+        leadEnding !== undefined &&
+        stoppedByTed(reads.log(row.id), {
+          id: lead.id,
+          since: lead.revivedAt ?? lead.startedAt,
+        }))
     const requests = taskComments.filter((row) => isOpenRequest(row) && row.heldFor === null)
     const exitedOnFailure =
       leadEnding !== undefined &&

@@ -23,7 +23,7 @@ import {
   type TedStoppedTask,
 } from '@ted/protocol'
 import { isCleanup, mergesHere } from '@ted/protocol/stage'
-import { pendingTedStop, placeholderFactory, type StoreContext } from './context.ts'
+import { pendingTedStop, placeholderFactory, type StoreContext, stoppedByTed } from './context.ts'
 import { intervalBoundaries, isSubAgentRequested } from './interval-schema.ts'
 import {
   comments,
@@ -101,6 +101,7 @@ export interface TasksArea extends TaskHistory {
     at?: string,
   ): void
   tedStopPending(taskId: string): boolean
+  leadStoppedByTed(taskId: string, runId: string): boolean
   answerTedStop(taskId: string, choice: 'restart' | 'leave'): void
   tedStops(): TedStoppedTask[]
   leadNudged(taskId: string, runId: string): void
@@ -796,6 +797,13 @@ export function tasksArea(ctx: StoreContext): TasksArea {
     tedStopPending(taskId) {
       const lead = taskRuns(taskId).find((run) => run.parentRunId === null)
       return pendingTedStopOf(taskId, lead?.id) !== undefined
+    },
+    leadStoppedByTed(taskId, runId) {
+      const run = taskRuns(taskId).find((r) => r.id === runId)
+      return (
+        run !== undefined &&
+        stoppedByTed(logRows(taskId), { id: runId, since: run.revivedAt ?? run.startedAt })
+      )
     },
     answerTedStop(taskId, choice) {
       commit(events.tedStopAnswered({ taskId, choice, at: new Date().toISOString() }))

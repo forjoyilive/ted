@@ -616,7 +616,7 @@ export function createLeadLifecycle(options: LeadLifecycleOptions) {
     if (!task || task.leadRunId !== run.id || task.stage === 'backlog' || task.stage === 'done') {
       return
     }
-    const stoppedByTed = store.tedStopPending(task.id)
+    const stoppedByTed = store.leadStoppedByTed(task.id, run.id)
     const [checked] = await health.check([run.agent])
     if (checked?.state === 'ready' && signedOut === undefined) {
       const ended = store.getRun(run.id)?.ended
