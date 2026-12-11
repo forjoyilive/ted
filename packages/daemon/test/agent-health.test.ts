@@ -514,6 +514,61 @@ test('Pi is Ready once it lists a model, stays Ready offline, says when it is to
   expect(await models()).toEqual(['stub/model-0', 'stub/model-1', 'stub/model-2'])
 })
 
+test('a Pi Run that can’t sign in names the provider, stays signed out across a restart, and a Pi reply clears it', async () => {
+  let client = await start({ pi: true })
+  const [factory] = await client.ok<Factory[]>('GET', '/factories')
+  await client.ok('PUT', `/factories/${factory?.id}/permissions`, {
+    mode: 'bypass',
+    confirmBypass: true,
+  })
+  await waitUntil(
+    async () => (await healthOf(client, 'pi'))?.state === 'ready' || undefined,
+    'Pi to be Ready',
+  )
+  const piLead = async (title: string) => {
+    const task = await client.ok<Task>('POST', '/tasks', {
+      title,
+      factory: 'NB',
+      start: true,
+      lead: { agent: 'pi', model: 'stub/model-1' },
+    })
+    return waitUntil(async () => (await getTask(client, task.id))?.leadRunId, 'the Pi Lead')
+  }
+  const talk = await piLead('Talk with Pi')
+  await waitUntil(
+    async () => (await client.getRun(talk)).run.state === 'idle' || undefined,
+    'the Pi Lead to finish its turn',
+  )
+
+  const stub = path.join(home, 'stub-pi.json')
+  await writeFile(stub, JSON.stringify({ signedIn: false }))
+  await piLead('Try Pi signed out')
+  const banner = await waitUntil(() => agentBanner(client, 'pi'), 'the Pi sign-in banner')
+  const reason =
+    'Pi couldn’t sign in to anthropic. Run “pi” and use /login, or fix the key in Pi’s settings'
+  expect(banner.text.startsWith(reason)).toBe(true)
+  expect(await healthOf(client, 'pi')).toMatchObject({
+    state: 'signed-out',
+    reason,
+    fix: { label: 'Sign in', command: 'pi' },
+  })
+
+  await daemon?.stop()
+  client = await start({ pi: true, restart: true })
+  const restored = await waitUntil(async () => {
+    const health = await healthOf(client, 'pi')
+    return health?.state === 'signed-out' ? health : undefined
+  }, 'Pi to stay signed out after a restart')
+  expect(restored.reason).toBe(reason)
+
+  await writeFile(stub, JSON.stringify({ signedIn: true }))
+  await client.ok('POST', `/runs/${talk}/messages`, { text: 'Are you still there?' })
+  await waitUntil(
+    async () => (await healthOf(client, 'pi'))?.state === 'ready' || undefined,
+    'Pi to be Ready once a Pi Run gets a reply',
+  )
+})
+
 test('off agents skip routine checks and setup banners until re-enabled', async () => {
   await setStub('claude', { signedIn: false })
   const client = await start()

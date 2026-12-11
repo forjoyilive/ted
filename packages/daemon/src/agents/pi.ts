@@ -47,6 +47,42 @@ export function piSessionFile(sessions: string, sessionId: string): string | und
 
 const modelMissing = /model.*(not found|unknown|unavailable|not available|no such)/i
 
+const signInFailed =
+  /\b401\b|unauthori[sz]ed|invalid[ _-]?(x-)?api[ _-]?key|api[ _-]?key (is )?(invalid|missing|not (set|found|valid))|(no|missing) api[ _-]?key|authentication[ _](error|failed)|(token|credentials?|session) (has |have |is |are )?(expired|been revoked|was revoked|revoked)|\/login\b|(log|sign) ?in (again|first|required)|please (log|sign) ?in/i
+
+const providerNamed = /api key (?:found )?for ["“']?([\w-]+)/i
+
+function errorFrom(line: string): { text: string; provider?: string } | undefined {
+  const event = piLine(line)
+  if (!event) return undefined
+  const assistant = piAssistant(event)
+  if (assistant) {
+    const text = piErrorText(assistant)
+    const provider = piText(assistant.provider)
+    return text === undefined ? undefined : { text, ...(provider !== '' && { provider }) }
+  }
+  return event.ted_pi === 'error' ? { text: piText(event.message) } : undefined
+}
+
+function signInError(line: string): { text: string; provider?: string } | undefined {
+  const error = errorFrom(line)
+  return error !== undefined && signInFailed.test(error.text) ? error : undefined
+}
+
+const anyProvider = 'its model provider'
+const signOutHelp = '. Run “pi” and use /login, or fix the key in Pi’s settings'
+
+function piSignOutReason(provider: string | undefined): string {
+  return `Pi couldn’t sign in to ${provider ?? anyProvider}${signOutHelp}`
+}
+
+function piSignOutFrom(reason: string): { provider?: string } | undefined {
+  const start = 'Pi couldn’t sign in to '
+  if (!reason.startsWith(start) || !reason.endsWith(signOutHelp)) return undefined
+  const provider = reason.slice(start.length, -signOutHelp.length)
+  return provider === anyProvider || provider === '' ? {} : { provider }
+}
+
 function shownIfChanged(text: string, sent: string | undefined): { shown?: string } {
   return sent === undefined || sent === text ? {} : { shown: text }
 }
@@ -130,14 +166,7 @@ export function piAgent(binary: string, home?: string): Agent {
       return event.ted_pi === 'error' ? piText(event.message) || 'Pi failed' : undefined
     },
     problemFrom(line) {
-      const event = piLine(line)
-      if (!event) return undefined
-      const assistant = piAssistant(event)
-      const text = assistant
-        ? piErrorText(assistant)
-        : event.ted_pi === 'error'
-          ? piText(event.message)
-          : undefined
+      const text = errorFrom(line)?.text
       return text !== undefined && modelMissing.test(text) ? 'model-unavailable' : undefined
     },
     tokensFrom(line) {
@@ -149,8 +178,18 @@ export function piAgent(binary: string, home?: string): Agent {
       const output = piNumber(usage.output)
       return input + output > 0 ? { input, output, total: false } : undefined
     },
-    authErrorFrom: () => false,
-    usageFrom: () => undefined,
+    authErrorFrom: (line) => signInError(line) !== undefined,
+    authProviderFrom(line) {
+      const error = signInError(line)
+      return error?.provider ?? (error && providerNamed.exec(error.text)?.[1])
+    },
+    usageFrom(line) {
+      const event = piLine(line)
+      const assistant = event && piAssistant(event)
+      if (!assistant || assistant.stopReason === 'error') return undefined
+      const usage = piObject(assistant.usage)
+      return piNumber(usage.input) + piNumber(usage.output) > 0 ? { limited: false } : undefined
+    },
     credentialFrom: () => undefined,
     retryingFrom(line) {
       const type = piLine(line)?.type
@@ -182,6 +221,8 @@ export function piAgent(binary: string, home?: string): Agent {
       inspect: piHealth,
       models: piModels,
       signIn: () => 'pi',
+      runSignOutReason: piSignOutReason,
+      runSignOutFrom: piSignOutFrom,
       update: 'npm install -g @earendil-works/pi-coding-agent@latest',
       install: 'npm install -g @earendil-works/pi-coding-agent',
       ignoresOfflineAndLimits: true,

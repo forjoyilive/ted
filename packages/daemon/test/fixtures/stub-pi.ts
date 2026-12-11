@@ -15,9 +15,10 @@ import type { JsonObject } from '@ted/protocol/parse'
 interface StubState {
   version?: string
   models?: number
+  signedIn?: boolean
 }
 
-const state: StubState = (() => {
+function stubState(): StubState {
   try {
     return JSON.parse(
       readFileSync(path.join(process.env.TED_HOME ?? process.cwd(), 'stub-pi.json'), 'utf8'),
@@ -25,7 +26,9 @@ const state: StubState = (() => {
   } catch {
     return {}
   }
-})()
+}
+
+const state = stubState()
 
 const argv = process.argv.slice(2)
 const flag = (name: string) => {
@@ -166,6 +169,16 @@ async function turn(text: string) {
     send({
       type: 'message_end',
       message: assistant([], 'error', { errorMessage: 'The stub provider failed' }),
+    })
+  } else if (stubState().signedIn === false) {
+    send({
+      type: 'message_end',
+      message: assistant([], 'error', {
+        provider: 'anthropic',
+        usage: usage(0, 0, 0),
+        errorMessage:
+          '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+      }),
     })
   } else {
     if (text.includes('STUB_DIALOG')) {

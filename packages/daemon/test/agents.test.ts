@@ -1901,6 +1901,55 @@ describe('Pi', () => {
     expect(agent.health.ignoresOfflineAndLimits).toBe(true)
   })
 
+  test('a sign-in error marks the Run signed out and names the provider; a model reply gets past sign-in', () => {
+    const failing = (errorMessage: string, provider?: string) =>
+      JSON.stringify({
+        ...failed,
+        message: { ...failed.message, errorMessage, ...(provider && { provider }) },
+      })
+    const signIns = [
+      '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}',
+      'Unauthorized',
+      'Incorrect API key provided: invalid api key',
+      'OAuth token has expired. Please run /login',
+      'Your credentials have been revoked',
+      'Authentication failed for this request',
+      'Please log in again',
+    ]
+    for (const text of signIns) expect(agent.authErrorFrom(failing(text)), text).toBe(true)
+    const others = [
+      '403 Forbidden',
+      '429 rate limit exceeded',
+      'You exceeded your current quota',
+      'Provider returned 500',
+      'Model not found: x/y',
+    ]
+    for (const text of others) expect(agent.authErrorFrom(failing(text)), text).toBe(false)
+
+    expect(agent.authProviderFrom?.(failing('401 Unauthorized', 'anthropic'))).toBe('anthropic')
+    const refused = JSON.stringify({
+      ted_pi: 'error',
+      message: 'No API key found for openai. Use /login or set an API key',
+    })
+    expect(agent.authErrorFrom(refused)).toBe(true)
+    expect(agent.authProviderFrom?.(refused)).toBe('openai')
+    expect(agent.authProviderFrom?.(failing('Unauthorized'))).toBeUndefined()
+    expect(agent.authProviderFrom?.(JSON.stringify(failed))).toBeUndefined()
+
+    expect(agent.usageFrom(JSON.stringify(assistantEnd))).toEqual({ limited: false })
+    expect(agent.usageFrom(failing('Unauthorized'))).toBeUndefined()
+
+    const reason = agent.health.runSignOutReason?.('anthropic') ?? ''
+    expect(reason).toBe(
+      'Pi couldn’t sign in to anthropic. Run “pi” and use /login, or fix the key in Pi’s settings',
+    )
+    expect(agent.health.runSignOutFrom?.(reason)).toEqual({ provider: 'anthropic' })
+    expect(agent.health.runSignOutFrom?.(agent.health.runSignOutReason?.(undefined) ?? '')).toEqual(
+      {},
+    )
+    expect(agent.health.runSignOutFrom?.('Pi isn’t signed in')).toBeUndefined()
+  })
+
   test('reads Pi’s saved default model without writing it', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'ted-pi-agent-'))
     try {

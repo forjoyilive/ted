@@ -9293,9 +9293,9 @@ export function createTasks(options: {
   })
 
   runs.observe({
-    authFailed(run) {
+    authFailed(run, provider) {
       leadLifecycle.authFailed(run)
-      health.authFailed(run.agent)
+      health.authFailed(run.agent, provider)
     },
     usage(run, signal) {
       if (!signal.limited) {
