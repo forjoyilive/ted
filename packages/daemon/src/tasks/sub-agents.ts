@@ -1,16 +1,17 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type {
-  AgentKind,
-  Effort,
-  PermissionMode,
-  Run,
-  StartSubAgentRequest,
-  SubAgent,
-  SubAgentState,
-  SubAgentWait,
-  TaskLead,
-  TaskRepo,
+import {
+  type AgentKind,
+  agentDisplayNames,
+  type Effort,
+  type PermissionMode,
+  type Run,
+  type StartSubAgentRequest,
+  type SubAgent,
+  type SubAgentState,
+  type SubAgentWait,
+  type TaskLead,
+  type TaskRepo,
 } from '@ted/protocol'
 import { shortReference } from '@ted/protocol/reference'
 import { validates } from '@ted/protocol/stage'
@@ -44,6 +45,7 @@ export interface SubAgents {
     input: { name: string; prompt: string; choice: ReviewerChoice; runNow?: boolean },
   ): string | undefined
   checkHold(task: StoredTask, choice: ReviewerChoice): string | undefined
+  trouble(runId: string): AgentTrouble | undefined
   cancelForCheck(runId: string): Promise<void>
   result(runId: string): Promise<SubAgentWait>
   runEnv(run: Run): Promise<Record<string, string> | undefined>
@@ -60,6 +62,13 @@ export interface SubAgents {
   ownWorktrees(task: StoredTask): string[]
   close(): void
 }
+
+export interface AgentTrouble {
+  cause: 'sign-in' | 'usage-limit'
+  reason: string
+}
+
+const troubleLines = 20
 
 export interface ReviewerChoice {
   lead: TaskLead
@@ -692,6 +701,24 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         model: choice.lead.model,
         agents,
       })
+    },
+    trouble(runId) {
+      const run = store.getRun(runId)
+      if (!run) return undefined
+      const agent = agents.get(run.agent)
+      const name = agentDisplayNames[run.agent]
+      const lines = runs.output
+        .entries(run.id)
+        .slice(-troubleLines)
+        .map((entry) => entry.line)
+      if (lines.some((line) => agent.authErrorFrom(line)))
+        return {
+          cause: 'sign-in',
+          reason: `${name} couldn’t sign in. Sign in to ${name} again under Settings → Providers`,
+        }
+      if (lines.some((line) => agent.usageFrom(line)?.limited === true))
+        return { cause: 'usage-limit', reason: `${name} reached its usage limit` }
+      return undefined
     },
     async cancelForCheck(runId) {
       if (!forCheck(runId)) return

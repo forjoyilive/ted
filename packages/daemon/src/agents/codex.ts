@@ -20,7 +20,7 @@ import {
 } from './agent.ts'
 import { codexChat, codexChatFrom } from './codex-chat.ts'
 import type { CodexPlan } from './codex-driver.ts'
-import { codexHome, isolatedCodexSession } from './codex-home.ts'
+import { codexHome, codexSignInStamp, isolatedCodexSession } from './codex-home.ts'
 import { codexPlanWindows, readCodexPlanUsage } from './codex-usage.ts'
 
 const driver = fileURLToPath(new URL('./codex-driver.ts', import.meta.url))
@@ -697,6 +697,7 @@ export function codexAgent(
         const folder = codexHome(home ?? tedHome(env))
         return `env CODEX_HOME=${shellQuote(folder)} CODEX_SQLITE_HOME=${shellQuote(folder)} codex login`
       },
+      signInStamp: (env) => codexSignInStamp(codexHome(home ?? tedHome(env))),
       update: 'codex update',
       install: 'npm install -g @openai/codex',
     },
