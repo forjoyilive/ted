@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink } from 'node:fs/pro
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { createCacheLayout } from '../src/cache-layout.ts'
+import { createOwnerFiles } from '../src/code-copy.ts'
 import { lsofArgs, parseLsof, processesInside, taskFolder } from '../src/leftover-processes.ts'
 import { sweepLeftovers } from '../src/tasks/leftovers.ts'
 
@@ -91,7 +91,7 @@ test('the start-up sweep removes only under plain roots, skips held Tasks and li
   }
 
   const swept = await sweepLeftovers({
-    home,
+    files: createOwnerFiles(home),
     list,
     graceMs: 0,
     hold: async (name, work) => {
@@ -112,7 +112,7 @@ test('a start-up sweep stopped while it lists processes removes nothing', async 
   const stop = new AbortController()
 
   const swept = await sweepLeftovers({
-    home,
+    files: createOwnerFiles(home),
     signal: stop.signal,
     list: async () => {
       stop.abort()
@@ -152,8 +152,7 @@ test('the start-up sweep ends processes in a moved cache and removes its Task fo
         : []
 
     const swept = await sweepLeftovers({
-      home,
-      layout: createCacheLayout(home, movedTo(drive, true)),
+      files: createOwnerFiles(home, movedTo(drive, true)),
       list,
       graceMs: 2_000,
       hold: async (name, work) => {
@@ -181,8 +180,7 @@ test('the start-up sweep removes nothing under a moved root replaced by a link d
   await mkdir(path.join(outside, 'NB-7', 'kept'), { recursive: true })
 
   const swept = await sweepLeftovers({
-    home,
-    layout: createCacheLayout(home, movedTo(drive, true)),
+    files: createOwnerFiles(home, movedTo(drive, true)),
     list: async () => [],
     graceMs: 0,
     hold: async (_name, work) => {
@@ -207,8 +205,7 @@ test('the start-up sweep never follows a link on the moved cache drive', async (
   await symlink(outside, path.join(drive, 'tasks', 'NB-7'))
 
   const swept = await sweepLeftovers({
-    home,
-    layout: createCacheLayout(home, movedTo(drive, true)),
+    files: createOwnerFiles(home, movedTo(drive, true)),
     list: async () => [],
     graceMs: 0,
     hold: (_name, work) => work(),
@@ -230,8 +227,7 @@ test('the start-up sweep removes nothing on a moved cache drive that fails its o
   })
   try {
     const swept = await sweepLeftovers({
-      home,
-      layout: createCacheLayout(home, {
+      files: createOwnerFiles(home, {
         configured: () => drive,
         requireAvailable: async () => {
           if (!available) throw new Error('Storage folder unavailable.')
@@ -262,8 +258,7 @@ test('with the moved cache drive unavailable, the sweep still cleans home and le
   const real = await realpath(path.join(drive, 'tasks'))
 
   const swept = await sweepLeftovers({
-    home,
-    layout: createCacheLayout(home, movedTo(drive, false)),
+    files: createOwnerFiles(home, movedTo(drive, false)),
     list: async () => [{ pid: 2 ** 30, path: path.join(real, 'NB-7', 'cache') }],
     graceMs: 0,
     hold: (_name, work) => work(),

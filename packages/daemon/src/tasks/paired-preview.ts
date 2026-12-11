@@ -5,7 +5,7 @@ import type { AppRef, TaskApp } from '@ted/protocol'
 import type { AppRepo, Apps, AppTask } from '../apps/apps.ts'
 import type { AppDeclaration } from '../apps/declared.ts'
 import type { Banners } from '../banners.ts'
-import { type CopiedRepo, freshFolder, makeCopy, removeCopy } from '../code-copy.ts'
+import { type CopiedRepo, freshFolder, makeCopy, type OwnerFiles } from '../code-copy.ts'
 import { RequestError } from '../errors.ts'
 import { clonePath } from '../factories.ts'
 import { taskFolder } from '../leftover-processes.ts'
@@ -63,6 +63,7 @@ function refOf(repo: AppRepo, app: AppDeclaration): AppRef {
 
 export function createPairedPreviews(options: {
   root: string
+  files: OwnerFiles
   reposDir: string
   apps: Apps
   store: TedStore
@@ -92,18 +93,16 @@ export function createPairedPreviews(options: {
       await options.apps.stop(taskId, refOf(repo, repo.apps[0]), { runId: preview.runId })
     }
     live.delete(taskId)
-    await removeCopy(preview.copies, options.root, taskId)
+    await options.files.remove({ kind: 'copy', root: options.root, name: taskId }, preview.copies)
   }
 
   async function removeStale(taskId: string, factory: StoredFactory): Promise<void> {
     const folder = await taskFolder(options.root, taskId)
     if (!folder || !(await lstat(folder).catch(() => undefined))?.isDirectory()) return
     const worktree = path.join(folder, desktopSource)
-    await removeCopy(
-      [{ clone: clonePath(options.reposDir, factory), worktree }],
-      options.root,
-      taskId,
-    )
+    await options.files.remove({ kind: 'copy', root: options.root, name: taskId }, [
+      { clone: clonePath(options.reposDir, factory), worktree },
+    ])
   }
 
   async function prepare(input: PreviewRequest): Promise<Preview> {
@@ -199,7 +198,7 @@ export function createPairedPreviews(options: {
         ],
       }
     } catch (error) {
-      await removeCopy(copies, options.root, taskId)
+      await options.files.remove({ kind: 'copy', root: options.root, name: taskId }, copies)
       if (error instanceof SetupFailed) throw new RequestError(409, error.message)
       throw error
     }
