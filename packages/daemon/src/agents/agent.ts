@@ -103,6 +103,7 @@ export interface AgentHealthSpec {
   authArgs: string[]
   auth(result: { code: number | null; stdout: string; stderr: string }): AuthCheck
   signIn(env: NodeJS.ProcessEnv): string
+  signInStamp?(env: NodeJS.ProcessEnv): string | undefined
   update: string
   install: string
   ignoresOfflineAndLimits?: boolean

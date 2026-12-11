@@ -1426,7 +1426,11 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
           void waitForStart(id, 0, () => {
             killSpawnedHostGroup(host)
           })
-            .catch((error: unknown) => console.error('The Run host did not start:', error))
+            .catch((error: unknown) => {
+              console.error('The Run host did not start:', error)
+              if (parentRunId !== undefined)
+                store.failRun(id, error instanceof Error ? error.message : String(error))
+            })
             .finally(release)
           return run
         } finally {

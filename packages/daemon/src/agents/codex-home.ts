@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 function plainFolder(folder: string): void {
@@ -50,4 +50,9 @@ export function rememberCodexSession(home: string, id: string): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !plainFile(file)) throw error
   }
+}
+
+export function codexSignInStamp(home: string): string | undefined {
+  const found = statSync(path.join(home, 'auth.json'), { throwIfNoEntry: false })
+  return found === undefined ? undefined : String(found.mtimeMs)
 }
