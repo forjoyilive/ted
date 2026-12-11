@@ -19,6 +19,7 @@ import type { Agents } from '../agents/index.ts'
 import { RequestError } from '../errors.ts'
 import * as git from '../git.ts'
 import { promptGuidance } from '../guidance.ts'
+import { redactSecrets } from '../redact.ts'
 import { resolveReference } from '../references.ts'
 import type { RunManager } from '../runs/run-manager.ts'
 import type {
@@ -205,7 +206,25 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
 
   function finalMessage(run: Run): string | undefined {
     const entries = agents.get(run.agent).chat(runs.output.entries(run.id), run.cwd)
-    return entries.findLast((e) => e.kind === 'agent')?.text
+    const turnStart = entries.findLastIndex((e) => e.kind === 'user')
+    return entries.slice(turnStart + 1).findLast((e) => e.kind === 'agent')?.text
+  }
+
+  function turnError(run: Run): string | undefined {
+    const agent = agents.get(run.agent)
+    let error: string | undefined
+    for (const e of runs.output.entries(run.id)) {
+      const failed = agent.turnErrorFrom(e.line)
+      if (failed !== undefined) error = failed
+      else if (agent.acceptedTextFrom(e.line) !== undefined || agent.agentTextFrom(e.line)) {
+        error = undefined
+      }
+    }
+    return error === undefined ? undefined : redactSecrets(error)
+  }
+
+  function reported(run: Run): boolean {
+    return run.failure === undefined && finalMessage(run) !== undefined && !turnError(run)
   }
 
   function ownWorktree(
@@ -310,7 +329,8 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     if (store.subAgentRequests().some((r) => r.id === runId)) return true
     const run = store.getRun(runId)
     if (!run || run.failure !== undefined) return false
-    return run.state !== 'finished' || finalMessage(run) !== undefined
+    if (run.state === 'working' || run.state === 'waiting' || awaitingTurn.has(run.id)) return true
+    return reported(run)
   }
 
   function validateReviewer(task: StoredTask): string | undefined {
@@ -368,11 +388,12 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       if (run.state === 'finished' && !endedBefore && !ended.has(run.id)) return undefined
       if (run.state === 'idle' && !turnEndedSinceSend(run)) return undefined
       const message = finalMessage(run)
+      const error = run.failure ?? turnError(run)
       return {
         ...describe(run),
         done: true,
         ...(message !== undefined && { message }),
-        ...(run.failure !== undefined && { error: run.failure }),
+        ...(error !== undefined && { error }),
       }
     }
     const now = check()
@@ -628,7 +649,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     },
     reviewed(runId) {
       const run = store.getRun(runId)
-      return run !== undefined && run.failure === undefined && finalMessage(run) !== undefined
+      return run !== undefined && reported(run)
     },
     visitReviewer: (task) => (validates(task.stage) ? validateReviewer(task) : undefined),
     requestForTed(task, { name, prompt, choice, purpose }) {

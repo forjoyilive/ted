@@ -154,6 +154,7 @@ export interface Agent {
   boundaryFrom(line: string): boolean
   stateFrom(line: string): RunState | undefined
   turnFrom(line: string): 'started' | 'completed' | undefined
+  turnErrorFrom(line: string): string | undefined
   permissionPromptFrom(line: string, earlier: EarlierLine): PermissionPrompt | undefined
   permissionClosedFrom(line: string): string | undefined
   autoModeFrom(line: string): AutoModeSignal | undefined

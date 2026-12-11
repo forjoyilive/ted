@@ -18,6 +18,7 @@ import {
   type UsageSignal,
   withoutCredentials,
 } from './agent.ts'
+import { parseObject, str } from './chat-entries.ts'
 import { claudeChat, claudeChatFrom, isInterruptNote } from './claude-chat.ts'
 
 const stateByHook: Record<string, RunState> = {
@@ -368,6 +369,21 @@ export function claudeAgent(binary: string, platform: NodeJS.Platform = process.
       if (message?.type === 'user' && textParts(message.message?.content) !== undefined)
         return 'started'
       return undefined
+    },
+    turnErrorFrom(line) {
+      const message = parseObject(line)
+      if (message?.type !== 'result') return undefined
+      const subtype = str(message.subtype)
+      const failedSubtype = subtype.startsWith('error') ? subtype : ''
+      const reason = str(message.terminal_reason)
+      if (message.is_error !== true && failedSubtype === '') return undefined
+      if (reason.startsWith('aborted')) return undefined
+      return (
+        str(message.result) ||
+        failedSubtype ||
+        reason ||
+        'Claude Code ended the turn with an error it didn’t describe'
+      )
     },
     acceptedTextFrom(line) {
       const message = parse(line)

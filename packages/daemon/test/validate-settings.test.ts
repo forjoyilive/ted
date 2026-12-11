@@ -717,12 +717,17 @@ describe('the texts Ted writes for a round', () => {
 
 describe('stages.validate.sub_agents', () => {
   test(
-    'true lets the Task Lead start another sub-agent in Validate, and the visit still gets one reviewer',
+    'true lets the Task Lead start another sub-agent in Validate, and the visit still gets one reviewer that reported',
     async () => {
       const client = await start({
         '.ted/workflow.yaml': `${flow}stages:\n  validate: { max_back: 5, loop_check: false, sub_agents: true }\n`,
       })
       const prompt = await promptFile()
+      const broken = path.join(scratch, 'broken-review.md')
+      await writeFile(
+        broken,
+        `# Review the whole branch\n\n${steps({ emit: { type: 'result', subtype: 'success', is_error: true, result: 'API Error: 500 Internal server error' } })}\n`,
+      )
       const task = await startTask(
         client,
         [
@@ -731,6 +736,8 @@ describe('stages.validate.sub_agents', () => {
           '1|2) ted outcome advance;;',
           `3) plain=$(ted run start --agent claude --name 'Slow tests' --prompt-file ${prompt});`,
           `ted run wait "$(echo "$plain" | ${runIdOf})";`,
+          `bad=$(ted run start --reviewer --prompt-file ${broken});`,
+          `echo "BROKEN: $(ted run wait "$(echo "$bad" | ${runIdOf})" 2>&1; echo "code $?")";`,
           review(prompt),
           `echo "SECOND: $(ted run start --reviewer --prompt-file ${prompt} 2>&1)";`,
           `echo "FLAGS: $(ted run start --reviewer --agent codex --prompt-file ${prompt} 2>&1)";`,
@@ -741,6 +748,9 @@ describe('stages.validate.sub_agents', () => {
       await waitForStage(client, task, 'review')
 
       const output = await outputWith(client, task, 'FLAGS:')
+      expect(output).toMatch(
+        /BROKEN: ted: sub-agent “Reviewer · Validate” failed: API Error: 500 Internal server error\s+code 1/,
+      )
       expect(output).toMatch(/SECOND: .*this Validate visit already has its reviewer \(Run /)
       expect(output).toMatch(/FLAGS: .*come from the `reviewer` setting/)
       const runs = await taskRuns(client, task)
@@ -749,7 +759,7 @@ describe('stages.validate.sub_agents', () => {
       expect(userMessages(await client.getRun(plain?.id ?? ''))[0]).toContain(
         '# Your instructions from the Task Lead of NB-1',
       )
-      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(1)
+      expect(runs.filter((r) => r.name === 'Reviewer · Validate')).toHaveLength(2)
     },
     slow,
   )

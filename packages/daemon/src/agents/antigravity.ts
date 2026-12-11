@@ -201,6 +201,12 @@ export function antigravityAgent(binary: string): Agent {
     costOf: () => undefined,
     costLine: () => false,
     tokensFrom: () => undefined,
+    turnErrorFrom(line) {
+      const event = parseObject(line)
+      return event?.ted_antigravity === 'error'
+        ? str(event.message) || 'Antigravity failed'
+        : undefined
+    },
     problemFrom(line) {
       const event = parseObject(line)
       return event?.ted_antigravity === 'error' &&

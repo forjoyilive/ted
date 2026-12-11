@@ -122,6 +122,13 @@ export function piAgent(binary: string, home?: string): Agent {
       return /^[\w-]+$/.test(id) ? id : undefined
     },
     sessionContinuedFrom: (line) => piLine(line)?.ted_pi === 'session',
+    turnErrorFrom(line) {
+      const event = piLine(line)
+      if (!event) return undefined
+      const assistant = piAssistant(event)
+      if (assistant) return piErrorText(assistant)
+      return event.ted_pi === 'error' ? piText(event.message) || 'Pi failed' : undefined
+    },
     problemFrom(line) {
       const event = piLine(line)
       if (!event) return undefined
