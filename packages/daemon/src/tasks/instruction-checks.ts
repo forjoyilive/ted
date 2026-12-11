@@ -198,6 +198,21 @@ function waitsFor(question: Comment): AgentKind | undefined {
   return agentKinds.find((agent) => question.choices?.includes(providerWaitChoice(agent)))
 }
 
+export function providerWaitAnswered(
+  comments: readonly Comment[],
+  since: string,
+): string | undefined {
+  return comments.findLast((comment) => {
+    const agent = comment.purpose?.kind === 'check-report' ? waitsFor(comment) : undefined
+    return (
+      agent !== undefined &&
+      comment.createdAt >= since &&
+      comment.answer?.kind === 'answered' &&
+      comment.answer.choice === providerWaitChoice(agent)
+    )
+  })?.id
+}
+
 export function createInstructionChecks(deps: InstructionCheckDeps) {
   const { store, subAgents } = deps
   const questions = createCheckQuestions(deps)
@@ -505,6 +520,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         : 'interrupted'
     }
     const paused = await deps.providerPaused(agent, true)
+    if (paused === undefined && missing.trouble?.cause === 'paused') return 'retry'
     const question =
       earlier ?? store.postComment(providerQuestion(task, missing, agent, paused !== undefined))
     const race = new AbortController()

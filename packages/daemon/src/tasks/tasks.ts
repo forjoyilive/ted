@@ -423,6 +423,7 @@ import {
   createInstructionChecks,
   firstReportLog,
   type InstructionCheck,
+  providerWaitAnswered,
 } from './instruction-checks.ts'
 import {
   type AutomationIntake,
@@ -9548,8 +9549,9 @@ export function createTasks(options: {
     memoryKilled: checkKilledForMemory,
     runInstruction: instructionChecks.attempt,
     reportMissing: instructionChecks.ask,
-    reportAsked: (taskId) =>
-      openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id,
+    reportAsked: (taskId, since) =>
+      openRequests(taskId).find((comment) => comment.purpose?.kind === 'check-report')?.id ??
+      providerWaitAnswered(store.listComments(taskId), since),
     takeCheckSlot: async (taskId, checkRunId) => {
       const wait = new AbortController()
       checkWaits.set(taskId, wait)

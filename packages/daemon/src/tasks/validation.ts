@@ -80,7 +80,7 @@ interface ValidationOptions {
     missing: NonNullable<CheckRunnerResult['missing']>,
     asked?: string,
   ): Promise<'retry' | 'failed' | 'interrupted'>
-  reportAsked(taskId: string): string | undefined
+  reportAsked(taskId: string, since: string): string | undefined
   takeCheckSlot(taskId: string, checkRunId: string): Promise<(() => void) | undefined>
   checkCpus(): number
   checkLog(task: Task, id: string, position: number): string
@@ -1410,7 +1410,7 @@ export function createValidation(options: ValidationOptions) {
       const task = store.getTask(checkRun.taskId)
       const awaited = task && !skip.has(task.id) ? awaitedReport(task) : undefined
       if (task && awaited?.run.id === checkRun.id) {
-        const asked = options.reportAsked(task.id)
+        const asked = options.reportAsked(task.id, awaited.run.startedAt)
         options.setChecking(task.id, true)
         options.recover(
           task.id,
