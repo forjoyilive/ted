@@ -103,6 +103,7 @@ export interface AgentHealthSpec {
   authArgs: string[]
   auth(result: { code: number | null; stdout: string; stderr: string }): AuthCheck
   signIn(env: NodeJS.ProcessEnv): string
+  signInStamp?(env: NodeJS.ProcessEnv): string | undefined
   update: string
   install: string
   ignoresOfflineAndLimits?: boolean
@@ -154,6 +155,7 @@ export interface Agent {
   boundaryFrom(line: string): boolean
   stateFrom(line: string): RunState | undefined
   turnFrom(line: string): 'started' | 'completed' | undefined
+  turnErrorFrom(line: string): string | undefined
   permissionPromptFrom(line: string, earlier: EarlierLine): PermissionPrompt | undefined
   permissionClosedFrom(line: string): string | undefined
   autoModeFrom(line: string): AutoModeSignal | undefined

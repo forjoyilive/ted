@@ -426,19 +426,35 @@ describe('sub-agents', () => {
     expect(runs.filter((r) => r.role === 'sub-agent')).toHaveLength(0)
   })
 
-  test('a failed sub-agent is reported to the Task Lead, with no Inbox item', async () => {
+  test('a failed sub-agent, or one that can’t sign in, is reported to the Task Lead, with no Inbox item', async () => {
     const client = await startTed()
     const prompt = await promptFile('crash.md', 'Crasher', { say: 'Trying' }, { exit: 3 })
+    const signedOut = await promptFile(
+      'signed-out.md',
+      'Signed out',
+      { authError: true },
+      { waitFor: path.join(scratch, 'never') },
+    )
     const task = await startTask(
       client,
-      steps({ run: ['sh', '-c', startAndWait(`--prompt-file ${prompt}`)] }, { endTurn: true }),
+      steps(
+        { run: ['sh', '-c', startAndWait(`--prompt-file ${prompt}`)] },
+        { run: ['sh', '-c', startAndWait(`--agent codex --prompt-file ${signedOut}`)] },
+        { endTurn: true },
+      ),
     )
-    const [result] = await waitForResults(client, task, 1)
+    const [result, signIn] = await waitForResults(client, task, 2)
     expect(result?.code).toBe(1)
     expect(result?.stderr).toMatch(/sub-agent “Crasher” failed/)
     expect(result?.stdout).toMatch(/Trying/)
+    expect(signIn?.code).toBe(1)
+    expect(signIn?.stderr).toContain('sub-agent “Signed out” failed')
+    expect(signIn?.stderr).toContain('Codex needs signing in again')
     const runs = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
-    expect(runs.find((r) => r.role === 'sub-agent')?.state).toBe('finished')
+    expect(runs.filter((r) => r.role === 'sub-agent').map((r) => r.state)).toEqual([
+      'finished',
+      'finished',
+    ])
     expect(await client.ok<unknown[]>('GET', '/inbox')).toEqual([])
   })
 
@@ -466,6 +482,54 @@ describe('sub-agents', () => {
     )
     const [result] = await waitForResults(client, task, 1)
     expect(result?.stdout.split('\n').slice(1)).toEqual(['First answer', 'Second answer', ''])
+  })
+
+  test('ted run wait exits 1 and says why when a turn ends with no final message or fails, first or after a follow-up', async () => {
+    const client = await startTed()
+    const silent = await promptFile('silent.md', 'Silent', { endTurn: true })
+    const broken = await promptFile(
+      'broken.md',
+      'Broken',
+      {
+        everyMessage: [
+          {
+            emit: {
+              type: 'result',
+              subtype: 'success',
+              is_error: true,
+              result: 'API Error: 500 Internal server error',
+            },
+          },
+        ],
+      },
+      { say: 'First answer' },
+      { endTurn: true },
+    )
+    const task = await startTask(
+      client,
+      steps(
+        { run: ['sh', '-c', startAndWait(`--prompt-file ${silent}`)] },
+        {
+          run: [
+            'sh',
+            '-c',
+            `${startAndWait(`--prompt-file ${broken}`)} || exit 9; id=$(echo "$out" | ${runIdOf}); ted run send "$id" "And then?" >/dev/null && ted run wait "$id"`,
+          ],
+        },
+        { endTurn: true },
+      ),
+    )
+    const [quiet, failed] = await waitForResults(client, task, 2)
+    expect(quiet?.code).toBe(1)
+    expect(quiet?.stdout.split('\n').slice(1)).toEqual([''])
+    expect(quiet?.stderr).toContain(
+      'ted: sub-agent “Silent” ended its turn without a final message',
+    )
+    expect(failed?.code).toBe(1)
+    expect(failed?.stdout.split('\n').slice(1)).toEqual(['First answer', ''])
+    expect(failed?.stderr).toContain(
+      'ted: sub-agent “Broken” failed: API Error: 500 Internal server error',
+    )
   })
 
   test('the human stops a sub-agent, and the waiting Task Lead hears it', async () => {

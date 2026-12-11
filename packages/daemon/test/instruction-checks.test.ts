@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -17,6 +17,7 @@ import {
   reportResult,
 } from '../src/tasks/instruction-checks.ts'
 import { answerTaskRequest } from '../src/tasks/request-answers.ts'
+import type { AgentTrouble } from '../src/tasks/sub-agents.ts'
 import type { WorktreeReads } from '../src/tasks/worktree-reads.ts'
 import type { CheckSettings } from '../src/workflow/check.ts'
 
@@ -177,7 +178,10 @@ describe('an instruction Check with no verdict', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  function setUp(replies: Reply[], options: { running?: boolean; failedSaves?: number } = {}) {
+  function setUp(
+    replies: Reply[],
+    options: { running?: boolean; failedSaves?: number; trouble?: AgentTrouble } = {},
+  ) {
     let failedSaves = options.failedSaves ?? 0
     const requested: string[] = []
     const stopping = new AbortController()
@@ -209,6 +213,7 @@ describe('an instruction Check with no verdict', () => {
           return next ? next(runId) : new Promise(() => undefined)
         },
         cancelForCheck: async () => undefined,
+        trouble: () => options.trouble,
       },
       choose: async () => ({ lead: { agent: 'claude' } }),
       repos: async () => [{ name: 'repo', worktree: repo, baseBranch: 'main' }],
@@ -282,6 +287,43 @@ describe('an instruction Check with no verdict', () => {
     const outcome = await checks.attempt(task, checkRun(timeout).input)
     expect(requested).toEqual(['run-1'])
     expect(outcome).toMatchObject({ kind: 'missing', retryable: false })
+  })
+
+  test('an agent that couldn’t sign in isn’t retried, and the report names the reason', async () => {
+    const trouble: AgentTrouble = {
+      cause: 'sign-in',
+      reason: 'Codex couldn’t sign in. Sign in to Codex again under Settings → Providers',
+    }
+    const { checks, requested } = setUp([reply(''), reply('')], { trouble })
+    const outcome = await checks.attempt(task, checkRun().input)
+    expect(requested).toEqual(['run-1'])
+    expect(outcome).toMatchObject({
+      kind: 'missing',
+      reason: `Ted couldn’t run its agent: ${trouble.reason}`,
+      retryable: false,
+    })
+    expect(await readFile(log, 'utf8')).toContain(
+      `No report: Ted couldn’t run its agent: ${trouble.reason}.`,
+    )
+  })
+
+  test('a Run that failed to start is retried once, with its error as the reason', async () => {
+    const failed: Reply = async (runId) => ({
+      id: runId,
+      name: 'Check',
+      agent: 'codex',
+      state: 'failed',
+      done: true,
+      error: 'The agent did not start; Ted stopped its host and agent',
+    })
+    const { checks, requested } = setUp([failed, failed])
+    const { run, input } = checkRun()
+    const outcome = await checks.attempt(task, input)
+    expect(requested).toEqual(['run-1', 'run-2'])
+    expect(store.getCheckRun(run.id)?.checks[0]?.retried).toBe(
+      'its Run failed before it reported: The agent did not start; Ted stopped its host and agent',
+    )
+    expect(outcome).toMatchObject({ kind: 'missing', retryable: true })
   })
 
   test('a report-only agent that changed the worktree isn’t retried', async () => {
