@@ -76,6 +76,11 @@ export interface AgentHealthOptions {
   sandbox?: Pick<Sandbox, 'problem'>
 }
 
+interface RunSignOut {
+  stamp: string | undefined
+  tryNext: boolean
+}
+
 interface Limit {
   resetsAt?: string
   timer: NodeJS.Timeout
@@ -94,7 +99,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const watches = new Map<AgentKind, NodeJS.Timeout>()
   const limits = new Map<AgentKind, Limit>()
   const wrongKeys = new Map<AgentKind, string | undefined>()
-  const runSignOuts = new Map<AgentKind, string | undefined>()
+  const runSignOuts = new Map<AgentKind, RunSignOut>()
   const usage = new Map<AgentKind, PlanUsage>()
   const usageTimers = new Map<AgentKind, NodeJS.Timeout>()
   const usageReads = new Set<AbortController>()
@@ -126,6 +131,10 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const billing = (kind: AgentKind): Billing =>
     isBilledAgent(kind) ? store.settings().billing[kind] : 'subscription'
   const pausesFor = (kind: AgentKind) => agents.get(kind).health.ignoresOfflineAndLimits !== true
+  for (const kind of agentKinds) {
+    if (store.agentPauses()[kind] === pausedReason(kind, 'signed-out', undefined, store.settings()))
+      runSignOuts.set(kind, { stamp: signInStamp(kind), tryNext: false })
+  }
 
   function fixFor(kind: AgentKind, state: AgentHealthState): FixCommand | undefined {
     const spec = agents.get(kind).health
@@ -317,14 +326,24 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
     return agent.health.signInStamp?.(agent.environment(options.runEnv(), billing(kind)))
   }
 
+  function trySignIn(kind: AgentKind): void {
+    const signOut = runSignOuts.get(kind)
+    if (!signOut) return
+    runSignOuts.set(kind, { stamp: signInStamp(kind), tryNext: false })
+    if (![...probeListeners].some((listener) => listener(kind))) runSignOuts.delete(kind)
+  }
+
   function apply(health: AgentHealth): AgentHealth {
     inspected.set(health.agent, health)
+    const signOut = runSignOuts.get(health.agent)
     if (
-      runSignOuts.has(health.agent) &&
-      agents.get(health.agent).health.signInStamp !== undefined &&
-      signInStamp(health.agent) !== runSignOuts.get(health.agent)
+      signOut &&
+      health.state === 'ready' &&
+      (signOut.tryNext ||
+        (agents.get(health.agent).health.signInStamp !== undefined &&
+          signInStamp(health.agent) !== signOut.stamp))
     )
-      runSignOuts.delete(health.agent)
+      trySignIn(health.agent)
     const { version } = health
     if (version !== undefined)
       for (const listener of versionListeners) listener(health.agent, version)
@@ -450,7 +469,9 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       for (const kind of kinds) {
         if (!enabled(kind) && !retained(kind)) continue
         wrongKeys.delete(kind)
-        runSignOuts.delete(kind)
+        const signOut = runSignOuts.get(kind)
+        if (signOut && agents.get(kind).health.signInStamp === undefined)
+          runSignOuts.set(kind, { ...signOut, tryNext: true })
       }
     }
     return Promise.all(
@@ -601,7 +622,6 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   async function fix(kind: AgentKind): Promise<AgentHealth> {
     const health = latest.get(kind) ?? (await checkOne(kind))
     if (!health.fix) throw new RequestError(409, `${health.reason ?? 'This Provider'} needs no fix`)
-    if (agents.get(kind).health.signInStamp === undefined) runSignOuts.delete(kind)
     await options
       .openTerminal(health.fix.command, environment.current())
       .catch((error: unknown) => {
@@ -623,12 +643,14 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       return fresh || (await checkOne(kind)).state === 'ready'
     },
     authFailed(kind) {
-      runSignOuts.set(kind, signInStamp(kind))
+      runSignOuts.set(kind, { stamp: signInStamp(kind), tryNext: false })
       checkOne(kind).catch((error: unknown) => console.error('agent health check failed:', error))
     },
     limited,
     usable(kind) {
+      const signedIn = runSignOuts.delete(kind)
       clearLimit(kind)
+      if (signedIn && inspected.has(kind)) publish(kind)
     },
     credentialReported(kind, report) {
       if (report.billing !== 'api-key' || billing(kind) !== 'subscription') return false

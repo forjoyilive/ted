@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -55,7 +55,13 @@ const setStub = (
 ) => writeFile(path.join(home, `stub-${agent}.json`), JSON.stringify(state))
 
 async function start(
-  options: { codex?: boolean; antigravity?: boolean; pi?: boolean; online?: () => boolean } = {},
+  options: {
+    codex?: boolean
+    antigravity?: boolean
+    pi?: boolean
+    online?: () => boolean
+    restart?: boolean
+  } = {},
 ) {
   const online = options.online
   daemon = await startDaemon({
@@ -84,7 +90,7 @@ async function start(
     if (res.status >= 300) throw new Error(`${method} ${route}: ${JSON.stringify(res.body)}`)
     return res.body as T
   }
-  await ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'NB' })
+  if (!options.restart) await ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'NB' })
   return { ...client, ok }
 }
 
@@ -188,7 +194,7 @@ describe('Agent health', () => {
     const banner = await waitUntil(() => agentBanner(client, 'claude'), 'the Claude banner')
     expect(banner).toMatchObject({
       severity: 'stops-work',
-      text: 'Claude Code is signed out',
+      text: 'Claude Code isn’t signed in',
       action: { label: 'Fix', section: 'agents' },
     })
 
@@ -197,7 +203,7 @@ describe('Agent health', () => {
       const t = await getTask(client, claudeTask.id)
       return t?.status?.kind === 'paused' ? t : undefined
     }, 'the Claude Task to pause')
-    expect(paused.status).toEqual({ kind: 'paused', reason: 'Claude Code is signed out' })
+    expect(paused.status).toEqual({ kind: 'paused', reason: 'Claude Code isn’t signed in' })
     expect(paused.activity).toBe('Queued · 1st')
     expect(paused.leadRunId).toBeUndefined()
 
@@ -223,31 +229,71 @@ describe('Agent health', () => {
     )
   })
 
-  test('a Codex Run that can’t sign in marks Codex signed out until its sign-in file changes', async () => {
-    const client = await start({ codex: true })
+  test('a Codex Run that can’t sign in keeps Codex signed out until sign-in changes or a Run gets through', async () => {
+    const auth = async (refresh: string, at: string) => {
+      await mkdir(path.join(home, 'codex'), { recursive: true })
+      await writeFile(
+        path.join(home, 'codex', 'auth.json'),
+        JSON.stringify({ tokens: { refresh_token: refresh }, last_refresh: at }),
+      )
+    }
+    let client = await start({ codex: true })
+    await auth('first', '1')
     await waitUntil(
       async () => (await healthOf(client, 'codex'))?.state === 'ready',
       'Codex to be ready',
     )
+    const codexState = async () =>
+      (await client.ok<AgentHealth[]>('POST', '/agents/health/check')).find(
+        (h) => h.agent === 'codex',
+      )?.state
+    const failSignIn = async () => {
+      const run = await client.ok<{ id: string }>('POST', '/dev/runs', {
+        agent: 'codex',
+        cwd: scratch,
+        prompt: steps({ authError: true, failTurn: true }, { exit: 1 }),
+      })
+      await waitUntil(
+        async () => (await client.getRun(run.id)).run.state === 'finished' || undefined,
+        'the failed Run to finish',
+      )
+    }
 
-    await client.ok('POST', '/dev/runs', {
-      agent: 'codex',
-      cwd: scratch,
-      prompt: steps({ authError: true }, { exit: 1 }),
-    })
+    await failSignIn()
     const banner = await waitUntil(() => agentBanner(client, 'codex'), 'the Codex banner')
-    expect(banner.text).toMatch(/^Codex is signed out/)
+    expect(banner.text).toMatch(/^Codex isn’t signed in/)
     expect(await healthOf(client, 'codex')).toMatchObject({
       state: 'signed-out',
       fix: { label: 'Sign in' },
     })
 
+    await auth('first', '2')
+    expect(await codexState()).toBe('signed-out')
     await client.ok('POST', `/banners/${encodeURIComponent(banner.id)}/action`)
     expect(opened.at(-1)).toContain('codex login')
-    await writeFile(path.join(home, 'codex', 'auth.json'), '{}')
+    expect(await codexState()).toBe('signed-out')
+
+    await daemon?.stop()
+    client = await start({ codex: true, restart: true })
+    expect(await codexState()).toBe('signed-out')
+
+    await auth('second', '3')
+    expect(await codexState()).toBe('ready')
+    expect(await agentBanner(client, 'codex')).toBeUndefined()
+
+    await failSignIn()
     await waitUntil(
-      async () => (await healthOf(client, 'codex'))?.state === 'ready',
-      'Codex to be ready after signing in',
+      async () => (await healthOf(client, 'codex'))?.state === 'signed-out' || undefined,
+      'Codex to be signed out again',
+    )
+    await client.ok('POST', '/dev/runs', {
+      agent: 'codex',
+      cwd: scratch,
+      prompt: steps({ say: 'signed in' }, { endTurn: true }),
+    })
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
+      'Codex to be ready once a Run gets past sign-in',
     )
   })
 
@@ -311,12 +357,12 @@ describe('Agent health', () => {
       const t = await getTask(client, task.id)
       return t?.status?.kind === 'paused' ? t : undefined
     }, 'the Task to pause')
-    expect(held.status).toEqual({ kind: 'paused', reason: 'Claude Code is signed out' })
+    expect(held.status).toEqual({ kind: 'paused', reason: 'Claude Code isn’t signed in' })
     const banner = await waitUntil(async () => {
       const b = await agentBanner(client, 'claude')
       return b?.text.endsWith('1 Run paused') ? b : undefined
     }, 'the banner to count the held Run')
-    expect(banner.text).toBe('Claude Code is signed out · 1 Run paused')
+    expect(banner.text).toBe('Claude Code isn’t signed in · 1 Run paused')
     await expect
       .poll(() => client.ok<{ runs: { active: number; queued: number } }>('GET', '/activity'))
       .toMatchObject({ runs: { active: 0, queued: 1 } })

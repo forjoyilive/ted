@@ -18,7 +18,7 @@ type Step =
   | { legacyApproval: unknown[]; extra?: Record<string, unknown> }
   | { endTurn: true }
   | { exit: number }
-  | { authError: true }
+  | { authError: true; failTurn?: true }
   | { notify: string; params: Record<string, unknown> }
   | { tool: true }
   | { lateFromInterrupted: true }
@@ -125,12 +125,16 @@ async function runStep(step: Step, turn = turnNumber): Promise<void> {
     })
   } else if ('notify' in step) notify(step.notify, { threadId, turnId, ...step.params })
   else if ('authError' in step) {
-    notify('error', {
-      threadId,
-      turnId,
-      willRetry: false,
-      error: { message: 'unauthorized', codexErrorInfo: 'unauthorized' },
-    })
+    const error = { message: 'unauthorized', codexErrorInfo: 'unauthorized' }
+    notify('error', { threadId, turnId, willRetry: false, error })
+    if (step.failTurn) {
+      turnActive = false
+      notify('turn/completed', {
+        threadId,
+        turn: { id: turnId, status: 'failed', items: [], error },
+      })
+      status({ type: 'idle' })
+    }
   } else if ('say' in step) say(step.say, turnId)
   else if ('lines' in step) {
     for (let i = 1; i <= step.lines; i++) {

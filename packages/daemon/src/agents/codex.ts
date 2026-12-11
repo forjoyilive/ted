@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   type Billing,
@@ -200,6 +201,14 @@ function codexAuth({
   if (/api key/i.test(text))
     return { signedIn: true, account: 'Signed in with an API key', billing: 'api-key' }
   return { signedIn: true }
+}
+
+function shellFolder(folder: string, home: string | undefined): string {
+  if (home === undefined || home === '') return shellQuote(folder)
+  const rest = path.relative(path.resolve(home), folder)
+  return /^[A-Za-z0-9._-][A-Za-z0-9._/-]*$/.test(rest) && !rest.startsWith('..')
+    ? `"$HOME/${rest}"`
+    : shellQuote(folder)
 }
 
 function isUnauthorized(error: unknown): boolean {
@@ -694,8 +703,8 @@ export function codexAgent(
       authArgs: ['login', 'status'],
       auth: codexAuth,
       signIn: (env) => {
-        const folder = codexHome(home ?? tedHome(env))
-        return `env CODEX_HOME=${shellQuote(folder)} CODEX_SQLITE_HOME=${shellQuote(folder)} codex login`
+        const folder = shellFolder(codexHome(home ?? tedHome(env)), env.HOME)
+        return `env CODEX_HOME=${folder} CODEX_SQLITE_HOME=${folder} codex login`
       },
       signInStamp: (env) => codexSignInStamp(codexHome(home ?? tedHome(env))),
       update: 'codex update',

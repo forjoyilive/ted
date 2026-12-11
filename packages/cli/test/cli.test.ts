@@ -715,15 +715,17 @@ describe('ted status and ted doctor', () => {
     expect(stdout).toContain('No problems.')
   })
 
-  test('status and doctor print every active banner, dismissed or not', async () => {
+  test('status and doctor print every active banner, dismissed or not, and how to sign in', async () => {
     const origin = await makeOriginRepo(path.join(home, 'origin'))
+    await writeFile(path.join(home, 'stub-claude.json'), JSON.stringify({ signedIn: false }))
     const app = await startAsApp()
     await app.addFactory({ repo: origin, key: 'NB' })
-    const [banner] = await app.listBanners()
+    await app.checkAgentHealth()
+    const banner = (await app.listBanners()).find((b) => b.text.startsWith('No checks'))
     await app.dismissBanner(banner?.id ?? '')
 
     const status = (await ted(['status'])).stdout
-    expect(status).toContain('1 problem:')
+    expect(status).toContain('Claude Code isn’t signed in. To sign in, run: claude auth login')
     expect(status).toMatch(
       /Warning {2}widgets {2}No checks set up · Validate relies on the agent alone {2}\[Open Configuration\] {2}\(dismissed until /,
     )
@@ -733,6 +735,9 @@ describe('ted status and ted doctor', () => {
     expect(doctor.stdout).toMatch(/✓ gh 2\.89\.0 · .*stub-gh\.ts/)
     expect(doctor.stdout).toContain('✓ github.com · signed in as stub-user')
     expect(doctor.stdout).toContain('No checks set up · Validate relies on the agent alone')
+    expect(doctor.stdout).toContain(
+      'Claude Code isn’t signed in. To sign in, run: claude auth login',
+    )
   })
 
   test('doctor fails when a problem stops work', async () => {

@@ -13,6 +13,7 @@ import { afterAll, describe, expect, test, vi } from 'vitest'
 import { parseStartSubAgentRequest } from '../../protocol/src/run-parsers.ts'
 import { antigravityAgent } from '../src/agents/antigravity.ts'
 import { type AntigravityPlan, drive } from '../src/agents/antigravity-driver.ts'
+import { codexSignInStamp } from '../src/agents/codex-home.ts'
 import { createAgents } from '../src/agents/index.ts'
 import { piAgent } from '../src/agents/pi.ts'
 import { drive as piDrive } from '../src/agents/pi-driver.ts'
@@ -102,6 +103,62 @@ describe('agent kinds', () => {
       expect(JSON.parse(codex.input).textOnly).toBe(true)
     },
   )
+
+  test('Codex’s expired refresh token is a sign-in failure, not usable output', () => {
+    const codex = agents.get('codex')
+    const error = {
+      message:
+        'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.',
+      codexErrorInfo: 'unauthorized',
+    }
+    const errorLine = JSON.stringify({
+      method: 'error',
+      params: { error, willRetry: false, threadId: 't', turnId: 'u' },
+    })
+    const turnLine = JSON.stringify({
+      method: 'turn/completed',
+      params: { threadId: 't', turn: { id: 'u', status: 'failed', items: [], error } },
+    })
+    expect(codex.authErrorFrom(errorLine)).toBe(true)
+    expect(codex.authErrorFrom(turnLine)).toBe(true)
+  })
+
+  test('Codex’s sign-in command names Ted’s Codex folder from $HOME', () => {
+    const signIn = agents.get('codex').health.signIn
+    const parent = path.dirname(home)
+    const folder = `"$HOME/${path.basename(home)}/codex"`
+    expect(signIn({ HOME: parent })).toBe(
+      `env CODEX_HOME=${folder} CODEX_SQLITE_HOME=${folder} codex login`,
+    )
+    const quoted = `'${path.join(home, 'codex')}'`
+    expect(signIn({ HOME: '/somewhere/else' })).toBe(
+      `env CODEX_HOME=${quoted} CODEX_SQLITE_HOME=${quoted} codex login`,
+    )
+  })
+
+  test('Codex’s sign-in stamp changes with the refresh token, not with other fields', async () => {
+    const folder = await mkdtemp(path.join(tmpdir(), 'ted-codex-stamp-'))
+    try {
+      expect(codexSignInStamp(folder)).toBeUndefined()
+      const auth = (refresh: string, at: string) =>
+        writeFile(
+          path.join(folder, 'auth.json'),
+          JSON.stringify({
+            tokens: { refresh_token: refresh, access_token: at },
+            last_refresh: at,
+          }),
+        )
+      await auth('first', '1')
+      const first = codexSignInStamp(folder)
+      await auth('first', '2')
+      expect(codexSignInStamp(folder)).toBe(first)
+      await auth('second', '2')
+      expect(codexSignInStamp(folder)).not.toBe(first)
+      expect(codexSignInStamp(folder)).not.toContain('second')
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
 
   test('turn signals distinguish completed work from an idle thread', () => {
     const claude = agents.get('claude')
