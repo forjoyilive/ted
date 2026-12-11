@@ -730,7 +730,13 @@ describe('ted status and ted doctor', () => {
       /Warning +widgets +No checks set up · Validate relies on the agent alone {2}\[Open Configuration\] {2}\(dismissed until /,
     )
 
-    const doctor = await ted(['doctor'])
+    const doctor: { code?: number; stdout: string } = await ted(['doctor']).then(
+      () => {
+        throw new Error('doctor should fail while Claude Code is signed out')
+      },
+      (error: { code?: number; stdout: string }) => error,
+    )
+    expect(doctor.code).toBe(1)
     expect(doctor.stdout).toMatch(/[✓!] git \d/)
     expect(doctor.stdout).toMatch(/✓ gh 2\.89\.0 · .*stub-gh\.ts/)
     expect(doctor.stdout).toContain('✓ github.com · signed in as stub-user')

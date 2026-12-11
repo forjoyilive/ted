@@ -531,7 +531,11 @@ test('Runs kept going still receive runtime authentication safeguards while the 
   const run = await client.ok<{ id: string }>('POST', '/dev/runs', {
     agent: 'claude',
     cwd: scratch,
-    prompt: steps({ waitFor: release }, { authError: true }),
+    prompt: steps(
+      { everyMessage: [{ say: 'Signed in again' }, { endTurn: true }] },
+      { waitFor: release },
+      { authError: true },
+    ),
   })
   await client.ok('POST', '/agents/availability', {
     agent: 'claude',
