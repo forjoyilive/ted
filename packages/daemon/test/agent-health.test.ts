@@ -326,12 +326,18 @@ describe('Agent health', () => {
     const go = path.join(scratch, 'go')
     const failsSignIn = steps({ waitFor: go }, { authError: true, failTurn: true })
     const leads: string[] = []
+    const taskOf = new Map<string, string>()
     for (const title of [failsSignIn, failsSignIn]) {
       const task = await startTask(client, title, 'codex')
-      leads.push(
-        await waitUntil(async () => (await getTask(client, task.id))?.leadRunId, 'a Codex Run'),
+      const lead = await waitUntil(
+        async () => (await getTask(client, task.id))?.leadRunId,
+        'a Codex Run',
       )
+      leads.push(lead)
+      taskOf.set(lead, task.id)
     }
+    const stopTaskOf = (run: string) =>
+      client.ok('POST', `/tasks/${encodeURIComponent(taskOf.get(run) ?? '')}/stop`)
     await writeFile(go, '')
     await waitUntil(
       async () => (await healthOf(client, 'codex'))?.state === 'signed-out' || undefined,
@@ -354,15 +360,15 @@ describe('Agent health', () => {
     const first = await waitUntil(() => tested([]), 'Ted to resume one Run as a test')
     expect((await healthOf(client, 'codex'))?.state).toBe('signed-out')
 
-    await client.ok('POST', `/runs/${encodeURIComponent(first)}/stop`)
+    await stopTaskOf(first)
     const second = await waitUntil(() => tested([first]), 'Ted to test the other Run')
     expect(second).not.toBe(first)
     expect((await healthOf(client, 'codex'))?.state).toBe('signed-out')
 
-    await client.ok('POST', `/runs/${encodeURIComponent(second)}/stop`)
+    await stopTaskOf(second)
     await waitUntil(
       async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
-      'Codex to be ready for the queue once no stopped Run is left',
+      'Codex to be ready for the queue once no Run stopped at sign-in is left',
     )
   })
 
