@@ -132,6 +132,111 @@ describe('agent kinds', () => {
     expect(claude.turnFrom(JSON.stringify({ type: 'result' }))).toBe('completed')
   })
 
+  test('each Provider reports a failed turn’s error, and nothing for a turn that ended well', () => {
+    const codex = agents.get('codex')
+    const claude = agents.get('claude')
+    const pi = agents.get('pi')
+    const antigravity = agents.get('antigravity')
+    const signedOut =
+      'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.'
+    expect(
+      codex.turnErrorFrom(
+        JSON.stringify({
+          method: 'turn/completed',
+          params: {
+            threadId: 't',
+            turn: {
+              id: 'turn-1',
+              items: [],
+              status: 'failed',
+              error: { message: signedOut, codexErrorInfo: 'unauthorized' },
+            },
+          },
+        }),
+      ),
+    ).toBe(signedOut)
+    expect(
+      codex.turnErrorFrom(
+        JSON.stringify({ method: 'turn/completed', params: { turn: { status: 'completed' } } }),
+      ),
+    ).toBeUndefined()
+    expect(
+      codex.turnErrorFrom(
+        JSON.stringify({ method: 'error', params: { error: { message: signedOut } } }),
+      ),
+    ).toBeUndefined()
+    expect(
+      claude.turnErrorFrom(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          is_error: true,
+          result: 'API Error: 500',
+        }),
+      ),
+    ).toBe('API Error: 500')
+    expect(
+      claude.turnErrorFrom(
+        JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: false }),
+      ),
+    ).toBe('error_max_turns')
+    expect(
+      claude.turnErrorFrom(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'success',
+          is_error: true,
+          terminal_reason: 'api_error',
+        }),
+      ),
+    ).toBe('api_error')
+    expect(
+      claude.turnErrorFrom(
+        JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Done' }),
+      ),
+    ).toBeUndefined()
+    expect(
+      claude.turnErrorFrom(
+        JSON.stringify({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: null,
+          terminal_reason: 'aborted_tools',
+        }),
+      ),
+    ).toBeUndefined()
+    expect(
+      pi.turnErrorFrom(
+        JSON.stringify({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            content: [],
+            stopReason: 'error',
+            errorMessage: '529 overloaded',
+          },
+        }),
+      ),
+    ).toBe('529 overloaded')
+    expect(
+      pi.turnErrorFrom(
+        JSON.stringify({
+          type: 'message_end',
+          message: { role: 'assistant', content: [], stopReason: 'stop' },
+        }),
+      ),
+    ).toBeUndefined()
+    expect(
+      antigravity.turnErrorFrom(
+        JSON.stringify({ ted_antigravity: 'error', message: 'No session' }),
+      ),
+    ).toBe('No session')
+    expect(
+      antigravity.turnErrorFrom(JSON.stringify({ ted_antigravity: 'completed', turn: 1 })),
+    ).toBeUndefined()
+  })
+
   test('a captured Claude interrupt ends the turn without starting one or adding accepted text', () => {
     const claude = agents.get('claude')
     const capture = fileURLToPath(

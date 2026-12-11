@@ -18,6 +18,7 @@ import {
   type UsageSignal,
   withoutCredentials,
 } from './agent.ts'
+import { parseObject, record, str } from './chat-entries.ts'
 import { codexChat, codexChatFrom } from './codex-chat.ts'
 import type { CodexPlan } from './codex-driver.ts'
 import { codexHome, codexSignInStamp, isolatedCodexSession } from './codex-home.ts'
@@ -589,6 +590,15 @@ export function codexAgent(
       if (message?.method === 'turn/started') return 'started'
       if (message?.method === 'turn/completed') return 'completed'
       return undefined
+    },
+    turnErrorFrom(line) {
+      const message = parseObject(line)
+      if (message?.method !== 'turn/completed') return undefined
+      const turn = record(record(message.params).turn)
+      if (turn.status !== 'failed') return undefined
+      return (
+        str(record(turn.error).message) || 'Codex ended the turn with an error it didn’t describe'
+      )
     },
     acceptedTextFrom(line) {
       const message = parse(line)

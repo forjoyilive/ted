@@ -468,6 +468,54 @@ describe('sub-agents', () => {
     expect(result?.stdout.split('\n').slice(1)).toEqual(['First answer', 'Second answer', ''])
   })
 
+  test('ted run wait exits 1 and says why when a turn ends with no final message or fails, first or after a follow-up', async () => {
+    const client = await startTed()
+    const silent = await promptFile('silent.md', 'Silent', { endTurn: true })
+    const broken = await promptFile(
+      'broken.md',
+      'Broken',
+      {
+        everyMessage: [
+          {
+            emit: {
+              type: 'result',
+              subtype: 'success',
+              is_error: true,
+              result: 'API Error: 500 Internal server error',
+            },
+          },
+        ],
+      },
+      { say: 'First answer' },
+      { endTurn: true },
+    )
+    const task = await startTask(
+      client,
+      steps(
+        { run: ['sh', '-c', startAndWait(`--prompt-file ${silent}`)] },
+        {
+          run: [
+            'sh',
+            '-c',
+            `${startAndWait(`--prompt-file ${broken}`)} || exit 9; id=$(echo "$out" | ${runIdOf}); ted run send "$id" "And then?" >/dev/null && ted run wait "$id"`,
+          ],
+        },
+        { endTurn: true },
+      ),
+    )
+    const [quiet, failed] = await waitForResults(client, task, 2)
+    expect(quiet?.code).toBe(1)
+    expect(quiet?.stdout.split('\n').slice(1)).toEqual([''])
+    expect(quiet?.stderr).toContain(
+      'ted: sub-agent “Silent” ended its turn without a final message',
+    )
+    expect(failed?.code).toBe(1)
+    expect(failed?.stdout.split('\n').slice(1)).toEqual(['First answer', ''])
+    expect(failed?.stderr).toContain(
+      'ted: sub-agent “Broken” failed: API Error: 500 Internal server error',
+    )
+  })
+
   test('the human stops a sub-agent, and the waiting Task Lead hears it', async () => {
     const client = await startTed()
     const prompt = await promptFile(
