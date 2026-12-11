@@ -194,30 +194,35 @@ export function createSignOffs(port: SignOffPort) {
     const resolution = await taskWorkflow(task, { fetch: false, keepGates: kept })
     const { workflow } = resolution
     if (!mergesHere(task.stage) || !workflow.overnightKept) return resolution
-    const unseen = !(await stillCovers(task, workflow))
+    const unseen = !(await stillCovers(task))
     return {
       ...resolution,
       workflow: { ...workflow, overnightKept: { ...workflow.overnightKept, unseen } },
     }
   }
 
-  async function stillCovers(task: StoredTask, workflow: ResolvedWorkflow): Promise<boolean> {
-    const { repo } = primaryRepo(task, workflow)
-    const signed = repo?.pullRequest?.signedOff
-    if (!repo || signed === undefined) return false
+  async function stillCovers(task: StoredTask): Promise<boolean> {
+    const signedRepos = task.repos.filter((r) => !r.removed && r.pullRequest?.signedOff)
+    if (signedRepos.length === 0) return false
     const since = store.listStageEntries(task.id).findLast((e) => !bindsApproval(e.stage))?.at ?? ''
-    const bound = new Set(store.approvalsBoundToCommit(task.id, signed))
-    const approved = store
-      .listComments(task.id)
-      .filter(
-        (c) => c.gate && c.answer?.kind === 'approved' && c.answer.at >= since && bound.has(c.id),
+    const covers = async (repo: TaskRepo): Promise<boolean> => {
+      const signed = repo.pullRequest?.signedOff
+      if (signed === undefined) return false
+      const bound = new Set(store.approvalsBoundToCommit(task.id, signed))
+      const approved = store
+        .listComments(task.id)
+        .filter(
+          (c) => c.gate && c.answer?.kind === 'approved' && c.answer.at >= since && bound.has(c.id),
+        )
+      if (approved.some((c) => mergesHere(c.stage ?? ''))) return true
+      if (!approved.some((c) => signsOffCode(c.stage ?? ''))) return false
+      return git.headCommit(repo.worktree).then(
+        (head) => head === signed,
+        () => false,
       )
-    if (approved.some((c) => mergesHere(c.stage ?? ''))) return true
-    if (!approved.some((c) => signsOffCode(c.stage ?? ''))) return false
-    return git.headCommit(repo.worktree).then(
-      (head) => head === signed,
-      () => false,
-    )
+    }
+    for (const repo of signedRepos) if (!(await covers(repo))) return false
+    return true
   }
 
   async function commitsToCover(
@@ -269,11 +274,12 @@ export function createSignOffs(port: SignOffPort) {
     const stage = comment.stage ?? ''
     const toMerge = entersMerge(stage, workflow.next(stage), workflow.stages)
     if (!bindsApproval(stage) && !toMerge) return
-    const { repo: primary } = primaryRepo(task, workflow)
     if (!signsOffCode(stage) && !toMerge) {
-      const commit = primary?.pullRequest?.signedOff
-      if (primary && commit !== undefined)
-        store.gateApprovalBound(task.id, comment.id, primary.name, commit)
+      for (const repo of task.repos) {
+        const commit = repo.pullRequest?.signedOff
+        if (!repo.removed && commit !== undefined)
+          store.gateApprovalBound(task.id, comment.id, repo.name, commit)
+      }
       return
     }
     const targets = await pullRequestTargets(task)

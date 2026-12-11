@@ -168,7 +168,10 @@ export interface InstructionCheckDeps extends CheckQuestionDeps {
     | 'postComment'
     | 'getComment'
   >
-  subAgents: Pick<SubAgents, 'requestForCheck' | 'checkHold' | 'result' | 'cancelForCheck'>
+  subAgents: Pick<
+    SubAgents,
+    'requestForCheck' | 'checkHold' | 'result' | 'cancelForCheck' | 'trouble'
+  >
   choose(task: StoredTask, check: InstructionCheck): Promise<ReviewerChoice>
   repos(task: StoredTask): Promise<InstructionRepo[]>
   checkLog(task: Task, checkRunId: string, position: number): string
@@ -332,13 +335,19 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       ...(!mayFix && changed ? ['The agent changed files.'] : []),
       ...(mayFix && leftUncommitted ? ['The agent left uncommitted changes.'] : []),
     ]
+    const trouble = waited.timedOut || result !== undefined ? undefined : subAgents.trouble(runId)
+    const runError = waited.result?.error
     const missing = waited.timedOut
       ? `timed out after ${check.timeout}`
-      : ended
-        ? 'its Run failed or was stopped before it reported'
-        : result === undefined
-          ? 'it ended without a result line'
-          : undefined
+      : trouble
+        ? `Ted couldn’t run its agent: ${trouble.reason}`
+        : ended
+          ? runError !== undefined
+            ? `its Run failed before it reported: ${oneLine(runError)}`
+            : 'its Run failed or was stopped before it reported'
+          : result === undefined
+            ? 'it ended without a result line'
+            : undefined
     await writeReport(
       log,
       [
@@ -354,7 +363,12 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         reason: missing,
         durationMs: elapsed(),
         changed,
-        retryable: !waited.timedOut && !stopped && !changed && reportResult(message) !== 'failed',
+        retryable:
+          trouble === undefined &&
+          !waited.timedOut &&
+          !stopped &&
+          !changed &&
+          reportResult(message) !== 'failed',
       }
     }
     const failed = result === 'failed' || (!mayFix && changed) || (mayFix && leftUncommitted)

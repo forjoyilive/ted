@@ -513,7 +513,7 @@ describe('usage, credentials and cost', () => {
     const env = { PATH: '/bin', ANTHROPIC_API_KEY: 'k', CODEX_API_KEY: 'c' }
     const codexArgs = codex.launch({ ...run, env, billing: 'api-key' }).args
     expect(codexArgs).toContain(
-      'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY"]',
+      'shell_environment_policy.exclude=["CODEX_API_KEY","OPENAI_API_KEY","CODEX_HOME","CODEX_SQLITE_HOME"]',
     )
     const claudeLaunch = claude.launch({ ...run, env, billing: 'api-key' })
     expect(claudeLaunch.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe('1')

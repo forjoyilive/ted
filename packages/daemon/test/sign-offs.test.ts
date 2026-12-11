@@ -29,6 +29,7 @@ let worktree: string
 let store: TedStore
 let signOffs: SignOffs
 let asked: (OvernightGuard | undefined)[]
+let primaryName: string
 
 const git = (...args: string[]) =>
   execFileAsync('git', args, {
@@ -89,6 +90,7 @@ beforeEach(async () => {
   await git('checkout', '--quiet', '-b', 'task')
   store = await openStore({ directory: path.join(dir, 'store') })
   asked = []
+  primaryName = 'widgets'
   signOffs = createSignOffs({
     store,
     find,
@@ -108,9 +110,9 @@ beforeEach(async () => {
       }
     },
     primaryRepo: (task) => ({
-      repo: task.repos.find((r) => !r.removed),
+      repo: task.repos.find((r) => !r.removed && r.name === primaryName),
       baseBranch: 'main',
-      repos: 1,
+      repos: 2,
     }),
     pullRequestTargets: async (task) =>
       task.repos.map((r) => ({
@@ -195,8 +197,68 @@ test('an approval stops covering the code after a new commit', async () => {
     at: new Date().toISOString(),
   })
   await signOffs.approved(find(id), answered, workflow)
-  expect(await signOffs.stillCovers(find(id), workflow)).toBe(true)
+  expect(await signOffs.stillCovers(find(id))).toBe(true)
 
   await commit('src/widget.ts', 'export const widget = 2\n')
-  expect(await signOffs.stillCovers(find(id), workflow)).toBe(false)
+  expect(await signOffs.stillCovers(find(id))).toBe(false)
+})
+
+test('an approval covers a Task whose only repo isn’t the Factory’s primary repo', async () => {
+  primaryName = 'app'
+  const signed = await commit('src/widget.ts', 'export const widget = 1\n')
+  const id = await startedTask('review')
+  store.branchPushed(id, 'widgets', { commit: signed, ci: false, ciSignals: [] })
+  store.pullRequestOpened(id, 'widgets', {
+    number: 7,
+    url: 'https://github.com/acme/widgets/pull/7',
+    base: 'main',
+  })
+  store.pullRequestSignedOff(id, 'widgets', signed)
+  const workflow = plainWorkflow()
+  const request = store.postComment({
+    taskId: id,
+    kind: 'signoff',
+    author: { kind: 'ted' },
+    body: 'Ready for review',
+    gate: { approveLabel: 'Approve' },
+  })
+  expect(await signOffs.stillCovers(find(id))).toBe(false)
+  signOffs.requested(id, request.id, await signOffs.commitsToCover(find(id), workflow))
+  const answered = store.answerComment(request.id, {
+    kind: 'approved',
+    at: new Date().toISOString(),
+  })
+  await signOffs.approved(find(id), answered, workflow)
+  expect(await signOffs.stillCovers(find(id))).toBe(true)
+})
+
+test('a Merge approval binds the signed-off commit of a repo that isn’t the primary', async () => {
+  primaryName = 'app'
+  const signed = await commit('src/widget.ts', 'export const widget = 1\n')
+  const id = await startedTask('merge')
+  store.branchPushed(id, 'widgets', { commit: signed, ci: false, ciSignals: [] })
+  store.pullRequestOpened(id, 'widgets', {
+    number: 7,
+    url: 'https://github.com/acme/widgets/pull/7',
+    base: 'main',
+  })
+  store.pullRequestSignedOff(id, 'widgets', signed)
+  const request = store.postComment({
+    taskId: id,
+    kind: 'signoff',
+    author: { kind: 'ted' },
+    body: 'Ready to merge',
+    gate: { approveLabel: 'Merge' },
+  })
+  expect(request.stage).toBe('merge')
+  const answered = store.answerComment(request.id, {
+    kind: 'approved',
+    at: new Date().toISOString(),
+  })
+  await signOffs.approved(find(id), answered, plainWorkflow())
+  expect(store.approvalsBoundToCommit(id, signed)).toEqual([request.id])
+  expect(await signOffs.stillCovers(find(id))).toBe(true)
+
+  await commit('src/widget.ts', 'export const widget = 2\n')
+  expect(await signOffs.stillCovers(find(id))).toBe(true)
 })

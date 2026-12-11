@@ -223,6 +223,34 @@ describe('Agent health', () => {
     )
   })
 
+  test('a Codex Run that can’t sign in marks Codex signed out until its sign-in file changes', async () => {
+    const client = await start({ codex: true })
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready',
+      'Codex to be ready',
+    )
+
+    await client.ok('POST', '/dev/runs', {
+      agent: 'codex',
+      cwd: scratch,
+      prompt: steps({ authError: true }, { exit: 1 }),
+    })
+    const banner = await waitUntil(() => agentBanner(client, 'codex'), 'the Codex banner')
+    expect(banner.text).toMatch(/^Codex is signed out/)
+    expect(await healthOf(client, 'codex')).toMatchObject({
+      state: 'signed-out',
+      fix: { label: 'Sign in' },
+    })
+
+    await client.ok('POST', `/banners/${encodeURIComponent(banner.id)}/action`)
+    expect(opened.at(-1)).toContain('codex login')
+    await writeFile(path.join(home, 'codex', 'auth.json'), '{}')
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready',
+      'Codex to be ready after signing in',
+    )
+  })
+
   test('a held Task Lead waits for a free slot before it continues', async () => {
     const client = await start({ codex: true })
     await client.ok('PATCH', '/settings', { maxWorkingRuns: 1 })
