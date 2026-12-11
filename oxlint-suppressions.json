@@ -2527,7 +2527,7 @@
       "count": 1
     },
     "anti-slop/require-safety-comment-for-type-assertion": {
-      "count": 14
+      "count": 13
     }
   },
   "packages/daemon/src/store/test-invocations.ts": {

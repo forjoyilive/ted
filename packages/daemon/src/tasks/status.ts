@@ -60,11 +60,12 @@ export interface TaskFacts {
   interrupted?: boolean
   leadExitedOnFailure?: boolean
   mergeLeadWorks?: boolean
+  nothingWorking?: boolean
 }
 
 export function taskCanResume(facts: TaskFacts): boolean {
   return (
-    facts.interrupted === true &&
+    (facts.interrupted === true || facts.nothingWorking === true) &&
     !facts.archived &&
     !facts.failed &&
     !facts.stopped &&
@@ -72,7 +73,7 @@ export function taskCanResume(facts: TaskFacts): boolean {
     !facts.paused &&
     facts.stage !== 'backlog' &&
     facts.stage !== 'done' &&
-    (!mergesHere(facts.stage) || facts.mergeLeadWorks === true) &&
+    (!mergesHere(facts.stage) || facts.mergeLeadWorks === true || facts.nothingWorking === true) &&
     facts.runs.length === 0 &&
     !facts.leadLive &&
     (facts.openRequests ?? 0) === 0 &&
@@ -162,6 +163,8 @@ export function taskStatus(facts: TaskFacts): TaskStatus | undefined {
 }
 
 const subAgentSlot = 'Waiting for a Run slot'
+
+export const nothingWorkingActivity = 'Nothing is working on this Task. Resume to carry on.'
 
 function testsRunning(facts: TaskFacts): boolean {
   return (
@@ -282,7 +285,9 @@ export function taskActivity(facts: TaskFacts): string | undefined {
   if (facts.waitingOnPermission === 'lead') return 'The Task Lead is waiting on your permission'
   if (facts.waitingOnPermission === 'sub-agent') return 'A sub-agent is waiting on your permission'
   if (facts.stopped) return stoppedActivity(facts.stopped)
-  if (taskCanResume(facts)) return 'The Task Lead has stopped. Resume to carry on.'
+  if (taskCanResume({ ...facts, nothingWorking: false }))
+    return 'The Task Lead has stopped. Resume to carry on.'
+  if (taskCanResume(facts)) return nothingWorkingActivity
   if (facts.autoMergeLeft) {
     return 'Merge cancelled · GitHub auto-merge is still on; Ted keeps trying to turn it off'
   }
