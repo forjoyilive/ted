@@ -28,6 +28,8 @@ export interface TaskApp {
   waitingFor?: string
   waitingOn?: { displayId: string; app: string }
   asking?: true
+  deviceWait?: DeviceWait
+  previewStep?: PreviewStep
   simulator?: AppSimulator
   confirmOutsideSandbox?: true
   outsideSandboxApproval?: OutsideSandboxApproval
@@ -55,6 +57,12 @@ export interface BootedSimulator {
   lastUsedAt: string
   recording: boolean
   platform?: 'android'
+}
+
+export interface PreviewStep {
+  step: 'setup' | 'relay' | 'desktop'
+  since: string
+  app?: { repo: string; name: string }
 }
 
 export type DeviceWait =
