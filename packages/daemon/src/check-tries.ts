@@ -14,7 +14,7 @@ import {
   isInstructionTry,
 } from '@ted/protocol'
 import type { Banners } from './banners.ts'
-import { makeCopy, removeCopy } from './code-copy.ts'
+import { makeCopy, type OwnerFiles } from './code-copy.ts'
 import { loginShell, worktreeCommandEnv } from './command-env.ts'
 import { RequestError } from './errors.ts'
 import { clonePath } from './factories.ts'
@@ -95,6 +95,7 @@ const safeName = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/
 
 export function createCheckTries(options: {
   store: TedStore
+  files: OwnerFiles
   checkSlots: CheckSlots
   banners: Banners
   workflows: Workflows
@@ -212,7 +213,7 @@ export function createCheckTries(options: {
     const made = isSafeRepo(repo)
       ? [{ clone: clonePath(reposDir, { repo }), worktree: path.join(root, name) }]
       : []
-    await removeCopy(made, root, name)
+    await options.files.remove({ kind: 'copy', root, name }, made)
   }
 
   async function sweepFactory(factoryId: string, now: number): Promise<void> {

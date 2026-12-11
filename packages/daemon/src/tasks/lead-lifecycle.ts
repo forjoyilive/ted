@@ -855,14 +855,14 @@ export function createLeadLifecycle(options: LeadLifecycleOptions) {
       if (run.agent === agent && run.state === 'working') interrupted.add(run.id)
     }
   }
-  function probe(agent: AgentKind): boolean {
+  function probe(agent: AgentKind): string | undefined {
     const run = [...interrupted]
       .map((id) => store.getRun(id))
       .find((r) => r !== undefined && r.agent === agent && r.state !== 'finished')
-    if (!run) return false
+    if (!run) return undefined
     interrupted.delete(run.id)
     runs.send(run.id, continueMessage).catch((error: unknown) => console.error(error))
-    return true
+    return run.id
   }
   function restoreHealth(): void {
     const paused = store.agentPauses()

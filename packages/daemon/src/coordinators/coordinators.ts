@@ -107,6 +107,7 @@ import {
   refuseWhileWaiting,
   roundAnswerMessage,
 } from '../chats/requests.ts'
+import { createOwnerFiles } from '../code-copy.ts'
 import { RequestError } from '../errors.ts'
 import { ensureClone } from '../factories.ts'
 import type { MakeDirectory } from '../files.ts'
@@ -788,7 +789,7 @@ export function createCoordinators(options: {
     if (!present) {
       const latest = saved.get(c.id)
       if (!latest || latest.endedAt !== undefined || held(c.id)) {
-        await discard(checkout, dir, home, options.locations)
+        await discard(ownerFiles, checkout, dir)
         throw new RequestError(409, 'This Coordinator chat was archived or deleted')
       }
       save({ ...latest, checkout })
@@ -802,9 +803,9 @@ export function createCoordinators(options: {
           : `Your working folder, ${dir}, holds a fresh checkout of each of the Factory’s repos at its latest base branch: ${entries.map((e) => `\`${e.name}/\` (${e.repo})`).join(', ')}.`,
     }
   }
+  const ownerFiles = createOwnerFiles(home, options.locations)
   const checkoutDeps = {
-    home,
-    locations: options.locations,
+    files: ownerFiles,
     banners: options.banners,
     reposDir: options.reposDir,
     store,
@@ -1533,7 +1534,7 @@ export function createCoordinators(options: {
     if (!c.checkout?.length && !/^[a-f0-9-]{36}$/.test(c.id)) return
     const dir = await codeFolder(c)
     if (c.checkout?.length || (await lstat(dir).catch(() => undefined))?.isDirectory())
-      await discard(c.checkout ?? [], dir, home, options.locations)
+      await discard(ownerFiles, c.checkout ?? [], dir)
   }
   async function sweepCheckouts(): Promise<void> {
     const base = path.join(home, 'chat-code')

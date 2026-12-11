@@ -1,16 +1,13 @@
 import path from 'node:path'
 import type { Banners } from '../banners.ts'
-import type { CacheLocations } from '../cache-layout.ts'
-import { discardCopy, freshFolder, makeCopy } from '../code-copy.ts'
+import { freshFolder, makeCopy, type OwnerFiles } from '../code-copy.ts'
 import { redactSecrets } from '../redact.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
 import type { PlanCheckout } from '../store/plans.ts'
-import { removeMovedCache } from '../tasks/local-lifecycle.ts'
 import type { FactoryRepoEntry } from '../tasks/repos.ts'
 
 export interface CheckoutDeps {
-  home: string
-  locations?: CacheLocations | undefined
+  files: OwnerFiles
   banners: Banners
   reposDir: string
   store: Pick<TedStore, 'localFolder'>
@@ -36,7 +33,7 @@ export async function checkOut(
     })
     return made.map(({ clone, worktree }) => ({ clone, worktree }))
   } catch (error) {
-    await discard([], folder, deps.home, deps.locations)
+    await discard(deps.files, [], folder)
     throw error
   }
 }
@@ -50,14 +47,11 @@ export function chatSandboxRoot(home: string): string {
 }
 
 export async function discard(
+  files: OwnerFiles,
   checkout: readonly PlanCheckout[],
   folder: string,
-  home: string,
-  locations?: CacheLocations,
 ): Promise<void> {
-  const name = chatSandboxName(path.basename(folder))
-  await discardCopy(checkout, folder, { root: chatSandboxRoot(home), name })
-  await removeMovedCache(home, locations, name).catch((error) =>
-    console.error(redactSecrets(`couldn’t remove the moved caches of ${name}: ${String(error)}`)),
-  )
+  await files
+    .remove({ kind: 'chat', folder }, checkout)
+    .catch((error) => console.error(redactSecrets(String(error))))
 }

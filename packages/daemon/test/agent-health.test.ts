@@ -309,6 +309,71 @@ describe('Agent health', () => {
     expect(await codexState()).toBe('ready')
   })
 
+  test('a sign-in test Run that ends without an answer lets Ted try the next Run, then the queue', async () => {
+    const auth = async (refresh: string) => {
+      await mkdir(path.join(home, 'codex'), { recursive: true })
+      await writeFile(
+        path.join(home, 'codex', 'auth.json'),
+        JSON.stringify({ tokens: { refresh_token: refresh } }),
+      )
+    }
+    await auth('first')
+    const client = await start({ codex: true })
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
+      'Codex to be ready',
+    )
+    const go = path.join(scratch, 'go')
+    const failsSignIn = steps({ waitFor: go }, { authError: true, failTurn: true })
+    const leads: string[] = []
+    const taskOf = new Map<string, string>()
+    for (const title of [failsSignIn, failsSignIn]) {
+      const task = await startTask(client, title, 'codex')
+      const lead = await waitUntil(
+        async () => (await getTask(client, task.id))?.leadRunId,
+        'a Codex Run',
+      )
+      leads.push(lead)
+      taskOf.set(lead, task.id)
+    }
+    const stopTaskOf = (run: string) =>
+      client.ok('POST', `/tasks/${encodeURIComponent(taskOf.get(run) ?? '')}/stop`)
+    await writeFile(go, '')
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'signed-out' || undefined,
+      'Codex to be signed out',
+    )
+    const idle = async (id: string) => (await client.getRun(id)).run.state === 'idle'
+    await waitUntil(
+      async () => ((await idle(leads[0] ?? '')) && (await idle(leads[1] ?? ''))) || undefined,
+      'both Runs to stop at sign-in',
+    )
+    const tested = async (exclude: string[]) => {
+      for (const id of leads) {
+        if (!exclude.includes(id) && (await client.getRun(id)).run.state === 'working') return id
+      }
+      return undefined
+    }
+
+    await auth('second')
+    const first = await waitUntil(async () => {
+      await client.ok('POST', '/agents/health/check')
+      return tested([])
+    }, 'Ted to resume one Run as a test')
+    expect((await healthOf(client, 'codex'))?.state).toBe('signed-out')
+
+    await stopTaskOf(first)
+    const second = await waitUntil(() => tested([first]), 'Ted to test the other Run')
+    expect(second).not.toBe(first)
+    expect((await healthOf(client, 'codex'))?.state).toBe('signed-out')
+
+    await stopTaskOf(second)
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
+      'Codex to be ready for the queue once no Run stopped at sign-in is left',
+    )
+  })
+
   test('a held Task Lead waits for a free slot before it continues', async () => {
     const client = await start({ codex: true })
     await client.ok('PATCH', '/settings', { maxWorkingRuns: 1 })

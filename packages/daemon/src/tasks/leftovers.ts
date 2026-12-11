@@ -1,55 +1,33 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import path from 'node:path'
-import { type CacheLayout, taskFoldersRoot } from '../cache-layout.ts'
-import {
-  type EndOptions,
-  endProcessesInside,
-  isInside,
-  type ProcessPath,
-  processPaths,
-  taskFolder,
-} from '../leftover-processes.ts'
+import type { OwnerFiles } from '../code-copy.ts'
+import { type EndOptions, isInside, type ProcessPath, processPaths } from '../leftover-processes.ts'
 import { removeInside } from './remove-files.ts'
 
 export const taskName = /^[A-Z][A-Z0-9]{1,4}-[1-9][0-9]*$/
 
-function taskRoots(home: string, moved: string | undefined): string[] {
-  const roots = [path.join(home, 'worktrees'), taskFoldersRoot(home)]
-  return moved === undefined ? roots : [...roots, moved]
-}
-
-async function movedRoot(layout: CacheLayout | undefined): Promise<string | undefined> {
-  return layout?.movedCachesRoot().catch((error: Error) => {
-    console.error(`couldn’t reach the moved cache drive, skipping it: ${error.message}`)
-    return undefined
-  })
-}
-
 async function endInRoots(
-  roots: readonly string[],
+  files: OwnerFiles,
   displayId: string,
   options: EndOptions,
 ): Promise<number> {
   if (!taskName.test(displayId)) return 0
-  const folders = (await Promise.all(roots.map((root) => taskFolder(root, displayId)))).filter(
-    (folder) => folder !== undefined,
-  )
-  const ended = await endProcessesInside(folders, options).catch((error: unknown) => {
-    console.error(`couldn’t end processes left in ${displayId}’s folders:`, error)
-    return 0
-  })
+  const ended = await files
+    .endProcesses({ kind: 'task', displayId }, options)
+    .catch((error: unknown) => {
+      console.error(`couldn’t end processes left in ${displayId}’s folders:`, error)
+      return 0
+    })
   if (ended > 0) console.log(`ended ${ended} processes left in ${displayId}’s folders`)
   return ended
 }
 
 export async function endTaskProcesses(
-  home: string,
+  files: OwnerFiles,
   displayId: string,
-  options: EndOptions & { layout?: CacheLayout } = {},
+  options: EndOptions = {},
 ): Promise<number> {
-  if (!taskName.test(displayId)) return 0
-  const { layout, ...end } = options
-  return endInRoots(taskRoots(home, await movedRoot(layout)), displayId, end)
+  return endInRoots(files, displayId, options)
 }
 
 export interface SweepResult {
@@ -59,9 +37,8 @@ export interface SweepResult {
 }
 
 export async function sweepLeftovers(options: {
-  home: string
+  files: OwnerFiles
   hold: (displayId: string, work: () => Promise<void>) => Promise<void>
-  layout?: CacheLayout
   list?: () => Promise<ProcessPath[]>
   graceMs?: number
   signal?: AbortSignal
@@ -70,8 +47,8 @@ export async function sweepLeftovers(options: {
   const list = options.list ?? processPaths
   const roots: { path: string; real: string }[] = []
   const names = new Set<string>()
-  const moved = await movedRoot(options.layout)
-  const allRoots = taskRoots(options.home, moved)
+  const { local, moved } = await options.files.roots()
+  const allRoots = moved === undefined ? local : [...local, moved]
   for (const root of allRoots) {
     const entry = await lstat(root).catch(() => undefined)
     if (!entry?.isDirectory()) continue
@@ -97,7 +74,7 @@ export async function sweepLeftovers(options: {
   async function unchanged(root: { path: string; real: string }): Promise<boolean> {
     if (changed.has(root.path)) return false
     if (root.path === moved) {
-      const now = await movedRoot(options.layout)
+      const now = await options.files.movedRoot()
       if (now !== moved) {
         changed.add(root.path)
         if (now !== undefined) console.error(`${root.path} changed during the sweep, skipping it`)
@@ -130,7 +107,7 @@ export async function sweepLeftovers(options: {
     await options.hold(name, async () => {
       result.tasks.push(name)
       if (withProcesses.has(name))
-        result.processes += await endInRoots(allRoots, name, {
+        result.processes += await endInRoots(options.files, name, {
           list,
           ...(options.graceMs !== undefined && { graceMs: options.graceMs }),
         })

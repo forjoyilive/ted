@@ -9,17 +9,12 @@ import {
   executionIds,
 } from '@ted/protocol'
 import type { Banners } from '../banners.ts'
-import {
-  type CacheLocations,
-  createCacheLayout,
-  taskFolder,
-  taskFoldersRoot,
-} from '../cache-layout.ts'
+import { createCacheLayout, taskFolder } from '../cache-layout.ts'
+import { createOwnerFiles } from '../code-copy.ts'
 import { worktreeCommandEnv } from '../command-env.ts'
 import { RequestError } from '../errors.ts'
 import { clonePath, ensureClone } from '../factories.ts'
 import * as git from '../git.ts'
-import { type EndOptions, endProcessesInFolder } from '../leftover-processes.ts'
 import { acquireFactoryPermissions, factoryPermissions } from '../permissions.ts'
 import { factoryCacheFolder, type Sandbox, type SandboxGrants } from '../sandbox.ts'
 import type { StorageLocations } from '../storage-locations.ts'
@@ -109,6 +104,7 @@ export function createLocalLifecycle(options: {
   env: () => NodeJS.ProcessEnv
 }): LocalLifecycle {
   const { store } = options
+  const ownerFiles = createOwnerFiles(path.dirname(options.worktreesDir), options.locations)
   const bindings = new Map<string, Binding>()
 
   function requireLocal(ref: ExecutionRef) {
@@ -486,33 +482,12 @@ export function createLocalLifecycle(options: {
 
   async function endProcesses(ref: ExecutionRef): Promise<void> {
     const task = await ready(ref)
-    const home = path.dirname(options.worktreesDir)
-    await endTaskProcesses(home, task.displayId, {
-      layout: createCacheLayout(home, options.locations),
-    })
+    await endTaskProcesses(ownerFiles, task.displayId)
   }
 
   async function cleanFolders(ref: ExecutionRef): Promise<void> {
     const task = await ready(ref)
-    const home = path.dirname(options.worktreesDir)
-    const layout = createCacheLayout(home, options.locations)
-    await endTaskProcesses(home, task.displayId, { layout })
-    const worktrees = await lstat(options.worktreesDir).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error
-      return undefined
-    })
-    if (worktrees)
-      await plain(
-        options.worktreesDir,
-        path.join(options.worktreesDir, task.displayId),
-        false,
-        true,
-      )
-    const sandboxDir = taskFoldersRoot(home)
-    await plain(home, sandboxDir, false, true)
-    await removeInside(options.worktreesDir, task.displayId)
-    await removeInside(sandboxDir, task.displayId)
-    await removeMovedCache(home, options.locations, task.displayId)
+    await ownerFiles.remove({ kind: 'task', displayId: task.displayId })
   }
 
   async function rollback(made: CreatedWorktree): Promise<void> {
@@ -606,19 +581,6 @@ export function createLocalLifecycle(options: {
 
 async function hasGitEntry(worktree: string): Promise<boolean> {
   return (await lstat(path.join(worktree, '.git')).catch(() => undefined)) !== undefined
-}
-
-export async function removeMovedCache(
-  home: string,
-  locations: CacheLocations | undefined,
-  name: string,
-  processes?: EndOptions,
-): Promise<void> {
-  const root = await createCacheLayout(home, locations).movedCachesRoot()
-  if (!root) return
-  await plain(path.dirname(root), root, false, true)
-  await endProcessesInFolder(root, name, processes)
-  await removeInside(root, name)
 }
 
 export async function plain(

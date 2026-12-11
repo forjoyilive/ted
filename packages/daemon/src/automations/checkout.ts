@@ -5,14 +5,11 @@ import type { AppTask } from '../apps/apps.ts'
 import type { AppDeclaration } from '../apps/declared.ts'
 import type { Banners } from '../banners.ts'
 import { type CacheLocations, createCacheLayout } from '../cache-layout.ts'
-import { freshFolder, makeCopy, removeCopy } from '../code-copy.ts'
+import { createOwnerFiles, freshFolder, makeCopy } from '../code-copy.ts'
 import * as git from '../git.ts'
-import { endProcessesInFolder } from '../leftover-processes.ts'
 import { redactSecrets } from '../redact.ts'
 import { type Sandbox, type SandboxGrants, type SandboxScope, sandboxGrants } from '../sandbox.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
-import { removeMovedCache } from '../tasks/local-lifecycle.ts'
-import { removeInside } from '../tasks/remove-files.ts'
 import { type FactoryRepoEntry, factoryRepos } from '../tasks/repos.ts'
 import { runScratchSetup } from '../tasks/scratch-setup.ts'
 import type { Workflows } from '../workflow/workflows.ts'
@@ -78,6 +75,7 @@ export function createCheckouts(options: {
   const folderOf = (runId: string) => path.join(root, runId)
   const tmpRootOf = (runId: string) => path.join(sandboxRoot, runId)
   const cacheLayout = createCacheLayout(options.home, options.locations)
+  const files = createOwnerFiles(options.home, options.locations)
 
   async function entriesOf(factory: StoredFactory) {
     const { workflow } = await options.workflows.resolve(factory, { fetch: false })
@@ -146,13 +144,13 @@ export function createCheckouts(options: {
   }
 
   async function discard(runId: string, repos: readonly { clone: string; worktree: string }[]) {
-    await removeCopy(repos, root, runId, { sandbox: { root: sandboxRoot, name: runId } }).catch(
-      (error: unknown) =>
+    await files
+      .remove({ kind: 'run', runId }, repos)
+      .catch((error: unknown) =>
         console.error(
           redactSecrets(`couldn’t remove the checkout of Run ${runId}: ${String(error)}`),
         ),
-    )
-    await removeInside(sandboxRoot, runId).catch(() => undefined)
+      )
   }
 
   return {
@@ -236,16 +234,15 @@ export function createCheckouts(options: {
       return done
     },
     async forget(automationId) {
-      const name = `automation-${automationId}`
-      const failed = (error: unknown) =>
-        console.error(
-          redactSecrets(
-            `couldn’t remove the caches of Automation ${automationId}: ${String(error)}`,
+      await files
+        .remove({ kind: 'automation', automationId })
+        .catch((error: unknown) =>
+          console.error(
+            redactSecrets(
+              `couldn’t remove the caches of Automation ${automationId}: ${String(error)}`,
+            ),
           ),
         )
-      await endProcessesInFolder(sandboxRoot, name).catch(failed)
-      await removeInside(sandboxRoot, name).catch(failed)
-      await removeMovedCache(options.home, options.locations, name).catch(failed)
     },
     async sweep(keep) {
       const names = await readdir(root).catch(() => [] as string[])

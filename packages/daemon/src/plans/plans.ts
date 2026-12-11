@@ -35,6 +35,7 @@ import {
   questionAnswer,
   roundAnswerMessage,
 } from '../chats/requests.ts'
+import { createOwnerFiles } from '../code-copy.ts'
 import { AnswerSavedError, RequestError } from '../errors.ts'
 import { promptGuidance } from '../guidance.ts'
 import type { AgentHealthMonitor } from '../health/agent-health.ts'
@@ -289,9 +290,9 @@ export function createPlans(options: PlansOptions): Plans {
     return factoryRepos(workflow, factory)
   }
 
+  const ownerFiles = createOwnerFiles(options.home, options.locations)
   const checkoutDeps = {
-    home: options.home,
-    locations: options.locations,
+    files: ownerFiles,
     banners,
     reposDir: options.reposDir,
     store,
@@ -310,7 +311,7 @@ export function createPlans(options: PlansOptions): Plans {
     const plan = saved.get(id)
     const before = cleaning.get(id) ?? Promise.resolve()
     const done = before
-      .then(() => discard(plan?.checkout ?? [], folderOf(id), options.home, options.locations))
+      .then(() => discard(ownerFiles, plan?.checkout ?? [], folderOf(id)))
       .finally(() => {
         if (cleaning.get(id) === done) cleaning.delete(id)
       })
@@ -359,7 +360,7 @@ export function createPlans(options: PlansOptions): Plans {
       const checkout = await prepareFolder(plan, factory, entries)
       prepared = checkout
       if (saved.get(id)?.state !== 'queued') {
-        await discard(checkout, folderOf(id), options.home, options.locations)
+        await discard(ownerFiles, checkout, folderOf(id))
         return
       }
       const single = entries.length === 1 ? checkout[0]?.worktree : undefined
@@ -381,7 +382,7 @@ export function createPlans(options: PlansOptions): Plans {
       }
     } catch (error) {
       if (error instanceof AgentDisabledError) {
-        await discard(prepared, folderOf(id), options.home, options.locations)
+        await discard(ownerFiles, prepared, folderOf(id))
         return
       }
       const current = saved.get(id)
@@ -772,8 +773,7 @@ export function createPlans(options: PlansOptions): Plans {
 
   for (const plan of saved.list()) {
     if (plan.state === 'ended') {
-      if (plan.checkout.length > 0)
-        void discard(plan.checkout, folderOf(plan.id), options.home, options.locations)
+      if (plan.checkout.length > 0) void discard(ownerFiles, plan.checkout, folderOf(plan.id))
       continue
     }
     if (plan.state !== 'started' || plan.resume === 'queued') continue
@@ -1156,7 +1156,7 @@ export function createPlans(options: PlansOptions): Plans {
         )
         const current = saved.get(plan.id)
         if (!current || !resumable(current)) {
-          await discard(checkout, folderOf(plan.id), options.home, options.locations)
+          await discard(ownerFiles, checkout, folderOf(plan.id))
           throw new RequestError(409, 'only a planning chat whose Run ended can be resumed')
         }
         if (!phone && text !== '') store.queueRunMessage({ runId: run.id, text, files })
@@ -1180,7 +1180,7 @@ export function createPlans(options: PlansOptions): Plans {
       await runs.stop(run.id).catch((error: unknown) => console.error(error))
     }
     saved.delete(plan.id)
-    await discard(plan.checkout, folderOf(plan.id), options.home, options.locations)
+    await discard(ownerFiles, plan.checkout, folderOf(plan.id))
     if (output === 'remove') {
       await removeInside(path.join(options.home, 'runs'), plan.id).catch((error: unknown) =>
         console.error(`couldn’t remove the Run files of planning chat ${plan.id}:`, error),

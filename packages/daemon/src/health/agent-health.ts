@@ -50,6 +50,7 @@ export interface AgentHealthMonitor {
   authFailed(kind: AgentKind): void
   limited(kind: AgentKind, resetsAt?: string): void
   usable(kind: AgentKind): void
+  testEnded(kind: AgentKind, runId: string): void
   credentialReported(kind: AgentKind, report: CredentialReport): boolean
   planUsage(kind: AgentKind, windows: readonly PlanWindow[]): void
   setOnline(online: boolean): void
@@ -57,7 +58,7 @@ export interface AgentHealthMonitor {
   models(kind: AgentKind): Promise<string[]>
   onReady(listener: (kind: AgentKind) => void): void
   onPaused(listener: (kind: AgentKind, state: AgentHealthState) => void): void
-  onProbe(listener: (kind: AgentKind) => boolean): void
+  onProbe(listener: (kind: AgentKind) => string | undefined): void
   onVersion(listener: (kind: AgentKind, version: string) => void): void
   close(): void
 }
@@ -80,6 +81,7 @@ export interface AgentHealthOptions {
 interface RunSignOut {
   stamp: string | undefined
   tryNext: boolean
+  testRunId?: string
 }
 
 interface Limit {
@@ -95,7 +97,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const checking = new Map<AgentKind, Promise<AgentHealth>>()
   const readyListeners = new Set<(kind: AgentKind) => void>()
   const pausedListeners = new Set<(kind: AgentKind, state: AgentHealthState) => void>()
-  const probeListeners = new Set<(kind: AgentKind) => boolean>()
+  const probeListeners = new Set<(kind: AgentKind) => string | undefined>()
   const versionListeners = new Set<(kind: AgentKind, version: string) => void>()
   const watches = new Map<AgentKind, NodeJS.Timeout>()
   const limits = new Map<AgentKind, Limit>()
@@ -343,8 +345,18 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   function trySignIn(kind: AgentKind): void {
     const signOut = runSignOuts.get(kind)
     if (!signOut) return
-    runSignOuts.set(kind, { stamp: signInStamp(kind), tryNext: false })
-    if (![...probeListeners].some((listener) => listener(kind))) runSignOuts.delete(kind)
+    const stamp = signInStamp(kind)
+    const testRunId = probeRun(kind)
+    if (testRunId === undefined) runSignOuts.delete(kind)
+    else runSignOuts.set(kind, { stamp, tryNext: false, testRunId })
+  }
+
+  function probeRun(kind: AgentKind): string | undefined {
+    for (const listener of probeListeners) {
+      const runId = listener(kind)
+      if (runId !== undefined) return runId
+    }
+    return undefined
   }
 
   function apply(health: AgentHealth): AgentHealth {
@@ -534,8 +546,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       limit.timer.unref()
       return
     }
-    const tried = [...probeListeners].some((listener) => listener(kind))
-    if (!tried) {
+    if (probeRun(kind) === undefined) {
       clearLimit(kind)
       return
     }
@@ -662,6 +673,11 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       checkOne(kind).catch((error: unknown) => console.error('agent health check failed:', error))
     },
     limited,
+    testEnded(kind, runId) {
+      if (runSignOuts.get(kind)?.testRunId !== runId) return
+      trySignIn(kind)
+      if (!runSignOuts.has(kind) && inspected.has(kind)) publish(kind)
+    },
     usable(kind) {
       const signedIn = runSignOuts.delete(kind)
       clearLimit(kind)
