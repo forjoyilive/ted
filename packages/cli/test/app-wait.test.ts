@@ -44,6 +44,21 @@ test('ted run-app says when any App is starting', () => {
   })
 })
 
+test('ted run-app says an App is starting while Ted prepares its device, before the App lists as started', () => {
+  const iPhone = { name: 'iPhone', repo: 'mobile', kind: 'ios-simulator' } as const
+  for (const state of ['stopped', 'exited', 'failed'] as const) {
+    expect(appWait({ ...iPhone, state }, false, true)).toEqual({
+      line: 'Starting iPhone…',
+      still: 'Still starting iPhone',
+    })
+    expect(appWait({ ...iPhone, state }, false)).toBeUndefined()
+  }
+  expect(appWait({ ...iPhone, state: 'running' }, false, true)).toBeUndefined()
+  expect(
+    appWaitLine({ ...iPhone, state: 'stopped', previewStep: { step: 'relay', since: '' } }, false),
+  ).toBe('Starting the local relay for iPhone…')
+})
+
 test('ted run-app names each step of a paired preview before the phone App starts', () => {
   const phone = { name: 'Ted Dev iPhone', state: 'stopped', kind: 'ios-simulator' } as const
   const since = '2026-12-11T10:00:00.000Z'

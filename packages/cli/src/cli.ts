@@ -707,8 +707,8 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
       const ref = wanted
       const automationRun = owner.what === 'this Run'
       const report = waitReporter(Date.now)
-      const sayWhy = async (current: TaskApp) => {
-        const wait = appWait(current, automationRun)
+      const sayWhy = async (current: TaskApp, pending = false) => {
+        const wait = appWait(current, automationRun, pending)
         const said = report(wait)
         if (said === undefined || wait === undefined) return
         if ('line' in said) {
@@ -738,7 +738,7 @@ export async function runCli(argv: string[], runtime: CliRuntime = {}): Promise<
               ),
             () => undefined,
           )
-          if (found !== undefined) await sayWhy(found)
+          if (found !== undefined) await sayWhy(found, true)
         },
       )
       await sayWhy(app)

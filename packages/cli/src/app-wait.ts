@@ -22,7 +22,17 @@ export interface AppWait {
   log?: { repo: string; name: string }
 }
 
-export function appWait(app: WaitApp, automationRun: boolean): AppWait | undefined {
+export function appWait(
+  app: WaitApp,
+  automationRun: boolean,
+  pending = false,
+): AppWait | undefined {
+  const wait = knownWait(app, automationRun)
+  if (wait !== undefined || !pending || app.state === 'running') return wait
+  return { line: `Starting ${app.name}…`, still: `Still starting ${app.name}` }
+}
+
+function knownWait(app: WaitApp, automationRun: boolean): AppWait | undefined {
   const name = app.name
   const own = app.repo === undefined ? undefined : { repo: app.repo, name }
   const step = app.previewStep
