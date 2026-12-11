@@ -476,6 +476,7 @@ import {
   openMergeFailures,
   startMerging as startMergingFor,
 } from './merge-watcher.ts'
+import { looksIdle, watchNothingWorking } from './nothing-working.ts'
 import { placeBetween } from './order.ts'
 import { overnightGuidance } from './overnight.ts'
 import { createPairedPreviews } from './paired-preview.ts'
@@ -973,6 +974,7 @@ export function createTasks(options: {
   ciStuckMs?: { noChecks: number; pending: number }
   stallAfterMs?: number
   snoozes?: { now?: () => Date; checkEveryMs?: number }
+  nothingWorking?: { afterMs?: number; checkEveryMs?: number }
   retentionNow?: () => Date
   heldRequests?: { maxMs?: number }
   busy?: Busy
@@ -6916,7 +6918,10 @@ export function createTasks(options: {
         baseNote === undefined ? message : `${message}\n\n${baseNote}`,
         waitForSlot,
       )
-      if (!told && baseNote !== undefined) latestBase.keepNote(task.id, baseNote)
+      if (!told) {
+        if (baseNote !== undefined) latestBase.keepNote(task.id, baseNote)
+        await startLeadAfterMove(task.id, message)
+      }
     } else if (baseNote !== undefined) latestBase.keepNote(task.id, baseNote)
     if (mergesHere(next)) {
       const { workflow } = await signOffs.workflowFor(find(task.id), { fetch: false })
@@ -6924,6 +6929,22 @@ export function createTasks(options: {
       mergeWatcher.watch(task.id)
     }
     return moved
+  }
+
+  async function startLeadAfterMove(taskId: string, message: string): Promise<void> {
+    const task = find(taskId)
+    if (liveLead(task) || task.leadRunId === undefined) return
+    store.holdLeadMessage(taskId, message)
+    await store.persisted()
+    if (
+      !canStartFresh(task) ||
+      store.getRun(task.leadRunId)?.ended?.how === 'stopped' ||
+      store.tedStopPending(taskId) ||
+      leadLifecycle.pendingRevive(taskId) ||
+      leadLifecycle.recovering(task.leadRunId)
+    )
+      return
+    await resumeEnded(taskId)
   }
 
   async function checkKilledForMemory(
@@ -9118,7 +9139,7 @@ export function createTasks(options: {
 
   function stoppingForQuit(): void {
     for (const run of store.listRuns()) {
-      if (run.state !== 'working') continue
+      if (run.state === 'finished') continue
       const task = workingLead(run)
       if (task) store.taskStoppedByTed(task.id, run.id, 'quit')
     }
@@ -9548,7 +9569,9 @@ export function createTasks(options: {
     reportNotFound: (task, result) => reportNotFound(factoryOf(task).id, result),
     setChecking,
     isChecking: (id) => inFlight.is(id, 'checking'),
-    deliver: (task, text, after) => deliver(task, text, after),
+    deliver: async (task, text, after) => {
+      if (!(await deliver(task, text, after))) await startLeadAfterMove(task.id, text)
+    },
     notify: (task) => sendWaiting(task.id),
     instructions: async (task, resolution, message) => {
       const round = await validateRound(task, resolution.workflow)
@@ -9655,6 +9678,29 @@ export function createTasks(options: {
   }
 
   leadLifecycle.recoverStartup()
+  const nothingWorkingWatch = watchNothingWorking({
+    clock,
+    taskIds: () => store.listTasks().map((task) => task.id),
+    idle: (taskId) => {
+      const task = store.getTask(taskId)
+      return (
+        task !== undefined &&
+        looksIdle(task) &&
+        !liveLead(task) &&
+        canStartFresh(task) &&
+        !inFlight.busy(taskId, ['transition', 'merging', 'deleting', 'removingWorktrees']) &&
+        !leadLifecycle.pendingRevive(taskId) &&
+        !leadLifecycle.recovering(task.leadRunId ?? '')
+      )
+    },
+    mark: (taskId, on) => store.setNothingWorking(taskId, on),
+    ...(options.nothingWorking?.afterMs !== undefined && {
+      afterMs: options.nothingWorking.afterMs,
+    }),
+    ...(options.nothingWorking?.checkEveryMs !== undefined && {
+      checkEveryMs: options.nothingWorking.checkEveryMs,
+    }),
+  })
   for (const task of store.listTasks()) {
     if (store.listComments(task.id).some((c) => c.talkRequested)) pendingTalks(task.id)
   }
@@ -12347,6 +12393,7 @@ export function createTasks(options: {
       heldRequests.close()
       leadLifecycle.close()
       snoozeTimer?.cancel()
+      nothingWorkingWatch.stop()
       releaseSnoozeIdle?.()
       stopBusyTimer()
       idleNudge.stop()
