@@ -908,7 +908,11 @@ describe('Instruction Checks at Validate', () => {
     const [run] = await finishedRuns(client, task, 1)
     expect(run?.outcome).toBe('failed')
     expect(run?.checks.map((c) => [c.name, c.state, c.retried])).toEqual([
-      ['Crashy', 'passed', 'its Run failed or was stopped before it reported'],
+      [
+        'Crashy',
+        'passed',
+        'its Run failed before it reported: The sub-agent’s process ended before it finished its turn.',
+      ],
       ['Strict', 'failed', undefined],
     ])
     const started = (await threadEvents(client, task)).map((e) => e.text)
