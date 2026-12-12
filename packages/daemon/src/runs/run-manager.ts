@@ -1430,8 +1430,12 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
           })
             .catch((error: unknown) => {
               console.error('The Run host did not start:', error)
-              if (parentRunId !== undefined)
+              if (parentRunId === undefined || shuttingDown || closed) return
+              try {
                 store.failRun(id, error instanceof Error ? error.message : String(error))
+              } catch (failError) {
+                console.error('Ted could not record that the Run host did not start:', failError)
+              }
             })
             .finally(release)
           return run
