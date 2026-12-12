@@ -241,7 +241,7 @@ describe('the reviewer', () => {
   )
 
   test(
-    'an explicit reviewer that can’t run waits for its agent instead of falling back',
+    'an explicit reviewer whose agent can’t run is refused instead of falling back',
     async () => {
       const client = await start(`${validateFlow}reviewer: { agent: codex, effort: high }\n`, {
         codexSignedOut: true,
@@ -265,16 +265,17 @@ describe('the reviewer', () => {
         'four commands',
         20_000,
       )
-      expect(results[2]?.stdout).toMatch(
-        /^Started sub-agent “Reviewer · Validate” \(Run [0-9a-f]{6}\), queued for a free slot\./,
+      expect(results[2]).toMatchObject({ code: 1, stdout: '' })
+      expect(results[2]?.stderr).toContain(
+        'Codex can’t take work now (Codex isn’t signed in), so Ted won’t start “Reviewer · Validate”. Wait until Settings → Providers shows Codex ready.',
       )
       expect(results[3]).toMatchObject({ code: 1 })
       expect(results[3]?.stderr).toContain('come from the `reviewer` setting')
       const runs = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
       expect(runs.some((r) => r.name === 'Reviewer · Validate')).toBe(false)
       const slots = await client.ok<{ queue: { kind: string; name?: string }[] }>('GET', '/slots')
-      expect(slots.queue).toContainEqual(
-        expect.objectContaining({ kind: 'sub-agent', name: 'Reviewer · Validate' }),
+      expect(slots.queue).not.toContainEqual(
+        expect.objectContaining({ name: 'Reviewer · Validate' }),
       )
     },
     slow,
