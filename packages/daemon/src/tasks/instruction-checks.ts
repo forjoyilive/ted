@@ -200,13 +200,18 @@ function waitsFor(question: Comment): AgentKind | undefined {
 
 export function providerWaitAnswered(
   comments: readonly Comment[],
-  since: string,
+  check: { checkRunId: string; position: number; since: string },
 ): string | undefined {
   return comments.findLast((comment) => {
-    const agent = comment.purpose?.kind === 'check-report' ? waitsFor(comment) : undefined
+    const purpose = comment.purpose?.kind === 'check-report' ? comment.purpose : undefined
+    const agent = purpose ? waitsFor(comment) : undefined
+    const forCheck =
+      purpose?.checkRunId === undefined
+        ? comment.createdAt >= check.since
+        : purpose.checkRunId === check.checkRunId && purpose.position === check.position
     return (
       agent !== undefined &&
-      comment.createdAt >= since &&
+      forCheck &&
       comment.answer?.kind === 'answered' &&
       comment.answer.choice === providerWaitChoice(agent)
     )
@@ -303,6 +308,17 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       fix: mayFix,
     })
     const choice = await deps.choose(task, check)
+    const held = subAgents.checkHold(task, choice)
+    if (held !== undefined) {
+      await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
+      return {
+        kind: 'missing',
+        reason: held,
+        durationMs: elapsed(),
+        changed: false,
+        retryable: false,
+      }
+    }
     const paused = await deps.providerPaused(choice.lead.agent, false)
     if (paused !== undefined) {
       const trouble: AgentTrouble = { agent: choice.lead.agent, cause: 'paused', reason: paused }
@@ -314,17 +330,6 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         changed: false,
         retryable: false,
         trouble,
-      }
-    }
-    const held = subAgents.checkHold(task, choice)
-    if (held !== undefined) {
-      await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
-      return {
-        kind: 'missing',
-        reason: held,
-        durationMs: elapsed(),
-        changed: false,
-        retryable: false,
       }
     }
     const runId = subAgents.requestForCheck(task, {
@@ -489,7 +494,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       const earlier = asked === undefined ? undefined : store.getComment(asked)
       const agent = (earlier && waitsFor(earlier)) ?? missing.trouble?.agent
       if (agent !== undefined && (earlier !== undefined || missing.trouble !== undefined)) {
-        return await askProvider(task, missing, agent, earlier, asked, wait.signal)
+        return await askProvider(task, checkRunId, missing, agent, earlier, asked, wait.signal)
       }
       const fixing =
         missing.check.fix === true && store.getCheckRun(checkRunId)?.trigger === 'validate'
@@ -505,6 +510,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
 
   async function askProvider(
     task: StoredTask,
+    checkRunId: string,
     missing: MissingReport,
     agent: AgentKind,
     earlier: Comment | undefined,
@@ -522,7 +528,8 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
     const paused = await deps.providerPaused(agent, true)
     if (paused === undefined && missing.trouble?.cause === 'paused') return 'retry'
     const question =
-      earlier ?? store.postComment(providerQuestion(task, missing, agent, paused !== undefined))
+      earlier ??
+      store.postComment(providerQuestion(task, checkRunId, missing, agent, paused !== undefined))
     const race = new AbortController()
     const both = AbortSignal.any([signal, race.signal])
     const answered = questions.chosen(question, both)
@@ -553,6 +560,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
 
   function providerQuestion(
     task: StoredTask,
+    checkRunId: string,
     missing: MissingReport,
     agent: AgentKind,
     paused: boolean,
@@ -572,7 +580,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
           : `**${checkRetryChoice}** starts a new agent for this check.`,
       ].join('\n\n'),
       choices: paused ? [checkRetryChoice, providerWaitChoice(agent)] : [checkRetryChoice],
-      purpose: { kind: 'check-report' },
+      purpose: { kind: 'check-report', checkRunId, position: missing.position },
     }
   }
 
@@ -631,7 +639,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         `**${checkRetryChoice}** starts a new agent for this check. **${checkFailedChoice}** records it as a failed check, the same as when the agent reports a failure.`,
       ].join('\n\n'),
       choices: [checkRetryChoice, checkFailedChoice],
-      purpose: { kind: 'check-report' },
+      purpose: { kind: 'check-report', checkRunId, position: missing.position },
       ...(attachments.length > 0 && { attachments }),
     }
   }
