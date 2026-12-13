@@ -51,7 +51,13 @@ afterEach(async () => {
 
 const setStub = (
   agent: 'claude' | 'codex',
-  state: { version?: string; signedIn?: boolean; authMethod?: string; apiKeySource?: string },
+  state: {
+    version?: string
+    signedIn?: boolean
+    authMethod?: string
+    apiKeySource?: string
+    rateLimitsHang?: boolean
+  },
 ) => writeFile(path.join(home, `stub-${agent}.json`), JSON.stringify(state))
 
 async function start(
@@ -310,6 +316,54 @@ describe('Agent health', () => {
     await auth('third', '4')
     expect(await codexState()).toBe('ready')
   }, 90_000)
+
+  test('Check again reads a new Codex sign-in while an earlier check waits on its usage read', async () => {
+    const auth = async (refresh: string) => {
+      await mkdir(path.join(home, 'codex'), { recursive: true })
+      await writeFile(
+        path.join(home, 'codex', 'auth.json'),
+        JSON.stringify({ tokens: { refresh_token: refresh } }),
+      )
+    }
+    await auth('first')
+    const client = await start({ codex: true })
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
+      'Codex to be ready',
+    )
+    const run = await client.ok<{ id: string }>('POST', '/dev/runs', {
+      agent: 'codex',
+      cwd: scratch,
+      prompt: steps({ authError: true, failTurn: true }, { exit: 1 }),
+    })
+    await waitUntil(
+      async () => (await client.getRun(run.id)).run.state === 'finished' || undefined,
+      'the failed Run to finish',
+    )
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'signed-out' || undefined,
+      'Codex to be signed out',
+    )
+
+    const reads = async () =>
+      (await readFile(path.join(home, 'stub-usage-reads.jsonl'), 'utf8').catch(() => ''))
+        .trim()
+        .split('\n')
+        .filter(Boolean).length
+    await setStub('codex', { rateLimitsHang: true })
+    const before = await reads()
+    void client.ok('POST', '/agents/health/check').catch(() => undefined)
+    await waitUntil(async () => (await reads()) > before || undefined, 'a held usage read', 5_000)
+
+    await auth('second')
+    void client.ok('POST', '/agents/health/check').catch(() => undefined)
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
+      'Codex to be ready before the held usage read times out',
+      7_000,
+    )
+    expect(await reads()).toBe(before + 1)
+  })
 
   test('a sign-in test Run that ends without an answer lets Ted try the next Run, then the queue', async () => {
     const auth = async (refresh: string) => {
