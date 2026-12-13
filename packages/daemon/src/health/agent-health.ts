@@ -95,7 +95,12 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const probeAfterMs = options.probeAfterMs ?? limitProbeMs
   const inspected = new Map<AgentKind, AgentHealth>()
   const latest = new Map<AgentKind, AgentHealth>()
-  const checking = new Map<AgentKind, { promise: Promise<AgentHealth>; applied: boolean }>()
+  interface Check {
+    promise: Promise<AgentHealth>
+    applied: boolean
+    stamp?: string | undefined
+  }
+  const checking = new Map<AgentKind, Check>()
   const readyListeners = new Set<(kind: AgentKind) => void>()
   const pausedListeners = new Set<(kind: AgentKind, state: AgentHealthState) => void>()
   const probeListeners = new Set<(kind: AgentKind) => string | undefined>()
@@ -482,12 +487,13 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
 
   function checkOne(kind: AgentKind): Promise<AgentHealth> {
     const running = checking.get(kind)
-    if (running && !running.applied) return running.promise
-    const check = { applied: false }
+    if (running && (!running.applied || running.stamp === signInStamp(kind))) return running.promise
+    const check: Omit<Check, 'promise'> = { applied: false }
     const promise = inspect(kind)
       .then(withSandboxProblem)
       .then(async (health) => {
         if (closed) return health
+        check.stamp = signInStamp(kind)
         apply(health)
         check.applied = true
         if (kind === 'pi') showPiSandbox()
