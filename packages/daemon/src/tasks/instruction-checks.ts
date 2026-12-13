@@ -303,6 +303,17 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       fix: mayFix,
     })
     const choice = await deps.choose(task, check)
+    const held = subAgents.checkHold(task, choice)
+    if (held !== undefined) {
+      await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
+      return {
+        kind: 'missing',
+        reason: held,
+        durationMs: elapsed(),
+        changed: false,
+        retryable: false,
+      }
+    }
     const paused = await deps.providerPaused(choice.lead.agent, false)
     if (paused !== undefined) {
       const trouble: AgentTrouble = { agent: choice.lead.agent, cause: 'paused', reason: paused }
@@ -314,17 +325,6 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         changed: false,
         retryable: false,
         trouble,
-      }
-    }
-    const held = subAgents.checkHold(task, choice)
-    if (held !== undefined) {
-      await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
-      return {
-        kind: 'missing',
-        reason: held,
-        durationMs: elapsed(),
-        changed: false,
-        retryable: false,
       }
     }
     const runId = subAgents.requestForCheck(task, {
