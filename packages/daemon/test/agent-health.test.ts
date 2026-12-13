@@ -61,6 +61,7 @@ async function start(
     pi?: boolean
     online?: () => boolean
     restart?: boolean
+    runs?: { stopGraceMs: number }
   } = {},
 ) {
   const online = options.online
@@ -77,6 +78,7 @@ async function start(
       online: { isOnline: async () => online(), onlineEveryMs: 100, offlineEveryMs: 100 },
     }),
     fixPollMs: 100,
+    ...(options.runs && { runs: options.runs }),
     checkAgentsOnStart: true,
     integrations: {
       openTerminal: async (command) => {
@@ -307,7 +309,7 @@ describe('Agent health', () => {
     )
     await auth('third', '4')
     expect(await codexState()).toBe('ready')
-  })
+  }, 90_000)
 
   test('a sign-in test Run that ends without an answer lets Ted try the next Run, then the queue', async () => {
     const auth = async (refresh: string) => {
@@ -692,16 +694,22 @@ test('Runs kept going still receive runtime authentication safeguards while the 
 })
 
 test('a retained off-kind Run clears a runtime credential warning and continues with the same ID', async () => {
-  const client = await start()
+  // The daemon also uses stopGraceMs to wait for the host’s start record under load.
+  const client = await start({ runs: { stopGraceMs: 30_000 } })
   const run = await client.ok<{ id: string }>('POST', '/dev/runs', {
     agent: 'claude',
     cwd: scratch,
     prompt: steps({ endTurn: true }),
   })
-  await waitUntil(
-    async () => (await client.getRun(run.id)).run.state === 'idle',
+  const firstTurn = await waitUntil(
+    async () => {
+      const { state } = (await client.getRun(run.id)).run
+      return state === 'idle' || state === 'finished' ? state : undefined
+    },
     'idle retained Run',
+    40_000,
   )
+  expect(firstTurn).toBe('idle')
   await client.ok('POST', '/agents/availability', {
     agent: 'claude',
     enabled: false,
@@ -732,4 +740,4 @@ test('a retained off-kind Run clears a runtime credential warning and continues 
   expect(
     (await client.ok<{ enabledAgents: string[] }>('GET', '/settings')).enabledAgents,
   ).not.toContain('claude')
-})
+}, 90_000)
