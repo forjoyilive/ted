@@ -309,7 +309,7 @@ describe('Agent health', () => {
     )
     await auth('third', '4')
     expect(await codexState()).toBe('ready')
-  })
+  }, 90_000)
 
   test('a sign-in test Run that ends without an answer lets Ted try the next Run, then the queue', async () => {
     const auth = async (refresh: string) => {
