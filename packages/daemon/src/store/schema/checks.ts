@@ -168,6 +168,7 @@ export const checkResults = State.SQLite.table({
     notRerun: State.SQLite.boolean({ nullable: true }),
     noReport: State.SQLite.text({ nullable: true }),
     noReportMs: State.SQLite.integer({ nullable: true }),
+    noReportTrouble: State.SQLite.text({ nullable: true }),
     retried: State.SQLite.text({ nullable: true }),
     changeKey: State.SQLite.text({ nullable: true }),
   },
@@ -304,6 +305,25 @@ export const checksEvents = {
       position: Schema.Number,
       reason: Schema.String,
       durationMs: Schema.Number,
+      at: Schema.String,
+    }),
+  }),
+  checkReportMissingV2: Events.synced({
+    name: 'v2.CheckReportMissing',
+    schema: Schema.Struct({
+      taskId: Schema.String,
+      checkRunId: Schema.String,
+      position: Schema.Number,
+      reason: Schema.String,
+      durationMs: Schema.Number,
+      trouble: Schema.optional(
+        Schema.Struct({
+          agent: Schema.String,
+          cause: Schema.String,
+          reason: Schema.String,
+          resetsAt: Schema.optional(Schema.String),
+        }),
+      ),
       at: Schema.String,
     }),
   }),
@@ -643,6 +663,16 @@ export const checksMaterializers = State.SQLite.materializers(checksEvents, {
   'v1.CheckReportMissing': ({ checkRunId, position, reason, durationMs }) => [
     checkResults
       .update({ noReport: reason, noReportMs: durationMs })
+      .where({ id: `${checkRunId}:${position}` }),
+    checkBoundaries.delete().where({ id: `${checkRunId}:start:${position}` }),
+  ],
+  'v2.CheckReportMissing': ({ checkRunId, position, reason, durationMs, trouble }) => [
+    checkResults
+      .update({
+        noReport: reason,
+        noReportMs: durationMs,
+        noReportTrouble: trouble === undefined ? null : JSON.stringify(trouble),
+      })
       .where({ id: `${checkRunId}:${position}` }),
     checkBoundaries.delete().where({ id: `${checkRunId}:start:${position}` }),
   ],
