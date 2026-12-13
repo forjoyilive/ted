@@ -272,6 +272,42 @@ export function sequence(id: string): number {
   return global * 1_000_000 + client
 }
 
+const tedStopEntries = new Set([
+  'v1.TaskStoppedByTed',
+  'v1.TedStopAnswered',
+  'v1.TaskStopped',
+  'v1.TaskResumed',
+  'v1.TaskResumedOvernight',
+  'v1.TaskRetried',
+])
+
+export function pendingTedStop(
+  log: readonly { id: string; name: string; data: string; at: string }[],
+  leadRunId: string | undefined,
+): string | undefined {
+  const last = log
+    .filter((entry) => tedStopEntries.has(entry.name))
+    .toSorted((a, b) => sequence(a.id) - sequence(b.id))
+    .at(-1)
+  if (last?.name !== 'v1.TaskStoppedByTed' || leadRunId === undefined) return undefined
+  // SAFETY: v1.TaskStoppedByTed is committed with a string runId.
+  return (JSON.parse(last.data) as { runId?: string }).runId === leadRunId ? last.at : undefined
+}
+
+export function stoppedByTed(
+  log: readonly { name: string; data: string; at: string }[],
+  run: { id: string; since: string } | undefined,
+): boolean {
+  if (run === undefined) return false
+  return log.some(
+    (entry) =>
+      entry.name === 'v1.TaskStoppedByTed' &&
+      entry.at >= run.since &&
+      // SAFETY: v1.TaskStoppedByTed is committed with a string runId.
+      (JSON.parse(entry.data) as { runId?: string }).runId === run.id,
+  )
+}
+
 function describeOpenError(error: unknown): string {
   let event: string | undefined
   let message = ''
@@ -460,6 +496,7 @@ export async function openContext({
   const movingAfterChecks = new Set<string>()
   const heldMerges = new Map<string, string>()
   const stoppingTasks = new Set<string>()
+  const nothingWorkingTasks = new Set<string>()
 
   const tellWriters = (error?: unknown) => {
     for (const listener of writeListeners) listener(error)
@@ -1185,7 +1222,14 @@ export async function openContext({
       lead?.state === 'finished' && lead.ended !== null
         ? (JSON.parse(lead.ended) as RunEnding).how
         : undefined
-    const leadStopped = leadEnding === 'stopped'
+    const leadStopped =
+      leadEnding === 'stopped' ||
+      (lead !== undefined &&
+        leadEnding !== undefined &&
+        stoppedByTed(reads.log(row.id), {
+          id: lead.id,
+          since: lead.revivedAt ?? lead.startedAt,
+        }))
     const requests = taskComments.filter((row) => isOpenRequest(row) && row.heldFor === null)
     const exitedOnFailure =
       leadEnding !== undefined &&
@@ -1250,6 +1294,7 @@ export async function openContext({
       }),
       stage,
       ...(leadWorks && { mergeLeadWorks: true }),
+      ...(nothingWorkingTasks.has(row.id) && { nothingWorking: true }),
       ...(leadLive && { leadLive }),
       ...(leadStopped &&
         !held &&
@@ -2835,6 +2880,7 @@ export async function openContext({
     movingAfterChecks,
     heldMerges,
     stoppingTasks,
+    nothingWorkingTasks,
     commit,
     persisted,
     stopWatchingLeader,

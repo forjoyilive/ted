@@ -301,16 +301,18 @@ test('an answer or a Comment restarts a Task Lead stopped while it waited, unles
   expect(after.find((c) => c.kind === 'question')?.answer).toBeUndefined()
 }, 90_000)
 
-test('after a quit Ted offers the Tasks that were working, restarts the chosen ones and leaves the rest', async () => {
+test('after a quit Ted offers the Tasks whose Task Leads were working or idle, restarts the chosen ones and leaves the rest', async () => {
   const client = await startTed()
   const restarted = await create(client, steps({ waitFor: '/never' }), { start: true })
   const left = await create(client, steps({ waitFor: '/never' }), { start: true })
   const byHand = await create(client, steps({ waitFor: '/never' }), { start: true })
+  const idle = await create(client, steps({ endTurn: true }), { start: true })
   const leads = new Map<string, string>()
   for (const task of [restarted, left, byHand]) {
     const working = await waitFor(client, task, (t) => t.runs[0]?.state === 'working', 'to work')
     leads.set(task.id, working.leadRunId ?? '')
   }
+  await waitFor(client, idle, (t) => t.runs[0]?.state === 'idle', 'to end its turn')
   await client.ok('POST', `/tasks/${byHand.id}/stop`)
 
   const stubHealth = path.join(home, 'stub-claude.json')
@@ -325,14 +327,14 @@ test('after a quit Ted offers the Tasks that were working, restarts the chosen o
     id: string
     stoppedAt: string
   }[]
-  expect(offered.map((t) => t.id).sort()).toEqual([restarted.id, left.id].sort())
+  expect(offered.map((t) => t.id).sort()).toEqual([restarted.id, left.id, idle.id].sort())
   const held = ((await reopened.call('GET', '/tasks')).body as Task[]).filter(
     (t) => t.runs.length > 0 || t.statuses.includes('paused') || t.statuses.includes('queued'),
   )
   expect(held).toEqual([])
 
   const token = (await loadRunTokens(tedPaths(home).runTokenKey)).issue(leads.get(left.id) ?? '')
-  const answer = { restart: [restarted.id], leave: [left.id, byHand.id] }
+  const answer = { restart: [restarted.id], leave: [left.id, byHand.id, idle.id] }
   expect((await api(daemon.port, token).call('POST', '/ted-stops/answer', answer)).status).toBe(403)
   const answered = await reopened.call('POST', '/ted-stops/answer', answer)
   expect(answered).toMatchObject({ status: 200, body: [] })

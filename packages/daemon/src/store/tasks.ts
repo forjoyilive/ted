@@ -23,7 +23,7 @@ import {
   type TedStoppedTask,
 } from '@ted/protocol'
 import { isCleanup, mergesHere } from '@ted/protocol/stage'
-import { placeholderFactory, type StoreContext, sequence } from './context.ts'
+import { pendingTedStop, placeholderFactory, type StoreContext, stoppedByTed } from './context.ts'
 import { intervalBoundaries, isSubAgentRequested } from './interval-schema.ts'
 import {
   comments,
@@ -54,15 +54,6 @@ import type {
   StoredTask,
   TreeRef,
 } from './types.ts'
-
-const tedStopEntries = new Set([
-  'v1.TaskStoppedByTed',
-  'v1.TedStopAnswered',
-  'v1.TaskStopped',
-  'v1.TaskResumed',
-  'v1.TaskResumedOvernight',
-  'v1.TaskRetried',
-])
 
 export interface TasksArea extends TaskHistory {
   createTask(input: NewTask): Promise<Task>
@@ -110,6 +101,7 @@ export interface TasksArea extends TaskHistory {
     at?: string,
   ): void
   tedStopPending(taskId: string): boolean
+  leadStoppedByTed(taskId: string, runId: string): boolean
   answerTedStop(taskId: string, choice: 'restart' | 'leave'): void
   tedStops(): TedStoppedTask[]
   leadNudged(taskId: string, runId: string): void
@@ -155,6 +147,7 @@ export interface TasksArea extends TaskHistory {
   taskVersion(): number
   taskBuilds(): number
   setTaskStopping(taskId: string, on: boolean): void
+  setNothingWorking(taskId: string, on: boolean): void
 }
 
 export function tasksArea(ctx: StoreContext): TasksArea {
@@ -165,6 +158,7 @@ export function tasksArea(ctx: StoreContext): TasksArea {
     movingAfterChecks,
     heldMerges,
     stoppingTasks,
+    nothingWorkingTasks,
     commit,
     allTasks,
     taskDraft,
@@ -254,14 +248,8 @@ export function tasksArea(ctx: StoreContext): TasksArea {
     }
   }
 
-  const pendingTedStop = (taskId: string, leadRunId: string | undefined): string | undefined => {
-    const last = logRows(taskId)
-      .filter((entry) => tedStopEntries.has(entry.name))
-      .toSorted((a, b) => sequence(a.id) - sequence(b.id))
-      .at(-1)
-    if (last?.name !== 'v1.TaskStoppedByTed' || leadRunId === undefined) return undefined
-    return (JSON.parse(last.data) as { runId?: string }).runId === leadRunId ? last.at : undefined
-  }
+  const pendingTedStopOf = (taskId: string, leadRunId: string | undefined): string | undefined =>
+    pendingTedStop(logRows(taskId), leadRunId)
 
   return {
     async createTask({
@@ -808,7 +796,14 @@ export function tasksArea(ctx: StoreContext): TasksArea {
     },
     tedStopPending(taskId) {
       const lead = taskRuns(taskId).find((run) => run.parentRunId === null)
-      return pendingTedStop(taskId, lead?.id) !== undefined
+      return pendingTedStopOf(taskId, lead?.id) !== undefined
+    },
+    leadStoppedByTed(taskId, runId) {
+      const run = taskRuns(taskId).find((r) => r.id === runId)
+      return (
+        run !== undefined &&
+        stoppedByTed(logRows(taskId), { id: runId, since: run.revivedAt ?? run.startedAt })
+      )
     },
     answerTedStop(taskId, choice) {
       commit(events.tedStopAnswered({ taskId, choice, at: new Date().toISOString() }))
@@ -817,7 +812,7 @@ export function tasksArea(ctx: StoreContext): TasksArea {
     tedStops() {
       return listTasks().flatMap((task) => {
         if (!task.canResume) return []
-        const stoppedAt = pendingTedStop(task.id, task.leadRunId)
+        const stoppedAt = pendingTedStopOf(task.id, task.leadRunId)
         if (stoppedAt === undefined) return []
         return [
           {
@@ -1170,6 +1165,15 @@ export function tasksArea(ctx: StoreContext): TasksArea {
         if (!taskRow(taskId)) return
         stoppingTasks.add(taskId)
       } else stoppingTasks.delete(taskId)
+      if (taskRow(taskId)) updatedTask(taskId)
+    },
+    setNothingWorking(taskId, on) {
+      if (nothingWorkingTasks.has(taskId) === on) return
+      storeState.stateCommits += 1
+      if (on) {
+        if (!taskRow(taskId)) return
+        nothingWorkingTasks.add(taskId)
+      } else nothingWorkingTasks.delete(taskId)
       if (taskRow(taskId)) updatedTask(taskId)
     },
   }

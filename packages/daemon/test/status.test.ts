@@ -54,6 +54,35 @@ describe('interrupted Tasks', () => {
   })
 })
 
+describe('Tasks with nothing working on them', () => {
+  test('offer Resume with their own line in place of old activity, at Merge too', () => {
+    for (const stage of ['validate', 'merge'] as const) {
+      const facts = at({ stage, nothingWorking: true, agentActivity: 'Reading the App code' })
+      expect(taskCanResume(facts)).toBe(true)
+      expect(taskActivity(facts)).toBe('Nothing is working on this Task. Resume to carry on.')
+    }
+  })
+
+  test('keep the stopped-Lead line when Ted knows the Lead stopped', () => {
+    expect(taskActivity(at({ interrupted: true, nothingWorking: true }))).toBe(
+      'The Task Lead has stopped. Resume to carry on.',
+    )
+  })
+
+  test.each<Partial<TaskFacts>>([
+    { stage: 'backlog' },
+    { stage: 'done' },
+    { runs: ['idle'] },
+    { openRequests: 1 },
+    { queue: { place: 1 } },
+    { blockedBy: ['NB-2'] },
+    { paused: 'Offline' },
+    { stopped: { at: '2026-11-09T20:00:00Z', runs: 1, why: 'human' } },
+  ])('do not offer Resume during another state: %j', (other) => {
+    expect(taskCanResume(at({ nothingWorking: true, ...other }))).toBe(false)
+  })
+})
+
 describe('a Comment on a Task whose Task Lead ended', () => {
   test('wakes it even while a request is open', () => {
     expect(taskWakesOnComment(at({ interrupted: true }))).toBe(true)

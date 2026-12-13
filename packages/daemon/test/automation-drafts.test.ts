@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type {
@@ -435,6 +435,13 @@ describe('Automation Prompt drafting', () => {
       })
       if (cause === 'auth') {
         await writeFile(healthFile, JSON.stringify({ resumeSteps, turnStartDelayMs: 700 }))
+        if (agent === 'codex') {
+          await mkdir(path.join(home, 'codex'), { recursive: true })
+          await writeFile(
+            path.join(home, 'codex', 'auth.json'),
+            JSON.stringify({ tokens: { refresh_token: 'new' } }),
+          )
+        }
         await client.call('POST', '/agents/health/check')
       }
       await waitUntil(

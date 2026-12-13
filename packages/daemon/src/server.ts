@@ -116,6 +116,7 @@ const dataRoutes: Route<BaseOptions>[] = [
       if (!keepRuns && data.status().state === 'ready') {
         const services = await data.services()
         services.tasks.stoppingForQuit()
+        await services.store.persisted()
         await services.runs.stopAll()
       }
       if (res.destroyed) setImmediate(onShutdown)

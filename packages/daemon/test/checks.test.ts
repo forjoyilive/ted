@@ -33,6 +33,7 @@ import {
   stopDaemonWithin,
   stubClaudePath,
   stubCodexPath,
+  stubPiPath,
   waitUntil,
 } from './helpers.ts'
 import { skipInsideTedSandbox } from './support/ted-sandbox.ts'
@@ -817,7 +818,7 @@ describe('Instruction Checks at Validate', () => {
         '        agent: pi',
       ].join('\n'),
     )
-    const client = await startTed(ted)
+    const client = await startTed(ted, { piBin: stubPiPath })
     const task = await startTask(client, committingLead())
     const asked = await tripWait(
       ted,
@@ -908,7 +909,11 @@ describe('Instruction Checks at Validate', () => {
     const [run] = await finishedRuns(client, task, 1)
     expect(run?.outcome).toBe('failed')
     expect(run?.checks.map((c) => [c.name, c.state, c.retried])).toEqual([
-      ['Crashy', 'passed', 'its Run failed or was stopped before it reported'],
+      [
+        'Crashy',
+        'passed',
+        'its Run failed before it reported: The sub-agent’s process ended before it finished its turn.',
+      ],
       ['Strict', 'failed', undefined],
     ])
     const started = (await threadEvents(client, task)).map((e) => e.text)
@@ -1545,6 +1550,73 @@ describe('Checks across restarts', () => {
     )
     expect(told).toContain(`failure case ${shortReference(failures[0]?.id ?? '')}`)
     await writeFile(go, '')
+  }, 90_000)
+
+  test('a Task Lead the quit stopped while Validate’s Checks ran keeps the send-back for the Lead the user restarts', async () => {
+    const ted = trial
+    const go = path.join(ted.scratch, 'go')
+    await workflow(
+      ted,
+      `      - { name: Tests, run: "echo run >> stub-count; while [ ! -e '${go}' ]; do sleep 0.05; done; exit 1" }`,
+    )
+    let client = await startTed(ted)
+    const task = await startTask(
+      client,
+      steps(
+        { everyMessage: [{ endTurn: true }] },
+        { run: ['sh', '-c', 'echo x > a.txt'] },
+        advance,
+        advance,
+        { endTurn: true },
+      ),
+    )
+    const count = await worktreeFile(client, task, 'stub-count')
+    await tripWait(
+      ted,
+      () =>
+        readFile(count, 'utf8').then(
+          (t) => t.startsWith('run\n') || undefined,
+          () => undefined,
+        ),
+      'the Check to start',
+    )
+    const idle = await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.runs[0]?.state === 'idle' ? current : undefined
+      },
+      'the Task Lead to end its turn',
+    )
+    await client.ok('POST', '/shutdown')
+    await stopTed(ted)
+
+    client = await startTed(ted)
+    await writeFile(go, '')
+    const back = await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        return current?.stage === 'work' && current.checksActive !== true ? current : undefined
+      },
+      'the Task to return to Work',
+    )
+    expect(back).toMatchObject({ leadRunId: idle.leadRunId, runs: [], canResume: true })
+    expect(await client.ok<{ id: string }[]>('GET', '/ted-stops')).toMatchObject([{ id: task.id }])
+
+    await client.ok('POST', '/ted-stops/answer', { restart: [task.id], leave: [] })
+    const told = await tripWait(
+      ted,
+      async () => {
+        const current = await getTask(client, task.id)
+        if (!current?.leadRunId || current.leadRunId === idle.leadRunId) return undefined
+        const run = (await client.getRun(current.leadRunId)).run as { prompt?: string }
+        const all = [run.prompt ?? '', ...(await userMessages(client, current.leadRunId))]
+        return all.find((m) => m.includes('# Send-back 1 of 5 from Validate'))
+      },
+      'the restarted Task Lead to get the send-back',
+    )
+    expect(told).toContain('# Send-back 1 of 5 from Validate')
   }, 90_000)
 })
 

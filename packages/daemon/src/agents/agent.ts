@@ -105,6 +105,8 @@ export interface AgentHealthSpec {
   signIn(env: NodeJS.ProcessEnv): string
   signInStamp?(env: NodeJS.ProcessEnv): string | undefined
   signInChangedAt?(env: NodeJS.ProcessEnv): number | undefined
+  runSignOutReason?(provider: string | undefined): string
+  runSignOutFrom?(reason: string): { provider?: string } | undefined
   update: string
   install: string
   ignoresOfflineAndLimits?: boolean
@@ -170,6 +172,7 @@ export interface Agent {
   problemFrom(line: string): RunProblem | undefined
   tokensFrom(line: string): TokenCount | undefined
   authErrorFrom(line: string): boolean
+  authProviderFrom?(line: string): string | undefined
   usageFrom(line: string): UsageSignal | undefined
   retryingFrom(line: string): boolean | undefined
   credentialFrom(line: string): CredentialReport | undefined
