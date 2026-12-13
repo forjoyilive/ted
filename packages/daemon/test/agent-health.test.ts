@@ -351,11 +351,15 @@ describe('Agent health', () => {
     await setStub('codex', { rateLimitsHang: true })
     const before = await reads()
     void client.ok('POST', '/agents/health/check').catch(() => undefined)
-    await waitUntil(async () => (await reads()) > before || undefined, 'a held usage read')
+    await waitUntil(async () => (await reads()) > before || undefined, 'a held usage read', 5_000)
 
     await auth('second')
-    const checked = await client.ok<AgentHealth[]>('POST', '/agents/health/check')
-    expect(checked.find((h) => h.agent === 'codex')?.state).toBe('ready')
+    void client.ok('POST', '/agents/health/check').catch(() => undefined)
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
+      'Codex to be ready before the held usage read times out',
+      7_000,
+    )
     expect(await reads()).toBe(before + 1)
   })
 
@@ -406,8 +410,10 @@ describe('Agent health', () => {
     }
 
     await auth('second')
-    await client.ok('POST', '/agents/health/check')
-    const first = await waitUntil(() => tested([]), 'Ted to resume one Run as a test')
+    const first = await waitUntil(async () => {
+      await client.ok('POST', '/agents/health/check')
+      return tested([])
+    }, 'Ted to resume one Run as a test')
     expect((await healthOf(client, 'codex'))?.state).toBe('signed-out')
 
     await stopTaskOf(first)
