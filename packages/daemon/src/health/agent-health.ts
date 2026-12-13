@@ -95,7 +95,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const probeAfterMs = options.probeAfterMs ?? limitProbeMs
   const inspected = new Map<AgentKind, AgentHealth>()
   const latest = new Map<AgentKind, AgentHealth>()
-  const checking = new Map<AgentKind, Promise<AgentHealth>>()
+  const checking = new Map<AgentKind, { promise: Promise<AgentHealth>; applied: boolean }>()
   const readyListeners = new Set<(kind: AgentKind) => void>()
   const pausedListeners = new Set<(kind: AgentKind, state: AgentHealthState) => void>()
   const probeListeners = new Set<(kind: AgentKind) => string | undefined>()
@@ -107,6 +107,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const usage = new Map<AgentKind, PlanUsage>()
   const usageTimers = new Map<AgentKind, NodeJS.Timeout>()
   const usageReads = new Set<AbortController>()
+  const readingUsage = new Set<AgentKind>()
   let offline = false
   let closed = false
 
@@ -397,7 +398,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
     const timer = setTimeout(
       () => {
         usageTimers.delete(kind)
-        const active = checking.get(kind)
+        const active = checking.get(kind)?.promise
         void (async () => {
           if (active) await active.catch(() => undefined)
           if (!closed) await checkOne(kind)
@@ -419,12 +420,14 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       wrongKeys.has(kind) ||
       billing(kind) !== 'subscription' ||
       !agent.readPlanUsage ||
-      !health.path
+      !health.path ||
+      readingUsage.has(kind)
     )
       return
     const before = usage.get(kind)
     const controller = new AbortController()
     usageReads.add(controller)
+    readingUsage.add(kind)
     try {
       const windows = await agent.readPlanUsage({
         binary: health.path,
@@ -447,6 +450,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       // Usage is best-effort; a failed read must not pause work or refresh its timestamp.
     } finally {
       usageReads.delete(controller)
+      readingUsage.delete(kind)
       scheduleUsage(kind)
     }
   }
@@ -477,21 +481,24 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   }
 
   function checkOne(kind: AgentKind): Promise<AgentHealth> {
-    let running = checking.get(kind)
-    if (!running) {
-      running = inspect(kind)
-        .then(withSandboxProblem)
-        .then(async (health) => {
-          if (closed) return health
-          apply(health)
-          if (kind === 'pi') showPiSandbox()
-          await refreshUsage(kind, health)
-          return latest.get(kind) ?? health
-        })
-        .finally(() => checking.delete(kind))
-      checking.set(kind, running)
-    }
-    return running
+    const running = checking.get(kind)
+    if (running && !running.applied) return running.promise
+    const check = { applied: false }
+    const promise = inspect(kind)
+      .then(withSandboxProblem)
+      .then(async (health) => {
+        if (closed) return health
+        apply(health)
+        check.applied = true
+        if (kind === 'pi') showPiSandbox()
+        await refreshUsage(kind, health)
+        return latest.get(kind) ?? health
+      })
+      .finally(() => {
+        if (checking.get(kind) === check) checking.delete(kind)
+      })
+    checking.set(kind, Object.assign(check, { promise }))
+    return promise
   }
 
   async function check(
