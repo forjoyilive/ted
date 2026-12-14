@@ -4,6 +4,11 @@
   gap: 10px;
 }
 
+.workflow {
+  --workflow-stage-width: 108px;
+  --workflow-action-width: 152px;
+}
+
 .groupLabel {
   margin: 0;
   color: var(--text-muted);
@@ -12,20 +17,6 @@
   line-height: 1.45;
   letter-spacing: 0.03em;
   text-transform: uppercase;
-}
-
-.row {
-  min-width: 932px;
-  display: grid;
-  grid-template-columns: 136px 72px 76px 72px 96px minmax(160px, 1fr) 64px minmax(0, 1fr);
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 0 14px;
-}
-
-.line {
-  border-top: 1px solid var(--border-subtle);
 }
 
 .holding {

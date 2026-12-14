@@ -190,6 +190,33 @@ describe('Factory settings sections', () => {
 })
 
 describe('Library settings', () => {
+  test('Library Workflow fits the window and keeps the focused effort control in view', async () => {
+    const window = await launchApp()
+    await openSettings(window)
+    await settingsNav(window).getByRole('button', { name: 'Library', exact: true }).click()
+    const workflow = window.getByRole('region', { name: 'Workflow', exact: true })
+    const effort = workflow.getByRole('combobox', { name: 'Clarify effort', exact: true })
+    await effort.waitFor()
+    for (const width of [1280, 900]) {
+      await window.setViewportSize({ width, height: 800 })
+      const sources = workflow.getByText('Source', { exact: true }).filter({ visible: true })
+      if (width === 1280) expect(await sources.count()).toBe(1)
+      else expect(await sources.count()).toBeGreaterThan(1)
+      const overflow = await workflow.evaluate((section) =>
+        [section, ...section.querySelectorAll('div')].some(
+          (element) => element.scrollWidth > element.clientWidth + 1,
+        ),
+      )
+      expect(overflow).toBe(false)
+      await workflow.getByRole('combobox', { name: 'Clarify depth' }).press('Tab')
+      expect(await effort.evaluate((control) => control === document.activeElement)).toBe(true)
+      const box = await effort.boundingBox()
+      expect(box && box.x + box.width).toBeLessThanOrEqual(width)
+      await workflow.getByRole('button', { name: 'Override in Library' }).first().click()
+      await workflow.getByRole('button', { name: 'Reset to default' }).click()
+    }
+  })
+
   test('Edit in Library and a sign-off change save straight to the Library folder', async () => {
     const window = await launchApp()
     await openSettings(window)

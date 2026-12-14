@@ -37,7 +37,7 @@
 
 .workflowRow {
   min-width: 932px;
-  grid-template-columns: 128px 72px 76px 60px 104px minmax(160px, 1fr) 68px minmax(0, 1fr);
+  grid-template-columns: var(--workflow-stage-width, 128px) 72px 76px 60px 104px minmax(160px, 1fr) 68px var(--workflow-action-width, minmax(0, 1fr));
 }
 
 @container workflow (max-width: 931px) {
@@ -87,7 +87,9 @@
   }
 
   .cellLabel {
-    display: block;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     color: var(--text-caption);
     font-size: var(--text-12);
   }

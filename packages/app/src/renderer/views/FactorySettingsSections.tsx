@@ -315,22 +315,7 @@ function WorkflowSectionView({
       <SectionHeading id="workflow" setting="factory.workflow" />
       <OvernightNotice />
       <div className={`${styles.table} ${styles.workflowTable}`}>
-        <div className={`${styles.workflowRow} ${styles.headRow}`}>
-          <span>Stage</span>
-          <span>On</span>
-          <span className={styles.gateHeading}>
-            Sign-off
-            <Help>
-              When on, the Task waits for your approval at the end of this Stage before moving on.
-              If the Stage skips itself, its sign-off is skipped too.
-            </Help>
-          </span>
-          <span>Send-backs</span>
-          <span>Clarify depth</span>
-          <span>Task Lead effort</span>
-          <span>From</span>
-          <span className={base.visuallyHidden}>Actions</span>
-        </div>
+        <WorkflowHeader source="From" />
         {view.stages.map((row) => (
           <StageRow
             key={row.id}
@@ -433,7 +418,7 @@ function StageRow({
           <Edited when={edited.size > 0 || cleanup?.edited === true} />
         </span>
         <span className={styles.cells}>
-          <Cell label="On">
+          <WorkflowCell label="On">
             {row.id === 'done' ? (
               dash
             ) : fixed ? (
@@ -453,8 +438,8 @@ function StageRow({
                 onChange={(enabled) => onStage({ enabled })}
               />
             )}
-          </Cell>
-          <Cell label="Sign-off">
+          </WorkflowCell>
+          <WorkflowCell label="Sign-off">
             {decides ? (
               <Toggle
                 label={`${name} sign-off`}
@@ -464,8 +449,8 @@ function StageRow({
             ) : (
               dash
             )}
-          </Cell>
-          <Cell label="Send-backs">
+          </WorkflowCell>
+          <WorkflowCell label="Send-backs">
             {decides ? (
               <input
                 aria-label={`${name} send-backs`}
@@ -480,8 +465,8 @@ function StageRow({
             ) : (
               dash
             )}
-          </Cell>
-          <Cell label="Clarify depth">
+          </WorkflowCell>
+          <WorkflowCell label="Clarify depth">
             {hasClarifyRounds(row.id) ? (
               <Select
                 fullWidth
@@ -499,8 +484,8 @@ function StageRow({
             ) : (
               dash
             )}
-          </Cell>
-          <Cell label="Task Lead effort">
+          </WorkflowCell>
+          <WorkflowCell label="Task Lead effort">
             {agent ? (
               <StageEffort
                 stage={name}
@@ -512,10 +497,10 @@ function StageRow({
             ) : (
               dash
             )}
-          </Cell>
-          <Cell label="From">
+          </WorkflowCell>
+          <WorkflowCell label="From">
             <FromChip layer={from} />
-          </Cell>
+          </WorkflowCell>
         </span>
         <span className={styles.actions}>
           {row.id === 'backlog' && <span className={styles.always}>Always first</span>}
@@ -609,11 +594,39 @@ interface CleanupRow {
   onSteps: () => void
 }
 
-function Cell({ label, children }: { label: string; children: ReactNode }) {
+function SignOffHelp() {
+  return (
+    <Help>
+      When on, the Task waits for your approval at the end of this Stage before moving on. If the
+      Stage skips itself, its sign-off is skipped too.
+    </Help>
+  )
+}
+
+export function WorkflowHeader({ source }: { source: 'From' | 'Source' }) {
+  return (
+    <div className={`${styles.workflowRow} ${styles.headRow}`}>
+      <span>Stage</span>
+      <span>On</span>
+      <span className={styles.gateHeading}>
+        Sign-off
+        <SignOffHelp />
+      </span>
+      <span>Send-backs</span>
+      <span>Clarify depth</span>
+      <span>Task Lead effort</span>
+      <span>{source}</span>
+      <span className={base.visuallyHidden}>Actions</span>
+    </div>
+  )
+}
+
+export function WorkflowCell({ label, children }: { label: string; children: ReactNode }) {
   return (
     <span className={styles.cell}>
-      <span className={styles.cellLabel} aria-hidden>
-        {label}
+      <span className={styles.cellLabel}>
+        <span aria-hidden>{label}</span>
+        {label === 'Sign-off' && <SignOffHelp />}
       </span>
       {children}
     </span>
