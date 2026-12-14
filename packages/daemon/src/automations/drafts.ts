@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import type { AgentKind, AutomationPromptDraft, DraftAutomationPromptRequest } from '@ted/protocol'
+import type { AutomationPromptDraft, DraftAutomationPromptRequest } from '@ted/protocol'
 import { chatToolPolicy } from '@ted/protocol/run'
-import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
+import { AgentDisabledError, agentWait } from '../agent-eligibility.ts'
 import { RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
 import { chatItems } from '../runs/conversations.ts'
@@ -49,23 +49,25 @@ export function createAutomationDrafts(options: AutomationsOptions) {
       throw new RequestError(404, 'No such Prompt draft')
     return draft
   }
-  const hold = (draft: StoredAutomationDraft, agent: AgentKind) =>
-    agentStartHold(store, agent, draft.id, {
+  const paused = (draft: StoredAutomationDraft) =>
+    draft.input.agent &&
+    agentWait(store, draft.input.agent, draft.id, {
       factoryId: draft.factoryId,
       model: draft.input.model,
       agents,
-    })
-  const paused = (draft: StoredAutomationDraft) =>
-    draft.input.agent && (hold(draft, draft.input.agent) ?? store.agentPauses()[draft.input.agent])
-  const view = (draft: StoredAutomationDraft): AutomationPromptDraft => ({
-    id: draft.id,
-    factoryId: draft.factoryId,
-    state: draft.state,
-    ...(draft.prompt !== undefined && { prompt: draft.prompt }),
-    ...(draft.error !== undefined && { error: draft.error }),
-    ...toolActivity(draft.id),
-    ...(active(draft) && paused(draft) && { paused: paused(draft) }),
-  })
+    })?.reason
+  const view = (draft: StoredAutomationDraft): AutomationPromptDraft => {
+    const reason = active(draft) ? paused(draft) : undefined
+    return {
+      id: draft.id,
+      factoryId: draft.factoryId,
+      state: draft.state,
+      ...(draft.prompt !== undefined && { prompt: draft.prompt }),
+      ...(draft.error !== undefined && { error: draft.error }),
+      ...toolActivity(draft.id),
+      ...(reason && { paused: reason }),
+    }
+  }
   function toolActivity(id: string): Pick<AutomationPromptDraft, 'chat'> {
     const run = store.getRun(id)
     if (!run || chatToolPolicy(run.agent) !== 'isolated') return {}
@@ -250,13 +252,7 @@ export function createAutomationDrafts(options: AutomationsOptions) {
         .map((d) => ({ id: d.id, rank: Date.parse(d.createdAt), factoryId: d.factoryId })),
     runnable: (id) => {
       const draft = saved.get(id)
-      return (
-        !closed &&
-        !!draft &&
-        !!draft.input.agent &&
-        !hold(draft, draft.input.agent) &&
-        !paused(draft)
-      )
+      return !closed && !!draft && !!draft.input.agent && !paused(draft)
     },
     launch: (id) => launch(id),
     candidates: () => saved.list().map((d) => d.id),

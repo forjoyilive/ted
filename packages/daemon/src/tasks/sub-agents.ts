@@ -15,7 +15,7 @@ import {
 } from '@ted/protocol'
 import { shortReference } from '@ted/protocol/reference'
 import { validates } from '@ted/protocol/stage'
-import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
+import { AgentDisabledError, type AgentWait, agentWait } from '../agent-eligibility.ts'
 import type { Agents } from '../agents/index.ts'
 import { RequestError } from '../errors.ts'
 import * as git from '../git.ts'
@@ -45,7 +45,7 @@ export interface SubAgents {
     task: StoredTask,
     input: { name: string; prompt: string; choice: ReviewerChoice; runNow?: boolean },
   ): string | undefined
-  checkHold(task: StoredTask, choice: ReviewerChoice): string | undefined
+  checkHold(task: StoredTask, choice: ReviewerChoice): AgentWait | undefined
   trouble(runId: string): AgentTrouble | undefined
   cancelForCheck(runId: string): Promise<void>
   result(runId: string): Promise<SubAgentWait>
@@ -295,8 +295,24 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     return started.length + queued.length
   }
 
-  function refuseRepeat(task: StoredTask, name: string, agent: AgentKind, reviewer: boolean): void {
-    const paused = store.agentPauses()[agent]
+  function subAgentWait(
+    task: StoredTask,
+    agent: AgentKind,
+    model: string | undefined,
+  ): AgentWait | undefined {
+    if (agent === 'pi')
+      return agentWait(store, agent, undefined, { factoryId: task.factoryId, model, agents })
+    const reason = store.agentPauses()[agent]
+    return reason === undefined ? undefined : { why: 'paused', reason }
+  }
+
+  function refuseRepeat(
+    task: StoredTask,
+    name: string,
+    agent: AgentKind,
+    reviewer: boolean,
+    paused: string | undefined,
+  ): void {
     if (paused !== undefined) {
       const providerName = agentDisplayNames[agent]
       throw new RequestError(
@@ -664,7 +680,13 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
           )
         }
         const reviewerName = `Reviewer · ${stageTitle(task.stage)}`
-        refuseRepeat(task, reviewerName, choice.lead.agent, true)
+        refuseRepeat(
+          task,
+          reviewerName,
+          choice.lead.agent,
+          true,
+          store.agentPauses()[choice.lead.agent],
+        )
         const id = crypto.randomUUID()
         const request = store.requestSubAgent({
           id,
@@ -710,15 +732,9 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         0,
         maxNameLength,
       )
-      refuseRepeat(task, name, agent, false)
-      if (agent === 'pi') {
-        const held = agentStartHold(store, agent, undefined, {
-          factoryId: task.factoryId,
-          model,
-          agents,
-        })
-        if (held !== undefined) throw new RequestError(409, held)
-      }
+      const wait = subAgentWait(task, agent, model)
+      refuseRepeat(task, name, agent, false, wait?.why === 'paused' ? wait.reason : undefined)
+      if (wait?.why === 'settings') throw new RequestError(409, wait.reason)
       const request = store.requestSubAgent({
         id: crypto.randomUUID(),
         taskId: task.id,
@@ -858,12 +874,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       return id
     },
     checkHold(task, choice) {
-      if (choice.lead.agent !== 'pi') return undefined
-      return agentStartHold(store, choice.lead.agent, undefined, {
-        factoryId: task.factoryId,
-        model: choice.lead.model,
-        agents,
-      })
+      return subAgentWait(task, choice.lead.agent, choice.lead.model)
     },
     trouble(runId) {
       const run = store.getRun(runId)

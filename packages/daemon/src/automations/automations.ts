@@ -33,7 +33,7 @@ import {
   type SchedulePreview,
   systemTimeZone,
 } from '@ted/protocol'
-import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
+import { AgentDisabledError, agentWait } from '../agent-eligibility.ts'
 import type { Agents } from '../agents/index.ts'
 import type { Banners } from '../banners.ts'
 import { type Clock, systemClock, type Timer } from '../clock.ts'
@@ -453,12 +453,12 @@ export function createAutomations(options: AutomationsOptions): Automations {
 
   function firingHold(firing: StoredFiring, agent: AgentKind): string | undefined {
     const automation = saved.get(firing.automationId)
-    return agentStartHold(store, agent, firing.id, {
+    return agentWait(store, agent, firing.id, {
       factoryId: automation?.factoryId,
       model: automation?.model,
       agents,
       alwaysAuto: true,
-    })
+    })?.reason
   }
 
   function queuedFirings(): StoredFiring[] {
@@ -493,9 +493,7 @@ export function createAutomations(options: AutomationsOptions): Automations {
       const firing = saved.firing(id)
       const agent = firing && agentOf(firing)
       const hold =
-        agent === undefined
-          ? 'its Provider is unknown'
-          : ((firing && firingHold(firing, agent)) ?? store.agentPauses()[agent])
+        agent === undefined ? 'its Provider is unknown' : firing && firingHold(firing, agent)
       if (hold !== undefined && firing?.agentPhase === 'queued' && !store.getRun(id)) {
         setImmediate(() => {
           void endCheckAgent(id, { why: `The agent Run couldn’t start: ${hold}` })
@@ -704,13 +702,12 @@ export function createAutomations(options: AutomationsOptions): Automations {
   function checkAgentHold(automation: StoredAutomation): string | undefined {
     return (
       store.newWorkHold() ??
-      agentStartHold(store, automation.agent, undefined, {
+      agentWait(store, automation.agent, undefined, {
         factoryId: automation.factoryId,
         model: automation.model,
         agents,
         alwaysAuto: true,
-      }) ??
-      store.agentPauses()[automation.agent]
+      })?.reason
     )
   }
 
@@ -1323,8 +1320,7 @@ export function createAutomations(options: AutomationsOptions): Automations {
     }
     if (status === 'queued') {
       const agent = agentOf(firing)
-      const reason =
-        agent === undefined ? undefined : (firingHold(firing, agent) ?? store.agentPauses()[agent])
+      const reason = agent === undefined ? undefined : firingHold(firing, agent)
       return reason !== undefined
         ? { kind: 'paused', reason }
         : { kind: 'queued', place: place(firing.id) }

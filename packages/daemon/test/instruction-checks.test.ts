@@ -210,7 +210,8 @@ describe('an instruction Check with no verdict', () => {
         getComment: (id) => store.getComment(id),
       },
       subAgents: {
-        checkHold: () => undefined,
+        checkHold: () =>
+          options.paused === undefined ? undefined : { why: 'paused', reason: options.paused },
         requestForCheck: () => {
           const id = `run-${requested.length + 1}`
           requested.push(id)
@@ -235,8 +236,8 @@ describe('an instruction Check with no verdict', () => {
         return found
       },
       stopping: stopping.signal,
-      providerPaused: async (_agent, recheck) =>
-        recheck && 'pausedOnRecheck' in options ? options.pausedOnRecheck : options.paused,
+      recheckPause: async () =>
+        'pausedOnRecheck' in options ? options.pausedOnRecheck : options.paused,
       providerReady: (_agent, signal) =>
         Promise.race([
           options.ready ?? new Promise<boolean>(() => undefined),

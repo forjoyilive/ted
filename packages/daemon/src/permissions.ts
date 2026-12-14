@@ -2,7 +2,10 @@ import type { PermissionMode } from '@ted/protocol'
 import type { Banners } from './banners.ts'
 import type { TedStore } from './store/index.ts'
 
-export function factoryPermissions(store: TedStore, factoryId: string): PermissionMode {
+export function factoryPermissions(
+  store: Pick<TedStore, 'settings'>,
+  factoryId: string,
+): PermissionMode {
   return store.settings().factoryPermissions[factoryId] === 'bypass' ? 'bypass' : 'auto'
 }
 

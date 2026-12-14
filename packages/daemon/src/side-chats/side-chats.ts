@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { RunChat, SideChat } from '@ted/protocol'
 import { chatToolPolicy } from '@ted/protocol/run'
-import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
+import { AgentDisabledError, agentWait } from '../agent-eligibility.ts'
 import type { Agents } from '../agents/index.ts'
 import { RequestError } from '../errors.ts'
 import type { AgentHealthMonitor } from '../health/agent-health.ts'
@@ -43,13 +43,12 @@ export function createSideChats(options: {
   let closed = false
   let release: (() => void) | undefined
   const pending = (c: StoredSideChat) => store.runMessages(c.id).find((m) => m.id === c.messageId)
-  const hold = (c: StoredSideChat) =>
-    agentStartHold(store, c.lead.agent, c.id, {
+  const paused = (c: StoredSideChat) =>
+    agentWait(store, c.lead.agent, c.id, {
       factoryId: c.factoryId,
       model: c.lead.model,
       agents,
-    })
-  const paused = (c: StoredSideChat) => hold(c) ?? store.agentPauses()[c.lead.agent]
+    })?.reason
   const changed = () => {
     const busy =
       saved.list().some((c) => c.state === 'queued' || c.state === 'working') ||
@@ -118,6 +117,7 @@ export function createSideChats(options: {
       () => true,
       () => false,
     )
+    const reason = paused(c)
     return {
       id: c.id,
       sourceRunId: c.sourceRunId,
@@ -125,7 +125,7 @@ export function createSideChats(options: {
       truncated: c.truncated,
       state: c.state,
       available,
-      ...(paused(c) && { paused: paused(c) }),
+      ...(reason && { paused: reason }),
       ...(c.error && { error: c.error }),
       chat: conversation(c),
     }
@@ -267,7 +267,7 @@ export function createSideChats(options: {
         })),
     runnable: (id) => {
       const c = saved.get(id)
-      return !closed && !!c && !hold(c) && !paused(c) && !!store.getTask(c.taskId)
+      return !closed && !!c && !paused(c) && !!store.getTask(c.taskId)
     },
     begin(id) {
       const c = saved.get(id)

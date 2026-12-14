@@ -186,7 +186,7 @@ export interface InstructionCheckDeps extends CheckQuestionDeps {
   repos(task: StoredTask): Promise<InstructionRepo[]>
   checkLog(task: Task, checkRunId: string, position: number): string
   saveAttachment?: (file: string, name: string, mediaType: string) => Promise<Attachment>
-  providerPaused(agent: AgentKind, recheck: boolean): Promise<string | undefined>
+  recheckPause(agent: AgentKind): Promise<string | undefined>
   providerReady(agent: AgentKind, signal: AbortSignal): Promise<boolean>
 }
 
@@ -308,8 +308,9 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       fix: mayFix,
     })
     const choice = await deps.choose(task, check)
-    const held = subAgents.checkHold(task, choice)
-    if (held !== undefined) {
+    const wait = subAgents.checkHold(task, choice)
+    if (wait?.why === 'settings') {
+      const held = wait.reason
       await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
       return {
         kind: 'missing',
@@ -319,8 +320,8 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         retryable: false,
       }
     }
-    const paused = await deps.providerPaused(choice.lead.agent, false)
-    if (paused !== undefined) {
+    if (wait?.why === 'paused') {
+      const paused = wait.reason
       const trouble: AgentTrouble = { agent: choice.lead.agent, cause: 'paused', reason: paused }
       await writeReport(log, `Ted didn’t start an agent for this check: ${paused}`)
       return {
@@ -525,7 +526,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         ? await ready()
         : 'interrupted'
     }
-    const paused = await deps.providerPaused(agent, true)
+    const paused = await deps.recheckPause(agent)
     if (paused === undefined && missing.trouble?.cause === 'paused') return 'retry'
     const question =
       earlier ??
