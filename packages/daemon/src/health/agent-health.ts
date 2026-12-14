@@ -34,6 +34,7 @@ import type { Sandbox } from '../sandbox.ts'
 import type { TedStore } from '../store/index.ts'
 import type { OpenTerminal } from '../terminal.ts'
 import { runCli, versionIn } from './cli.ts'
+import { createRunSignOuts } from './run-sign-out.ts'
 
 export const healthIntervalMs = 10 * 60 * 1000
 export const fixPollMs = 5_000
@@ -78,13 +79,6 @@ export interface AgentHealthOptions {
   sandbox?: Pick<Sandbox, 'problem'>
 }
 
-interface RunSignOut {
-  stamp: string | undefined
-  tryNext: boolean
-  provider?: string
-  testRunId?: string
-}
-
 interface Limit {
   resetsAt?: string
   timer: NodeJS.Timeout
@@ -108,7 +102,6 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const watches = new Map<AgentKind, NodeJS.Timeout>()
   const limits = new Map<AgentKind, Limit>()
   const wrongKeys = new Map<AgentKind, string | undefined>()
-  const runSignOuts = new Map<AgentKind, RunSignOut>()
   const usage = new Map<AgentKind, PlanUsage>()
   const usageTimers = new Map<AgentKind, NodeJS.Timeout>()
   const usageReads = new Set<AbortController>()
@@ -141,25 +134,28 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
   const billing = (kind: AgentKind): Billing =>
     isBilledAgent(kind) ? store.settings().billing[kind] : 'subscription'
   const pausesFor = (kind: AgentKind) => agents.get(kind).health.ignoresOfflineAndLimits !== true
+  const signOuts = createRunSignOuts({
+    fromReason(kind, reason) {
+      const named = agents.get(kind).health.runSignOutFrom?.(reason)
+      if (named) return named
+      if (
+        reason === pausedReason(kind, 'signed-out', undefined, store.settings()) ||
+        reason === `${agentDisplayNames[kind]} is signed out`
+      )
+        return {}
+      return undefined
+    },
+    changedAt(kind) {
+      const agent = agents.get(kind)
+      return agent.health.signInChangedAt?.(agent.environment(options.runEnv(), billing(kind)))
+    },
+    hasStampReader: (kind) => agents.get(kind).health.signInStamp !== undefined,
+    stamp: signInStamp,
+    probeRun,
+  })
   for (const kind of agentKinds) {
     const reason = store.agentPauses()[kind]
-    const signedOut = [
-      pausedReason(kind, 'signed-out', undefined, store.settings()),
-      `${agentDisplayNames[kind]} is signed out`,
-    ]
-    if (reason === undefined) continue
-    const agent = agents.get(kind)
-    const named = agent.health.runSignOutFrom?.(reason)
-    if (!signedOut.includes(reason) && named === undefined) continue
-    const changedAt = agent.health.signInChangedAt?.(
-      agent.environment(options.runEnv(), billing(kind)),
-    )
-    const since = Date.parse(store.agentPausedSince(kind) ?? '')
-    runSignOuts.set(kind, {
-      stamp: signInStamp(kind),
-      tryNext: changedAt !== undefined && !(changedAt <= since),
-      ...(named?.provider !== undefined && { provider: named.provider }),
-    })
+    if (reason !== undefined) signOuts.restore(kind, reason, store.agentPausedSince(kind))
   }
 
   function fixFor(kind: AgentKind, state: AgentHealthState): FixCommand | undefined {
@@ -234,10 +230,11 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
     if (!found) return undefined
     const limit = pausesFor(kind) ? limits.get(kind) : undefined
     const wrongKey = wrongKeys.has(kind)
+    const signOut = found.state === 'ready' ? signOuts.current(kind) : undefined
     const state: AgentHealthState =
       found.state !== 'ready'
         ? found.state
-        : runSignOuts.has(kind)
+        : signOut
           ? 'signed-out'
           : wrongKey
             ? 'wrong-credential'
@@ -246,7 +243,6 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
               : limit
                 ? 'usage-limit'
                 : 'ready'
-    const signOut = found.state === 'ready' ? runSignOuts.get(kind) : undefined
     const runReason = agents.get(kind).health.runSignOutReason
     const reason =
       state === 'unavailable'
@@ -356,15 +352,6 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
     return agent.health.signInStamp?.(agent.environment(options.runEnv(), billing(kind)))
   }
 
-  function trySignIn(kind: AgentKind): void {
-    const signOut = runSignOuts.get(kind)
-    if (!signOut) return
-    const stamp = signInStamp(kind)
-    const testRunId = probeRun(kind)
-    if (testRunId === undefined) runSignOuts.delete(kind)
-    else runSignOuts.set(kind, { ...signOut, stamp, tryNext: false, testRunId })
-  }
-
   function probeRun(kind: AgentKind): string | undefined {
     for (const listener of probeListeners) {
       const runId = listener(kind)
@@ -375,15 +362,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
 
   function apply(health: AgentHealth): AgentHealth {
     inspected.set(health.agent, health)
-    const signOut = runSignOuts.get(health.agent)
-    if (
-      signOut &&
-      health.state === 'ready' &&
-      (signOut.tryNext ||
-        (agents.get(health.agent).health.signInStamp !== undefined &&
-          signInStamp(health.agent) !== signOut.stamp))
-    )
-      trySignIn(health.agent)
+    signOuts.checked(health.agent, health.state === 'ready')
     const { version } = health
     if (version !== undefined)
       for (const listener of versionListeners) listener(health.agent, version)
@@ -516,9 +495,7 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       for (const kind of kinds) {
         if (!enabled(kind) && !retained(kind)) continue
         wrongKeys.delete(kind)
-        const signOut = runSignOuts.get(kind)
-        if (signOut && agents.get(kind).health.signInStamp === undefined)
-          runSignOuts.set(kind, { ...signOut, tryNext: true })
+        signOuts.checkAgain(kind)
       }
     }
     return Promise.all(
@@ -689,22 +666,16 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       return fresh || (await checkOne(kind)).state === 'ready'
     },
     authFailed(kind, provider) {
-      runSignOuts.set(kind, {
-        stamp: signInStamp(kind),
-        tryNext: false,
-        ...(provider !== undefined && { provider }),
-      })
+      signOuts.failed(kind, provider)
       if (inspected.has(kind)) publish(kind)
       checkOne(kind).catch((error: unknown) => console.error('agent health check failed:', error))
     },
     limited,
     testEnded(kind, runId) {
-      if (runSignOuts.get(kind)?.testRunId !== runId) return
-      trySignIn(kind)
-      if (!runSignOuts.has(kind) && inspected.has(kind)) publish(kind)
+      if (signOuts.testEnded(kind, runId) && inspected.has(kind)) publish(kind)
     },
     usable(kind) {
-      const signedIn = runSignOuts.delete(kind)
+      const signedIn = signOuts.gotThrough(kind)
       clearLimit(kind)
       if (signedIn && inspected.has(kind)) publish(kind)
     },
