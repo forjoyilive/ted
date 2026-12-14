@@ -197,7 +197,7 @@ import {
   stageWith,
   validates,
 } from '@ted/protocol/stage'
-import { agentStartHold, type StartScope } from '../agent-eligibility.ts'
+import { agentStartHold, agentWait, type StartScope } from '../agent-eligibility.ts'
 import type { AutoModeSignal } from '../agents/agent.ts'
 import { diffTexts } from '../agents/diff.ts'
 import type { Agents } from '../agents/index.ts'
@@ -1889,10 +1889,15 @@ export function createTasks(options: {
       ),
     ]).filter((q) => q.kind !== 'sub-agent' || subAgentRunnable(q.id))
 
-  function continuationAgent(task: StoredTask, run: Run): AgentKind {
-    return task.leadRestartPending || leadLifecycle.restartWaiting(task.id)
-      ? (task.lead?.agent ?? run.agent)
-      : run.agent
+  function continuationWait(task: StoredTask, run: Run) {
+    const agent =
+      task.leadRestartPending || leadLifecycle.restartWaiting(task.id)
+        ? (task.lead?.agent ?? run.agent)
+        : run.agent
+    return agentWait(store, agent, agent === run.agent ? run.id : undefined, {
+      ...taskScope(task, agent),
+      pauseAgent: run.agent,
+    })
   }
 
   function continuationsReady(includeFailures = false): QueueEntry[] {
@@ -1918,16 +1923,11 @@ export function createTasks(options: {
         )
           return []
         const run = liveLeadOf(store, task)
-        if (!run || !atIdlePoint(run) || store.agentPauses()[run.agent] !== undefined) return []
-        const nextAgent = continuationAgent(task, run)
+        if (!run || !atIdlePoint(run)) return []
         if (
-          !includeFailures &&
-          agentStartHold(
-            store,
-            nextAgent,
-            nextAgent === run.agent ? run.id : undefined,
-            taskScope(task, nextAgent),
-          )
+          includeFailures
+            ? store.agentPauses()[run.agent] !== undefined
+            : continuationWait(task, run)
         )
           return []
         const heldAt = continuationHeldAt(task)
@@ -1977,21 +1977,14 @@ export function createTasks(options: {
             false,
             (id) => {
               const now = find(taskId)
-              const nextAgent = continuationAgent(now, run)
               return (
                 !now.stopped &&
                 !now.archived &&
                 !now.waitsForBlockers &&
-                !agentStartHold(
-                  store,
-                  nextAgent,
-                  nextAgent === run.agent ? run.id : undefined,
-                  taskScope(now, nextAgent),
-                ) &&
+                !continuationWait(now, run) &&
                 store.newWorkHold() === undefined &&
                 now.leadRunId === run.id &&
                 store.getRun(run.id)?.state !== 'finished' &&
-                store.agentPauses()[run.agent] === undefined &&
                 (id === undefined || queuedAnswers(taskId).some((comment) => comment.id === id))
               )
             },
@@ -2083,24 +2076,21 @@ export function createTasks(options: {
     const request = store.subAgentRequests().find((r) => r.id === id)
     return (
       request !== undefined &&
-      !agentStartHold(store, request.agent, undefined, {
+      !agentWait(store, request.agent, undefined, {
         factoryId: taskNow(request.taskId)?.factoryId,
         model: request.model,
         agents,
-      }) &&
-      store.agentPauses()[request.agent] === undefined
+      })
     )
   }
 
   function heldReady(): QueueEntry[] {
-    const paused = store.agentPauses()
     return store.heldRuns().flatMap((held) => {
       const task = taskNow(held.taskId)
       const agent = task?.lead?.agent ?? held.agent
       if (
         !task ||
-        agentStartHold(store, agent, undefined, taskScope(task, agent)) ||
-        paused[agent] !== undefined ||
+        agentWait(store, agent, undefined, taskScope(task, agent)) ||
         inFlight.is(task.id, 'held')
       )
         return []
@@ -2129,14 +2119,12 @@ export function createTasks(options: {
   }
 
   function revivesReady(): QueueEntry[] {
-    const paused = store.agentPauses()
     return leadLifecycle.reviveCandidates().flatMap(({ taskId, factoryId, agent }) =>
-      agentStartHold(store, agent, taskNow(taskId)?.leadRunId, {
+      agentWait(store, agent, taskNow(taskId)?.leadRunId, {
         factoryId,
         model: taskNow(taskId)?.lead?.model,
         agents,
       }) ||
-      paused[agent] !== undefined ||
       inFlight.busy(taskId, ['held', 'hierarchy', 'deleting']) ||
       unfinishedChildren(taskId)
         ? []
@@ -2368,7 +2356,6 @@ export function createTasks(options: {
   }
 
   function runnable<T extends { id: string }>(entries: readonly T[]): T[] {
-    const paused = store.agentPauses()
     return entries.filter((entry) => {
       const task = taskNow(entry.id)
       if (inFlight.inHierarchyWork(entry.id) || stoppingByHand.has(entry.id)) return false
@@ -2376,9 +2363,7 @@ export function createTasks(options: {
       const agent = task?.lead?.agent
       return (
         agent === undefined ||
-        (task !== undefined &&
-          !agentStartHold(store, agent, undefined, taskScope(task, agent)) &&
-          paused[agent] === undefined)
+        (task !== undefined && !agentWait(store, agent, undefined, taskScope(task, agent)))
       )
     })
   }
@@ -4071,8 +4056,8 @@ export function createTasks(options: {
     drafts,
     find,
     stopping: stopping.signal,
-    providerPaused: async (agent, recheck) => {
-      if (recheck) await health.check([agent]).catch(() => undefined)
+    recheckPause: async (agent) => {
+      await health.check([agent]).catch(() => undefined)
       return store.agentPauses()[agent]
     },
     providerReady: (agent, signal) =>
@@ -4123,8 +4108,7 @@ export function createTasks(options: {
     const canRun = async (kind: AgentKind) =>
       enabled.includes(kind) &&
       agents.installed(kind) &&
-      store.agentPauses()[kind] === undefined &&
-      agentStartHold(store, kind, undefined, {
+      agentWait(store, kind, undefined, {
         factoryId: task.factoryId,
         model: tuned.model,
         agents,

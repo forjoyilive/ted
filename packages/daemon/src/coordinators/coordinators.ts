@@ -66,7 +66,7 @@ import {
   updateFailure,
 } from '@ted/protocol/local-folder'
 import { mergesHere } from '@ted/protocol/stage'
-import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
+import { AgentDisabledError, agentWait } from '../agent-eligibility.ts'
 import type { Agents } from '../agents/index.ts'
 import type { Banners } from '../banners.ts'
 import type { CacheLocations } from '../cache-layout.ts'
@@ -382,8 +382,8 @@ export function createCoordinators(options: {
   mkdir?: MakeDirectory
 }): Coordinators {
   const { home, store, runs, tasks, steering, workflows, automations, agents } = options
-  const chatHold = (c: StoredCoordinator) =>
-    agentStartHold(store, c.lead.agent, c.runId, {
+  const chatWait = (c: StoredCoordinator) =>
+    agentWait(store, c.lead.agent, c.runId, {
       factoryId: c.factoryId,
       model: c.lead.model,
       agents,
@@ -544,7 +544,8 @@ export function createCoordinators(options: {
     chatAgent: chatAgentView(agentOf(c), current),
   })
   const publicChat = (c: StoredCoordinator, current?: readonly { id: string }[]): Coordinator => {
-    const reason = chatHold(c) ?? c.error
+    const wait = chatWait(c)
+    const reason = wait?.why === 'settings' ? wait.reason : c.error
     return {
       id: c.id,
       factoryId: c.factoryId,
@@ -669,12 +670,7 @@ export function createCoordinators(options: {
         .map((c) => ({ id: c.id, factoryId: c.factoryId, kind: 'coordinator', rank: 0 })),
     runnable: (id) => {
       const c = saved.get(id)
-      return (
-        c !== undefined &&
-        !chatHold(c) &&
-        !stopping.has(id) &&
-        store.agentPauses()[c.lead.agent] === undefined
-      )
+      return c !== undefined && !chatWait(c) && !stopping.has(id)
     },
     begin(id) {
       if (closed) return

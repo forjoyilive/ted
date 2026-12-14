@@ -19,7 +19,7 @@ import type {
   StartPlanRequest,
 } from '@ted/protocol'
 import { planRequestLabel, planTitle, planTitleLength } from '@ted/protocol'
-import { AgentDisabledError, agentStartHold } from '../agent-eligibility.ts'
+import { AgentDisabledError, agentWait } from '../agent-eligibility.ts'
 import type { Agents } from '../agents/index.ts'
 import type { Banners } from '../banners.ts'
 import type { CacheLocations } from '../cache-layout.ts'
@@ -145,8 +145,8 @@ function firstLine(text: string, max = 500): string {
 export function createPlans(options: PlansOptions): Plans {
   const answeringQuestions = new Set<string>()
   const { store, runs, health, banners, workflows } = options
-  const planHold = (plan: StoredPlan) =>
-    agentStartHold(store, plan.agent, plan.id, {
+  const planWait = (plan: StoredPlan) =>
+    agentWait(store, plan.agent, plan.id, {
       factoryId: plan.factoryId,
       model: plan.model,
       agents: options.agents,
@@ -246,7 +246,7 @@ export function createPlans(options: PlansOptions): Plans {
         .map((p) => ({ id: p.id, rank: Date.parse(p.createdAt), factoryId: p.factoryId })),
     runnable(id) {
       const plan = saved.get(id)
-      return plan !== undefined && !planHold(plan) && store.agentPauses()[plan.agent] === undefined
+      return plan !== undefined && !planWait(plan)
     },
     launch: (id) => launch(id),
     candidates: () => live().map((p) => p.id),
@@ -536,9 +536,9 @@ export function createPlans(options: PlansOptions): Plans {
     const requests = saved.requests(plan.id)
     const latest = requests.findLast((r) => r.kind === 'proposal')
     const waitingOn = requests.findLast((r) => r.kind !== 'note' && r.answer === undefined)
+    const wait = planWait(plan)
     const paused =
-      planHold(plan) ??
-      (status === 'paused' ? (store.agentPauses()[plan.agent] ?? 'usage limit') : undefined)
+      wait?.why === 'settings' || status === 'paused' ? (wait?.reason ?? 'usage limit') : undefined
     return {
       id: plan.id,
       factoryId: plan.factoryId,

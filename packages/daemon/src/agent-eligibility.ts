@@ -19,7 +19,11 @@ export interface StartScope {
   alwaysAuto?: boolean
 }
 
-export function piSandboxHold(store: TedStore): string | undefined {
+type StartStore = Pick<TedStore, 'settings' | 'piSandboxProblem' | 'getRun'>
+
+export function piSandboxHold(
+  store: Pick<StartStore, 'settings' | 'piSandboxProblem'>,
+): string | undefined {
   const problem = store.piSandboxProblem()
   return problem === undefined || store.settings().piUnsandboxedAllowed
     ? undefined
@@ -27,7 +31,7 @@ export function piSandboxHold(store: TedStore): string | undefined {
 }
 
 export function agentStartHold(
-  store: TedStore,
+  store: StartStore,
   agent: AgentKind,
   runId: string | undefined,
   scope: StartScope,
@@ -44,4 +48,18 @@ export function agentStartHold(
   if (!live && scope.model === undefined && scope.agents.savedModel('pi') === undefined)
     return piModelHold
   return undefined
+}
+
+export type AgentWait = { why: 'settings' | 'paused'; reason: string }
+
+export function agentWait(
+  store: StartStore & Pick<TedStore, 'agentPauses'>,
+  agent: AgentKind,
+  runId: string | undefined,
+  scope: StartScope & { pauseAgent?: AgentKind },
+): AgentWait | undefined {
+  const held = agentStartHold(store, agent, runId, scope)
+  if (held !== undefined) return { why: 'settings', reason: held }
+  const paused = store.agentPauses()[scope.pauseAgent ?? agent]
+  return paused === undefined ? undefined : { why: 'paused', reason: paused }
 }
