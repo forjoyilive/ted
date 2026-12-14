@@ -527,7 +527,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         : 'interrupted'
     }
     const paused = await deps.recheckPause(agent)
-    if (paused === undefined && missing.trouble?.cause === 'paused') return 'retry'
+    if (!earlier && paused === undefined && missing.trouble?.cause === 'paused') return 'retry'
     const question =
       earlier ??
       store.postComment(providerQuestion(task, checkRunId, missing, agent, paused !== undefined))
