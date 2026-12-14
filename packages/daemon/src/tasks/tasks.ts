@@ -2084,13 +2084,20 @@ export function createTasks(options: {
     )
   }
 
+  function queueProviders() {
+    const { settings, piSandboxProblem, getRun } = store
+    const pauses = store.agentPauses()
+    return { settings, piSandboxProblem, getRun, agentPauses: () => pauses }
+  }
+
   function heldReady(): QueueEntry[] {
+    const providers = queueProviders()
     return store.heldRuns().flatMap((held) => {
       const task = taskNow(held.taskId)
       const agent = task?.lead?.agent ?? held.agent
       if (
         !task ||
-        agentWait(store, agent, undefined, taskScope(task, agent)) ||
+        agentWait(providers, agent, undefined, taskScope(task, agent)) ||
         inFlight.is(task.id, 'held')
       )
         return []
@@ -2119,8 +2126,9 @@ export function createTasks(options: {
   }
 
   function revivesReady(): QueueEntry[] {
+    const providers = queueProviders()
     return leadLifecycle.reviveCandidates().flatMap(({ taskId, factoryId, agent }) =>
-      agentWait(store, agent, taskNow(taskId)?.leadRunId, {
+      agentWait(providers, agent, taskNow(taskId)?.leadRunId, {
         factoryId,
         model: taskNow(taskId)?.lead?.model,
         agents,
@@ -2356,6 +2364,7 @@ export function createTasks(options: {
   }
 
   function runnable<T extends { id: string }>(entries: readonly T[]): T[] {
+    const providers = queueProviders()
     return entries.filter((entry) => {
       const task = taskNow(entry.id)
       if (inFlight.inHierarchyWork(entry.id) || stoppingByHand.has(entry.id)) return false
@@ -2363,7 +2372,7 @@ export function createTasks(options: {
       const agent = task?.lead?.agent
       return (
         agent === undefined ||
-        (task !== undefined && !agentWait(store, agent, undefined, taskScope(task, agent)))
+        (task !== undefined && !agentWait(providers, agent, undefined, taskScope(task, agent)))
       )
     })
   }
