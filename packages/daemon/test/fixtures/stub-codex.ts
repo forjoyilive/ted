@@ -41,6 +41,7 @@ function stubHealth(): {
   rateLimitsDelayMs?: number
   rateLimitsError?: boolean
   rateLimitsHang?: boolean
+  rateLimitsWaitFor?: string
   resumeSteps?: Step[]
   turnStartDelayMs?: number
   turnStartWaitFor?: string
@@ -252,6 +253,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       `${JSON.stringify({ pid: process.pid, cwd: process.cwd(), env: process.env })}\n`,
     )
     if (health.rateLimitsHang) continue
+    while (health.rateLimitsWaitFor && !existsSync(health.rateLimitsWaitFor)) await sleep(25)
     if (health.rateLimitsDelayMs) await sleep(health.rateLimitsDelayMs)
     if (health.rateLimitsError) send({ id, error: { code: -1, message: 'Usage unavailable' } })
     else

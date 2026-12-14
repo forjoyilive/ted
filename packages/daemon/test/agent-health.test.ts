@@ -56,7 +56,8 @@ const setStub = (
     signedIn?: boolean
     authMethod?: string
     apiKeySource?: string
-    rateLimitsHang?: boolean
+    rateLimitsWaitFor?: string
+    rateLimits?: { primary: { usedPercent: number; windowDurationMins: number } }
   },
 ) => writeFile(path.join(home, `stub-${agent}.json`), JSON.stringify(state))
 
@@ -331,6 +332,7 @@ describe('Agent health', () => {
       async () => (await healthOf(client, 'codex'))?.state === 'ready' || undefined,
       'Codex to be ready',
     )
+    await client.ok('POST', '/agents/health/check')
     const run = await client.ok<{ id: string }>('POST', '/dev/runs', {
       agent: 'codex',
       cwd: scratch,
@@ -350,11 +352,21 @@ describe('Agent health', () => {
         .trim()
         .split('\n')
         .filter(Boolean).length
-    await setStub('codex', { rateLimitsHang: true })
+    const releaseOld = path.join(home, 'release-old')
+    const releaseNew = path.join(home, 'release-new')
+    await setStub('codex', {
+      rateLimitsWaitFor: releaseOld,
+      rateLimits: { primary: { usedPercent: 91, windowDurationMins: 300 } },
+    })
+    const previous = (await healthOf(client, 'codex'))?.planUsage
     const before = await reads()
     void client.ok('POST', '/agents/health/check').catch(() => undefined)
     await waitUntil(async () => (await reads()) > before || undefined, 'a held usage read', 5_000)
 
+    await setStub('codex', {
+      rateLimitsWaitFor: releaseNew,
+      rateLimits: { primary: { usedPercent: 12, windowDurationMins: 300 } },
+    })
     await auth('second')
     void client.ok('POST', '/agents/health/check').catch(() => undefined)
     await waitUntil(
@@ -363,6 +375,15 @@ describe('Agent health', () => {
       7_000,
     )
     expect(await reads()).toBe(before + 1)
+    await writeFile(releaseOld, '')
+    await waitUntil(async () => (await reads()) > before + 1 || undefined, 'the new usage read')
+    expect((await healthOf(client, 'codex'))?.planUsage).toEqual(previous)
+    await writeFile(releaseNew, '')
+    await waitUntil(
+      async () => (await healthOf(client, 'codex'))?.planUsage?.windows[0]?.percent === 12,
+      'usage for the new sign-in',
+    )
+    expect(await reads()).toBe(before + 2)
   })
 
   test('a sign-in test Run that ends without an answer lets Ted try the next Run, then the queue', async () => {

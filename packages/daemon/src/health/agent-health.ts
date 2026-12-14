@@ -408,35 +408,41 @@ export function createAgentHealth(options: AgentHealthOptions): AgentHealthMonit
       readingUsage.has(kind)
     )
       return
+    const stamp = signInStamp(kind)
     const before = usage.get(kind)
     const controller = new AbortController()
     usageReads.add(controller)
     readingUsage.add(kind)
+    let windows: PlanWindow[] | undefined
     try {
-      const windows = await agent.readPlanUsage({
+      windows = await agent.readPlanUsage({
         binary: health.path,
         env: agent.environment(options.runEnv(), billing(kind)),
         cwd: home,
         signal: controller.signal,
       })
-      if (
-        closed ||
-        offline ||
-        billing(kind) !== 'subscription' ||
-        wrongKeys.has(kind) ||
-        usage.get(kind) !== before ||
-        windows === undefined
-      )
-        return
-      usage.set(kind, { windows, at: new Date().toISOString(), from: 'read' })
-      publish(kind)
     } catch {
       // Usage is best-effort; a failed read must not pause work or refresh its timestamp.
     } finally {
       usageReads.delete(controller)
       readingUsage.delete(kind)
-      scheduleUsage(kind)
     }
+    const changed = !closed && stamp !== signInStamp(kind)
+    if (
+      !changed &&
+      !closed &&
+      !offline &&
+      billing(kind) === 'subscription' &&
+      !wrongKeys.has(kind) &&
+      usage.get(kind) === before &&
+      windows !== undefined
+    ) {
+      usage.set(kind, { windows, at: new Date().toISOString(), from: 'read' })
+      publish(kind)
+    }
+    scheduleUsage(kind)
+    const current = inspected.get(kind)
+    if (changed && current) await refreshUsage(kind, current)
   }
 
   async function withSandboxProblem(health: AgentHealth): Promise<AgentHealth> {
