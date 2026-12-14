@@ -439,7 +439,7 @@ function StageRow({
               />
             )}
           </WorkflowCell>
-          <WorkflowCell label="Sign-off">
+          <SignOffCell>
             {decides ? (
               <Toggle
                 label={`${name} sign-off`}
@@ -449,7 +449,7 @@ function StageRow({
             ) : (
               dash
             )}
-          </WorkflowCell>
+          </SignOffCell>
           <WorkflowCell label="Send-backs">
             {decides ? (
               <input
@@ -621,12 +621,28 @@ export function WorkflowHeader({ source }: { source: 'From' | 'Source' }) {
   )
 }
 
-export function WorkflowCell({ label, children }: { label: string; children: ReactNode }) {
+export function SignOffCell({ children }: { children: ReactNode }) {
+  return (
+    <WorkflowCell label="Sign-off" help={<SignOffHelp />}>
+      {children}
+    </WorkflowCell>
+  )
+}
+
+export function WorkflowCell({
+  label,
+  help,
+  children,
+}: {
+  label: string
+  help?: ReactNode
+  children: ReactNode
+}) {
   return (
     <span className={styles.cell}>
       <span className={styles.cellLabel}>
         <span aria-hidden>{label}</span>
-        {label === 'Sign-off' && <SignOffHelp />}
+        {help}
       </span>
       {children}
     </span>

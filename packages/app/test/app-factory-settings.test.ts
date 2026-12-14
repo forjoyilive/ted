@@ -208,6 +208,13 @@ describe('Library settings', () => {
         ),
       )
       expect(overflow).toBe(false)
+      const help = workflow.getByRole('button', { name: 'Help', exact: true }).first()
+      await help.focus()
+      await workflow
+        .getByRole('tooltip')
+        .filter({ hasText: 'the Task waits for your approval' })
+        .waitFor()
+      await help.blur()
       await workflow.getByRole('combobox', { name: 'Clarify depth' }).press('Tab')
       expect(await effort.evaluate((control) => control === document.activeElement)).toBe(true)
       const box = await effort.boundingBox()

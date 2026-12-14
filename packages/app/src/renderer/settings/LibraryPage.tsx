@@ -46,6 +46,7 @@ import {
   InvalidNotice,
   Markdown,
   MergeCommitTitles,
+  SignOffCell,
   Toggle,
   ValidateRounds,
   WorkFailures,
@@ -389,7 +390,7 @@ function StageLine({
               />
             )}
           </WorkflowCell>
-          <WorkflowCell label="Sign-off">
+          <SignOffCell>
             {decides ? (
               <Toggle
                 label={`${name} sign-off`}
@@ -399,7 +400,7 @@ function StageLine({
             ) : (
               dash
             )}
-          </WorkflowCell>
+          </SignOffCell>
           <WorkflowCell label="Send-backs">
             {decides ? (
               <input
