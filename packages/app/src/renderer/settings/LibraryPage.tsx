@@ -46,14 +46,18 @@ import {
   InvalidNotice,
   Markdown,
   MergeCommitTitles,
+  SignOffCell,
   Toggle,
   ValidateRounds,
   WorkFailures,
+  WorkflowCell,
+  WorkflowHeader,
 } from '../views/FactorySettingsSections.tsx'
 import { FileDiff } from '../views/SaveSettingsDialog.tsx'
 import { SettingsPage } from './controls.tsx'
 import styles from './LibraryPage.module.css'
 import type { SettingsPageProps } from './sections.tsx'
+import settings from './settings.module.css'
 
 const depthNames: Record<ClarifyDepth, string> = {
   auto: 'Auto',
@@ -172,7 +176,10 @@ export function LibraryPage({ dispatch }: SettingsPageProps) {
       )}
       {view && draft && loaded && (
         <>
-          <section className={styles.group} aria-labelledby="library-workflow">
+          <section
+            className={`${styles.group} ${settings.wideGroup} ${styles.workflow}`}
+            aria-labelledby="library-workflow"
+          >
             <h2
               id="library-workflow"
               className={styles.groupLabel}
@@ -181,22 +188,7 @@ export function LibraryPage({ dispatch }: SettingsPageProps) {
               Workflow
             </h2>
             <div className={`${sections.table} ${sections.workflowTable}`}>
-              <div className={`${styles.row} ${sections.headRow}`}>
-                <span>Stage</span>
-                <span>On</span>
-                <span className={sections.gateHeading}>
-                  Sign-off
-                  <Help>
-                    When on, the Task waits for your approval at the end of this Stage before moving
-                    on. If the Stage skips itself, its sign-off is skipped too.
-                  </Help>
-                </span>
-                <span>Send-backs</span>
-                <span>Clarify depth</span>
-                <span>Task Lead effort</span>
-                <span>Source</span>
-                <span className={base.visuallyHidden}>Actions</span>
-              </div>
+              <WorkflowHeader source="Source" />
               {view.stages.map((row) => (
                 <StageLine
                   key={row.id}
@@ -366,10 +358,10 @@ function StageLine({
       : undefined
   return (
     <div
-      className={drift ? sections.stageDrift : undefined}
+      className={drift ? sections.stageDrift : sections.stageBlock}
       data-setting={isCleanup(row.id) ? 'app.library.workflow.cleanup' : undefined}
     >
-      <div className={`${styles.row} ${styles.line}`}>
+      <div className={sections.workflowRow}>
         <span className={sections.stageName}>
           {name}
           {row.custom && <CustomTag />}
@@ -378,86 +370,90 @@ function StageLine({
           )}{' '}
           <Edited when={edited} />
         </span>
-        <span>
-          {row.id === 'done' ? (
-            holding
-          ) : fixed ? (
-            <span className={sections.always} title={`${name} can’t be turned off`}>
-              Always on
-            </span>
-          ) : row.custom ? (
-            <InOrder name={name} where="the Library’s" />
-          ) : (
-            <Toggle
-              label={`${name} on`}
-              checked={stage?.enabled ?? row.enabled}
-              disabled={!row.inOrder}
-              {...(!row.inOrder && { title: `${name} isn’t in the Library’s order` })}
-              onChange={(enabled) => onStage({ enabled })}
-            />
-          )}
+        <span className={sections.cells}>
+          <WorkflowCell label="On">
+            {row.id === 'done' ? (
+              holding
+            ) : fixed ? (
+              <span className={sections.always} title={`${name} can’t be turned off`}>
+                Always on
+              </span>
+            ) : row.custom ? (
+              <InOrder name={name} where="the Library’s" />
+            ) : (
+              <Toggle
+                label={`${name} on`}
+                checked={stage?.enabled ?? row.enabled}
+                disabled={!row.inOrder}
+                {...(!row.inOrder && { title: `${name} isn’t in the Library’s order` })}
+                onChange={(enabled) => onStage({ enabled })}
+              />
+            )}
+          </WorkflowCell>
+          <SignOffCell>
+            {decides ? (
+              <Toggle
+                label={`${name} sign-off`}
+                checked={stage?.gate ?? row.gate}
+                onChange={(gate) => onStage({ gate })}
+              />
+            ) : (
+              dash
+            )}
+          </SignOffCell>
+          <WorkflowCell label="Send-backs">
+            {decides ? (
+              <input
+                aria-label={`${name} send-backs`}
+                className={sections.numberInput}
+                inputMode="numeric"
+                value={stage?.maxBack ?? ''}
+                placeholder="—"
+                onChange={(event) => {
+                  const text = event.target.value.replace(/\D/g, '')
+                  if (text !== '') onStage({ maxBack: Number(text) })
+                }}
+              />
+            ) : (
+              dash
+            )}
+          </WorkflowCell>
+          <WorkflowCell label="Clarify depth">
+            {hasClarifyRounds(row.id) ? (
+              <Select
+                fullWidth
+                aria-label="Clarify depth"
+                controlClassName={sections.cellSelect}
+                value={stage?.depth ?? 'auto'}
+                onChange={(event) => onStage({ depth: event.target.value as ClarifyDepth })}
+              >
+                {Object.entries(depthNames).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              dash
+            )}
+          </WorkflowCell>
+          <WorkflowCell label="Task Lead effort">
+            {agent ? (
+              <StageEffort
+                stage={name}
+                value={stage?.effort}
+                inherited={row.inheritedEffort}
+                source={row.inheritedEffortFrom}
+                onChange={(effort) => onStage({ effort })}
+              />
+            ) : (
+              dash
+            )}
+          </WorkflowCell>
+          <WorkflowCell label="Source">
+            {agent ? <FromChip layer={file !== null ? 'library' : 'ted'} /> : dash}
+          </WorkflowCell>
         </span>
-        <span>
-          {decides ? (
-            <Toggle
-              label={`${name} sign-off`}
-              checked={stage?.gate ?? row.gate}
-              onChange={(gate) => onStage({ gate })}
-            />
-          ) : (
-            dash
-          )}
-        </span>
-        <span>
-          {decides ? (
-            <input
-              aria-label={`${name} send-backs`}
-              className={sections.numberInput}
-              inputMode="numeric"
-              value={stage?.maxBack ?? ''}
-              placeholder="—"
-              onChange={(event) => {
-                const text = event.target.value.replace(/\D/g, '')
-                if (text !== '') onStage({ maxBack: Number(text) })
-              }}
-            />
-          ) : (
-            dash
-          )}
-        </span>
-        <span>
-          {hasClarifyRounds(row.id) ? (
-            <Select
-              fullWidth
-              aria-label="Clarify depth"
-              controlClassName={sections.cellSelect}
-              value={stage?.depth ?? 'auto'}
-              onChange={(event) => onStage({ depth: event.target.value as ClarifyDepth })}
-            >
-              {Object.entries(depthNames).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </Select>
-          ) : (
-            dash
-          )}
-        </span>
-        <span>
-          {agent ? (
-            <StageEffort
-              stage={name}
-              value={stage?.effort}
-              inherited={row.inheritedEffort}
-              source={row.inheritedEffortFrom}
-              onChange={(effort) => onStage({ effort })}
-            />
-          ) : (
-            dash
-          )}
-        </span>
-        <span>{agent && <FromChip layer={file !== null ? 'library' : 'ted'} />}</span>
         <span className={sections.actions}>
           {row.id === 'backlog' && <span className={sections.always}>Always first</span>}
           {row.id === 'done' && <span className={sections.always}>Always last</span>}
