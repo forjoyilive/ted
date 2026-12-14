@@ -246,7 +246,7 @@ describe('an instruction Check with no verdict', () => {
           ),
         ]),
     })
-    return { checks, requested }
+    return { checks, requested, stopping }
   }
 
   function checkRun(timeout = '20m') {
@@ -587,6 +587,30 @@ describe('an instruction Check with no verdict', () => {
       expect(posted.choices).toEqual([checkRetryChoice, 'Wait for Claude Code'])
       await checks.answer(task, posted, checkRetryChoice, '')
       await expect(asking).resolves.toBe('retry')
+    })
+
+    test('after a restart with the Provider ready, retrying withdraws the open question', async () => {
+      const { run, check } = checkRun()
+      const held: AgentTrouble = { agent: 'codex', cause: 'paused', reason: trouble.reason }
+      const report = { reason: held.reason, durationMs: 1, trouble: held }
+      store.checkStarted(run.id, 0)
+      store.checkReportMissing(run.id, 0, report)
+      const first = setUp([], { paused: held.reason })
+      const asking = first.checks.ask(task.id, run.id, { ...report, position: 0, check })
+      const posted = await providerQuestionFor(run.id, 0)
+      await store.persisted()
+      first.stopping.abort()
+      await expect(asking).resolves.toBe('interrupted')
+
+      await reopen()
+      const saved = store.awaitedReport(run.id)
+      if (!saved) throw new Error('no saved report')
+      expect(store.getComment(posted.id)?.answer).toBeUndefined()
+      const { checks } = setUp([], { ready: Promise.resolve(true) })
+      await expect(checks.ask(task.id, run.id, { ...saved, check }, posted.id)).resolves.toBe(
+        'retry',
+      )
+      expect(store.getComment(posted.id)?.answer).toMatchObject({ kind: 'withdrawn' })
     })
 
     test('a Check held for a paused Provider runs again without a question once the Provider is ready', async () => {
