@@ -454,7 +454,7 @@ describe('an instruction Check with no verdict', () => {
       expect(store.getComment(asked.id)?.answer).toMatchObject({ kind: 'withdrawn' })
     })
 
-    test('Wait for the Provider keeps waiting until it’s ready, also after a restart', async () => {
+    test('ask keeps waiting for the Provider when given the saved Wait answer', async () => {
       let ready: (value: boolean) => void = () => undefined
       const { checks } = setUp([], {
         paused: trouble.reason,
@@ -511,7 +511,7 @@ describe('an instruction Check with no verdict', () => {
       })
     }
 
-    test('a restart after the missing report is saved and before the question still asks about the Provider', async () => {
+    test('ask posts a Provider question for a saved missing report with no earlier question', async () => {
       const { run, check } = checkRun()
       store.checkStarted(run.id, 0)
       store.checkReportMissing(run.id, 0, { reason: trouble.reason, durationMs: 1, trouble })
@@ -533,7 +533,7 @@ describe('an instruction Check with no verdict', () => {
       await expect(asking).resolves.toBe('retry')
     })
 
-    test('after a restart, an earlier Check’s Wait answer in the same Check run doesn’t decide the next Check’s Provider', async () => {
+    test('a saved Wait answer matches only its own Check in the same Check run', async () => {
       let ready: (value: boolean) => void = () => undefined
       const first = setUp([], {
         paused: trouble.reason,
@@ -591,7 +591,7 @@ describe('an instruction Check with no verdict', () => {
       await expect(asking).resolves.toBe('retry')
     })
 
-    test('after a restart with the Provider ready, retrying withdraws the open question', async () => {
+    test('ask withdraws the saved open question when the Provider is ready', async () => {
       const { run, check } = checkRun()
       const held: AgentTrouble = { agent: 'codex', cause: 'paused', reason: trouble.reason }
       const report = { reason: held.reason, durationMs: 1, trouble: held }

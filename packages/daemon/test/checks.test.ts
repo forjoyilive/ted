@@ -441,11 +441,16 @@ describe('Checks at Validate entry', () => {
 
 const yamlText = (text: string) => `'${text.replaceAll("'", "''")}'`
 
-const instructionCheck = (name: string, agentSteps: string, extra: string[] = []) =>
+const instructionCheck = (
+  name: string,
+  agentSteps: string,
+  extra: string[] = [],
+  agent: 'claude' | 'codex' = 'claude',
+) =>
   [
     `      - name: ${name}`,
     `        instruction: ${yamlText(agentSteps)}`,
-    '        agent: claude',
+    `        agent: ${agent}`,
     ...extra.map((line) => `        ${line}`),
   ].join('\n')
 
@@ -598,6 +603,110 @@ describe('Instruction Checks at Validate', () => {
     expect(back).toContain('The agent changed files.')
     expect(back).toContain('I looked.\nResult: pass')
   }, 120_000)
+
+  test(
+    'a restart keeps one paused Provider question, asks separately for the next Check and retries when ready',
+    async () => {
+      const ted = trial
+      const pass = steps({ say: 'Result: pass' }, { endTurn: true })
+      await workflow(
+        ted,
+        [instructionCheck('Review', pass, [], 'codex'), instructionCheck('Docs', pass)].join('\n'),
+      )
+      const paused = { codexBin: path.join(ted.scratch, 'missing-codex') }
+      let client = await startTed(ted, paused)
+      const task = await startTask(client, committingLead())
+      const questions = async () =>
+        (await client.ok<Comment[]>('GET', `/tasks/${task.id}/comments`)).filter(
+          (c) => c.purpose?.kind === 'check-report',
+        )
+      const first = await tripWait(ted, async () => (await questions())[0], 'the Codex question')
+      const [run] = await checkRuns(client, task)
+      if (!run) throw new Error('Missing Check run')
+      expect(first).toMatchObject({
+        purpose: { checkRunId: run.id, position: 0 },
+        choices: ['Try again', 'Wait for Codex'],
+      })
+
+      await hostsStarted(ted.home)
+      await stopTed(ted)
+      client = await startTed(ted, paused)
+      await tripWait(
+        ted,
+        async () => {
+          expect((await questions()).map((c) => c.id)).toEqual([first.id])
+          const reply = await client.call('POST', `/comments/${first.id}/answer`, {
+            action: 'answer',
+            choice: 'Wait for Codex',
+          })
+          if (reply.status === 409) {
+            expect(reply.body).toMatchObject({ error: 'Ted is no longer waiting for this answer' })
+            return undefined
+          }
+          expect(reply.status).toBeLessThan(300)
+          return true
+        },
+        'recovery to accept Wait on the original question',
+      )
+      expect(await questions()).toMatchObject([
+        { id: first.id, answer: { choice: 'Wait for Codex' } },
+      ])
+
+      await stopTed(ted)
+      // Recovery must look up the earlier answer before a second open question can mask it.
+      const store = await openStore({ directory: tedPaths(ted.home).store })
+      try {
+        store.pauseAgent('codex', undefined)
+        store.checkFinished(run.id, 0, { state: 'passed', durationMs: 1 })
+        store.checkStarted(run.id, 1)
+        const reason = 'Claude Code isn’t installed'
+        store.pauseAgent('claude', reason)
+        store.checkReportMissing(run.id, 1, {
+          reason,
+          durationMs: 1,
+          trouble: { agent: 'claude', cause: 'paused', reason },
+        })
+        await store.persisted()
+      } finally {
+        await store.close()
+      }
+      client = await startTed(ted, { claudeBin: path.join(ted.scratch, 'missing-claude') })
+      const second = await tripWait(
+        ted,
+        async () => (await questions())[1],
+        'the Claude Code question',
+      )
+      expect(second).toMatchObject({
+        purpose: { checkRunId: run.id, position: 1 },
+        choices: ['Try again', 'Wait for Claude Code'],
+      })
+      expect(second.answer).toBeUndefined()
+
+      await hostsStarted(ted.home)
+      await stopTed(ted)
+      client = await startTed(ted)
+      await passedValidate(client, task)
+      const started = (await threadEvents(client, task)).filter((e) =>
+        e.text.startsWith('Sub-agent “Check · Docs” started'),
+      )
+      expect(started).toHaveLength(1)
+      expect(await questions()).toMatchObject([
+        { id: first.id, answer: { choice: 'Wait for Codex' } },
+        { id: second.id, answer: { kind: 'withdrawn' } },
+      ])
+      expect(await checkRuns(client, task)).toMatchObject([
+        { id: run.id, outcome: 'interrupted' },
+        {
+          outcome: 'passed',
+          checks: [
+            { name: 'Review', state: 'passed' },
+            { name: 'Docs', state: 'passed' },
+          ],
+        },
+      ])
+    },
+    tripMs,
+  )
 
   test('an instruction Check with no verdict is retried once and then asks the user, and the question and the waiting Check survive a restart, which asks again when the question is gone: Try again starts a new Check run that also retries once, Count it as failed is a failed Check; Run now runs one on a chosen Task without a failure case', async () => {
     const ted = trial
