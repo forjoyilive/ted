@@ -9,7 +9,6 @@ import {
   type Comment,
   checkFailedChoice,
   checkRetryChoice,
-  type SubAgentWait,
   type Task,
 } from '@ted/protocol'
 import * as git from '../git.ts'
@@ -24,7 +23,6 @@ import {
 import type { CheckRunnerResult } from './checks.ts'
 import { oneLine, reviewCommand } from './review-rounds.ts'
 import type { AgentTrouble, ReviewerChoice, SubAgents } from './sub-agents.ts'
-import { durationMs } from './worktree.ts'
 
 export interface InstructionRepo {
   name: string
@@ -169,8 +167,6 @@ type MissingReport = NonNullable<CheckRunnerResult['missing']>
 export interface InstructionCheckDeps extends CheckQuestionDeps {
   store: Pick<
     TedStore,
-    | 'getRun'
-    | 'subscribe'
     | 'getCheckRun'
     | 'checkRetried'
     | 'recordCheckChangeKey'
@@ -178,10 +174,7 @@ export interface InstructionCheckDeps extends CheckQuestionDeps {
     | 'postComment'
     | 'getComment'
   >
-  subAgents: Pick<
-    SubAgents,
-    'requestForCheck' | 'checkHold' | 'result' | 'cancelForCheck' | 'trouble'
-  >
+  subAgents: Pick<SubAgents, 'runForCheck'>
   choose(task: StoredTask, check: InstructionCheck): Promise<ReviewerChoice>
   repos(task: StoredTask): Promise<InstructionRepo[]>
   checkLog(task: Task, checkRunId: string, position: number): string
@@ -234,52 +227,6 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
     }
   }
 
-  function started(runId: string, signal: AbortSignal): Promise<boolean> {
-    return new Promise((resolve) => {
-      const settle = (value: boolean) => {
-        unsubscribe()
-        signal.removeEventListener('abort', aborted)
-        resolve(value)
-      }
-      const aborted = () => settle(false)
-      const unsubscribe = store.subscribe((event) => {
-        if (event.type === 'run-updated' && event.run.id === runId) settle(true)
-      })
-      signal.addEventListener('abort', aborted, { once: true })
-      if (signal.aborted) settle(false)
-      else if (store.getRun(runId) !== undefined) settle(true)
-    })
-  }
-
-  async function awaitReport(
-    runId: string,
-    timeout: string,
-    signal: AbortSignal,
-  ): Promise<{ result?: SubAgentWait; timedOut: boolean; interrupted: boolean }> {
-    const queued = new AbortController()
-    const resulting = subAgents.result(runId)
-    void resulting.then(() => queued.abort())
-    const running = await started(runId, AbortSignal.any([signal, queued.signal]))
-    if (signal.aborted) return { timedOut: false, interrupted: true }
-    if (!running) return { result: await resulting, timedOut: false, interrupted: false }
-    let timer: NodeJS.Timeout | undefined
-    const late = new Promise<'late'>((resolve) => {
-      timer = setTimeout(() => resolve('late'), durationMs(timeout))
-    })
-    const stopped = new Promise<'stopped'>((resolve) => {
-      if (signal.aborted) resolve('stopped')
-      else signal.addEventListener('abort', () => resolve('stopped'), { once: true })
-    })
-    try {
-      const first = await Promise.race([resulting, late, stopped])
-      if (first === 'late') return { timedOut: true, interrupted: false }
-      if (first === 'stopped') return { timedOut: false, interrupted: true }
-      return { result: first, timedOut: false, interrupted: false }
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
   async function run(input: {
     task: StoredTask
     check: InstructionCheck
@@ -308,9 +255,17 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       fix: mayFix,
     })
     const choice = await deps.choose(task, check)
-    const wait = subAgents.checkHold(task, choice)
-    if (wait?.why === 'settings') {
-      const held = wait.reason
+    const outcome = await subAgents.runForCheck(task, {
+      name: `Check · ${check.name}`.slice(0, 60),
+      prompt,
+      timeout: check.timeout,
+      signal,
+      ...(input.onRun && { onRun: input.onRun }),
+      choice,
+      ...(input.runNow === true && { runNow: true }),
+    })
+    if (outcome.kind === 'held' && outcome.wait.why === 'settings') {
+      const held = outcome.wait.reason
       await writeReport(log, `Ted couldn’t start an agent for this check: ${held}`)
       return {
         kind: 'missing',
@@ -320,8 +275,8 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         retryable: false,
       }
     }
-    if (wait?.why === 'paused') {
-      const paused = wait.reason
+    if (outcome.kind === 'held') {
+      const paused = outcome.wait.reason
       const trouble: AgentTrouble = { agent: choice.lead.agent, cause: 'paused', reason: paused }
       await writeReport(log, `Ted didn’t start an agent for this check: ${paused}`)
       return {
@@ -333,13 +288,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         trouble,
       }
     }
-    const runId = subAgents.requestForCheck(task, {
-      name: `Check · ${check.name}`.slice(0, 60),
-      prompt,
-      choice,
-      ...(input.runNow === true && { runNow: true }),
-    })
-    if (runId === undefined) {
+    if (outcome.kind === 'unavailable') {
       await writeReport(
         log,
         'Ted couldn’t start an agent for this check: the Task has no Task Lead Run.',
@@ -352,21 +301,14 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         retryable: false,
       }
     }
-    input.onRun?.(runId)
-    const waited = await awaitReport(runId, check.timeout, signal)
-    await subAgents.cancelForCheck(runId).catch(() => undefined)
-    if (waited.interrupted) return { kind: 'interrupted' }
+    if (outcome.kind === 'interrupted') return { kind: 'interrupted' }
     const after = await Promise.all(repos.map(repoState))
     const changed = after.some(
       (state, i) => state.head !== before[i]?.head || state.tree !== before[i]?.tree,
     )
-    const message = waited.result?.message?.trim() ?? ''
-    const ended =
-      waited.result === undefined ||
-      waited.result.error !== undefined ||
-      waited.result.state === 'stopped' ||
-      waited.result.state === 'failed'
-    const result = waited.timedOut || ended ? undefined : reportResult(message)
+    const timedOut = outcome.kind === 'timed-out'
+    const message = timedOut ? '' : (outcome.message?.trim() ?? '')
+    const result = outcome.kind === 'completed' ? reportResult(message) : undefined
     const commits: string[] = []
     if (mayFix) {
       for (const [i, state] of after.entries()) {
@@ -389,15 +331,14 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       ...(!mayFix && changed ? ['The agent changed files.'] : []),
       ...(mayFix && leftUncommitted ? ['The agent left uncommitted changes.'] : []),
     ]
-    const trouble = waited.timedOut || result !== undefined ? undefined : subAgents.trouble(runId)
-    const runError = waited.result?.error
-    const missing = waited.timedOut
+    const trouble = timedOut || result !== undefined ? undefined : outcome.trouble
+    const missing = timedOut
       ? `timed out after ${check.timeout}`
       : trouble
         ? `Ted couldn’t run its agent: ${trouble.reason}`
-        : ended
-          ? runError !== undefined
-            ? `its Run failed before it reported: ${oneLine(runError)}`
+        : outcome.kind === 'ended'
+          ? outcome.error !== undefined
+            ? `its Run failed before it reported: ${oneLine(outcome.error)}`
             : 'its Run failed or was stopped before it reported'
           : result === undefined
             ? 'it ended without a result line'
@@ -411,7 +352,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
       ].join('\n\n'),
     )
     if (missing !== undefined) {
-      const stopped = waited.result === undefined || waited.result.state === 'stopped'
+      const stopped = outcome.kind === 'ended' && outcome.stopped
       return {
         kind: 'missing',
         reason: missing,
@@ -420,7 +361,7 @@ export function createInstructionChecks(deps: InstructionCheckDeps) {
         ...(trouble !== undefined && { trouble }),
         retryable:
           trouble === undefined &&
-          !waited.timedOut &&
+          !timedOut &&
           !stopped &&
           !changed &&
           reportResult(message) !== 'failed',

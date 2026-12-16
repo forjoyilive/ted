@@ -20,7 +20,6 @@ import type { Agents } from '../agents/index.ts'
 import { RequestError } from '../errors.ts'
 import * as git from '../git.ts'
 import { promptGuidance } from '../guidance.ts'
-import { redactSecrets } from '../redact.ts'
 import { resolveReference } from '../references.ts'
 import type { RunManager } from '../runs/run-manager.ts'
 import type {
@@ -32,8 +31,28 @@ import type {
 } from '../store/index.ts'
 import { stageTitle, subAgentPrompt, tedSubAgentPrompt } from '../workflow/workflow.ts'
 import type { QueueEntry } from './queue.ts'
+import { type AgentTrouble, runTurn } from './run-turn.ts'
 import type { Caller } from './tasks.ts'
 import { subAgentRefusal } from './validate-settings.ts'
+import { durationMs } from './worktree.ts'
+
+interface CheckAgentInput {
+  name: string
+  prompt: string
+  choice: ReviewerChoice
+  runNow?: boolean
+  timeout: string
+  signal: AbortSignal
+  onRun?: (runId: string) => void
+}
+
+export type CheckAgentOutcome =
+  | { kind: 'held'; wait: AgentWait }
+  | { kind: 'unavailable' }
+  | { kind: 'timed-out' }
+  | { kind: 'interrupted' }
+  | { kind: 'completed'; message?: string; trouble?: AgentTrouble }
+  | { kind: 'ended'; message?: string; trouble?: AgentTrouble; error?: string; stopped: boolean }
 
 export interface SubAgents {
   request(ref: string, caller: Caller, input: StartSubAgentRequest): Promise<SubAgent>
@@ -41,13 +60,7 @@ export interface SubAgents {
     task: StoredTask,
     input: { name: string; prompt: string; choice: ReviewerChoice; purpose: ReviewerPurpose },
   ): string | undefined
-  requestForCheck(
-    task: StoredTask,
-    input: { name: string; prompt: string; choice: ReviewerChoice; runNow?: boolean },
-  ): string | undefined
-  checkHold(task: StoredTask, choice: ReviewerChoice): AgentWait | undefined
-  trouble(runId: string): AgentTrouble | undefined
-  cancelForCheck(runId: string): Promise<void>
+  runForCheck(task: StoredTask, input: CheckAgentInput): Promise<CheckAgentOutcome>
   result(runId: string): Promise<SubAgentWait>
   runEnv(run: Run): Promise<Record<string, string> | undefined>
   reviewed(runId: string): boolean
@@ -64,12 +77,7 @@ export interface SubAgents {
   close(): void
 }
 
-export interface AgentTrouble {
-  agent: AgentKind
-  cause: 'sign-in' | 'usage-limit' | 'provider' | 'paused'
-  reason: string
-  resetsAt?: string
-}
+export type { AgentTrouble } from './run-turn.ts'
 
 export const maxStartsPerVisit = 2
 
@@ -198,77 +206,16 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     return { id: request.id, name: request.name, agent: request.agent, state: 'queued' }
   }
 
-  function turnEndedSinceSend(run: Run): boolean {
-    const since = awaitingTurn.get(run.id) ?? 0
-    const agent = agents.get(run.agent)
-    let started = false
-    const ended = runs.output.entries(run.id).some((e) => {
-      if (e.offset < since) return false
-      const state = agent.stateFrom(e.line)
-      if (state === 'working' || state === 'waiting' || agent.acceptedTextFrom(e.line)) {
-        started = true
-      }
-      return started && state === 'idle'
-    })
-    if (ended) awaitingTurn.delete(run.id)
-    return ended
+  function turn(run: Run) {
+    return runTurn(agents.get(run.agent), runs.output.entries(run.id), run.cwd)
+  }
+
+  function reported(run: Run): boolean {
+    return run.failure === undefined && turn(run).reported()
   }
 
   function wake(runId: string): void {
     for (const waker of wakers.get(runId) ?? []) waker()
-  }
-
-  function finalMessage(run: Run): string | undefined {
-    const entries = agents.get(run.agent).chat(runs.output.entries(run.id), run.cwd)
-    const turnStart = entries.findLastIndex((e) => e.kind === 'user')
-    const text = entries.slice(turnStart + 1).findLast((e) => e.kind === 'agent')?.text
-    return text?.trim() ? text : undefined
-  }
-
-  function turnError(run: Run): string | undefined {
-    const agent = agents.get(run.agent)
-    let error: string | undefined
-    for (const e of runs.output.entries(run.id)) {
-      const failed = agent.turnErrorFrom(e.line)
-      if (failed !== undefined) error = failed
-      else if (agent.acceptedTextFrom(e.line) !== undefined || agent.agentTextFrom(e.line)) {
-        error = undefined
-      }
-    }
-    return error === undefined ? undefined : redactSecrets(error)
-  }
-
-  function reported(run: Run): boolean {
-    return run.failure === undefined && finalMessage(run) !== undefined && !turnError(run)
-  }
-
-  function latestTurn(run: Run): string[] {
-    const agent = agents.get(run.agent)
-    const lines = runs.output.entries(run.id).map((e) => e.line)
-    const start = lines.findLastIndex((line) => agent.acceptedTextFrom(line) !== undefined)
-    return lines.slice(start + 1)
-  }
-
-  function trouble(run: Run): AgentTrouble | undefined {
-    const agent = agents.get(run.agent)
-    const name = agentDisplayNames[run.agent]
-    const lines = latestTurn(run)
-    if (lines.some((line) => agent.authErrorFrom(line)))
-      return {
-        agent: run.agent,
-        cause: 'sign-in',
-        reason: `${name} isn’t signed in. Sign in to ${name} again under Settings → Providers`,
-      }
-    const usage = lines.map((line) => agent.usageFrom(line)).findLast((u) => u?.limited === true)
-    if (usage)
-      return {
-        agent: run.agent,
-        cause: 'usage-limit',
-        reason: `${name} reached its usage limit`,
-        ...(usage.resetsAt !== undefined && { resetsAt: usage.resetsAt }),
-      }
-    const error = turnError(run)
-    return error === undefined ? undefined : { agent: run.agent, cause: 'provider', reason: error }
   }
 
   function providerFailed(run: Run, found: AgentTrouble): void {
@@ -498,9 +445,13 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       if (run.state === 'working' || run.state === 'waiting') return undefined
       if (run.state !== 'finished' && signingOut.has(run.id)) return undefined
       if (run.state === 'finished' && !endedBefore && !ended.has(run.id)) return undefined
-      if (run.state === 'idle' && !turnEndedSinceSend(run)) return undefined
-      const message = finalMessage(run)
-      const found = run.failure === undefined ? trouble(run) : undefined
+      const latest = turn(run)
+      if (run.state === 'idle') {
+        if (!latest.endedSince(awaitingTurn.get(run.id) ?? 0)) return undefined
+        awaitingTurn.delete(run.id)
+      }
+      const message = latest.finalMessage()
+      const found = run.failure === undefined ? latest.trouble() : undefined
       const error = run.failure ?? found?.reason
       return {
         ...describe(run),
@@ -568,7 +519,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
   runs.observe({
     turnEnded(run) {
       if (closed || run.parentRunId === undefined || run.failure !== undefined) return
-      const found = trouble(run)
+      const found = turn(run).trouble()
       if (!found || (found.cause === 'sign-in' && !forCheck(run.id))) return
       providerFailed(run, found)
     },
@@ -633,7 +584,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     }
     if (run.failure !== undefined) return
     const error =
-      trouble(run)?.reason ??
+      turn(run).trouble()?.reason ??
       ['The sub-agent’s process ended before it finished its turn.', ...lastLines.slice(-10)].join(
         '\n',
       )
@@ -652,6 +603,71 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
     const parent = store.getRun(request.parentRunId)
     if (!parent || parent.state === 'finished' || forCheck(request.id))
       store.dropSubAgentRequest(request.id)
+  }
+
+  async function result(runId: string): Promise<SubAgentWait> {
+    for (;;) {
+      const waited = await waitFor(runId, 60_000)
+      if (waited.done || closed) return waited
+    }
+  }
+
+  async function cancelForCheck(runId: string): Promise<void> {
+    if (!forCheck(runId)) return
+    if (store.subAgentRequests().some((r) => r.id === runId)) {
+      drop(runId)
+      return
+    }
+    const run = store.getRun(runId)
+    if (run && run.state !== 'finished') await runs.stop(runId)
+  }
+
+  function started(runId: string, signal: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      const settle = (value: boolean) => {
+        unsubscribeStart()
+        signal.removeEventListener('abort', aborted)
+        resolve(value)
+      }
+      const aborted = () => settle(false)
+      const unsubscribeStart = store.subscribe((event) => {
+        if (event.type === 'run-updated' && event.run.id === runId) settle(true)
+      })
+      signal.addEventListener('abort', aborted, { once: true })
+      if (signal.aborted) settle(false)
+      else if (store.getRun(runId) !== undefined) settle(true)
+    })
+  }
+
+  type CheckWait = SubAgentWait | 'timed-out' | 'interrupted'
+
+  async function awaitReport(
+    runId: string,
+    timeout: string,
+    signal: AbortSignal,
+  ): Promise<CheckWait> {
+    const queued = new AbortController()
+    const resulting = result(runId)
+    void resulting.then(
+      () => queued.abort(),
+      () => queued.abort(),
+    )
+    const running = await started(runId, AbortSignal.any([signal, queued.signal]))
+    if (signal.aborted) return 'interrupted'
+    if (!running) return resulting
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<'timed-out'>((resolve) => {
+      timer = setTimeout(() => resolve('timed-out'), durationMs(timeout))
+    })
+    const stopped = Promise.withResolvers<'interrupted'>()
+    const abort = () => stopped.resolve('interrupted')
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      return await Promise.race([resulting, late, stopped.promise])
+    } finally {
+      signal.removeEventListener('abort', abort)
+      clearTimeout(timer)
+    }
   }
 
   return {
@@ -808,12 +824,7 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       if (!task || !repo) return undefined
       return { ...(await deps.envFor(task, repo)), TED_TASK: task.displayId }
     },
-    async result(runId) {
-      for (;;) {
-        const result = await waitFor(runId, 60_000)
-        if (result.done || closed) return result
-      }
-    },
+    result,
     reviewed(runId) {
       const run = store.getRun(runId)
       return run !== undefined && reported(run)
@@ -846,10 +857,12 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
       deps.pump()
       return id
     },
-    requestForCheck(task, { name, prompt, choice, runNow }) {
+    async runForCheck(task, { name, prompt, choice, runNow, onRun, timeout, signal }) {
+      const wait = subAgentWait(task, choice.lead.agent, choice.lead.model)
+      if (wait) return { kind: 'held', wait }
       const parentId = task.leadRunId
       if (parentId === undefined || store.getRun(parentId) === undefined || task.archived)
-        return undefined
+        return { kind: 'unavailable' }
       const id = crypto.randomUUID()
       store.chooseReviewer({
         runId: id,
@@ -871,23 +884,33 @@ export function createSubAgents(deps: SubAgentDeps): SubAgents {
         ownWorktree: false,
       })
       deps.pump()
-      return id
-    },
-    checkHold(task, choice) {
-      return subAgentWait(task, choice.lead.agent, choice.lead.model)
-    },
-    trouble(runId) {
-      const run = store.getRun(runId)
-      return run && trouble(run)
-    },
-    async cancelForCheck(runId) {
-      if (!forCheck(runId)) return
-      if (store.subAgentRequests().some((r) => r.id === runId)) {
-        drop(runId)
-        return
+      let outcome: CheckWait
+      try {
+        onRun?.(id)
+        outcome = await awaitReport(id, timeout, signal)
+      } finally {
+        await cancelForCheck(id).catch(() => undefined)
       }
-      const run = store.getRun(runId)
-      if (run && run.state !== 'finished') await runs.stop(runId)
+      if (outcome === 'interrupted' || outcome === 'timed-out') return { kind: outcome }
+      const run = store.getRun(id)
+      const trouble = run && turn(run).trouble()
+      const report = {
+        ...(outcome.message !== undefined && { message: outcome.message }),
+        ...(trouble && { trouble }),
+      }
+      if (
+        outcome.error !== undefined ||
+        outcome.state === 'stopped' ||
+        outcome.state === 'failed'
+      ) {
+        return {
+          kind: 'ended',
+          ...report,
+          stopped: outcome.state === 'stopped',
+          ...(outcome.error !== undefined && { error: outcome.error }),
+        }
+      }
+      return { kind: 'completed', ...report }
     },
     async send(runId, caller, text) {
       const { run, request } = ownSubAgent(runId, caller)
