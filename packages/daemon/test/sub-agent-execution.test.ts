@@ -222,13 +222,13 @@ test('a reviewer request in Validate checks who owns the Task before Ted plans t
   expect(store.reviewScopes(task.id)).toEqual([])
 })
 
-test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears it once', async () => {
-  const task = await store.createTask({ title: 'Signed out' })
+async function agentFixture(output: { offset: number; line: string }[] = []) {
+  const task = await store.createTask({ title: 'Agent outcomes' })
   const cwd = path.join(dir, 'lead')
   store.startTask({
     taskId: task.id,
     stage: 'work',
-    branch: 'signed-out',
+    branch: 'agents',
     worktree: cwd,
     entry: { layers: [], order: [{ stage: 'work', enabled: true }] },
     repo: { name: 'widgets', repo: 'acme/widgets', copied: [], skipped: [] },
@@ -240,33 +240,6 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
     cwd,
     prompt: 'Lead',
   })
-  const child = (name: string) =>
-    store.startRun({
-      id: randomUUID(),
-      agent: 'codex',
-      taskId: task.id,
-      cwd,
-      prompt: name,
-      name,
-      parentRunId: lead.id,
-    })
-  const waited = child('Waited on')
-  const other = child('Not waited on')
-  const turnEnded = child('Turn ended')
-  const exited = child('Exited')
-  const turnLines = [
-    JSON.stringify({ method: 'turn/started', params: { turn: { id: 't1' } } }),
-    JSON.stringify({
-      method: 'turn/completed',
-      params: {
-        turn: {
-          id: 't1',
-          status: 'failed',
-          error: { message: 'unauthorized', codexErrorInfo: 'unauthorized' },
-        },
-      },
-    }),
-  ].map((line, offset) => ({ offset, line }))
   let observer: Parameters<SubAgentDeps['runs']['observe']>[0] | undefined
   const sent: { runId: string; text: string }[] = []
   const background: Promise<void>[] = []
@@ -298,7 +271,7 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
         observer = found
         return () => {}
       },
-      output: { entries: () => turnLines },
+      output: { entries: () => output },
     },
     agents: createAgents({}),
     find(ref) {
@@ -330,12 +303,91 @@ test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears i
     while (background.length) await background.shift()
   }
 
-  const waiting = children.wait(waited.id, caller, 60_000)
   const authFailed = (runId: string) => {
     const run = store.getRun(runId)
     if (!run) throw new Error('missing Run')
     observer?.authFailed?.(run)
   }
+  const current = store.getTask(task.id)
+  if (!current) throw new Error('missing Task')
+  return { task: current, children, lead, cwd, caller, settle, authFailed, sent, end, tellFinished }
+}
+
+test('a Check can be interrupted while queued and only times out after its Run starts', async () => {
+  const { task, children, lead, cwd, sent } = await agentFixture()
+  const input = {
+    name: 'Check · Slow',
+    prompt: 'Check the code',
+    choice: { lead: { agent: 'codex' as const } },
+    timeout: '1s',
+  }
+  const stop = new AbortController()
+  const queued = children.runForCheck(task, { ...input, signal: stop.signal })
+  expect(store.subAgentRequests()).toHaveLength(1)
+  stop.abort()
+  await expect(queued).resolves.toEqual({ kind: 'interrupted' })
+  expect(store.subAgentRequests()).toHaveLength(0)
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const requested = Promise.withResolvers<string>()
+    const running = children.runForCheck(task, {
+      ...input,
+      signal: new AbortController().signal,
+      onRun: requested.resolve,
+    })
+    const id = await requested.promise
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(store.subAgentRequests().map((r) => r.id)).toEqual([id])
+    store.startRun({
+      id,
+      taskId: task.id,
+      parentRunId: lead.id,
+      agent: 'codex',
+      cwd,
+      prompt: input.prompt,
+      name: input.name,
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(running).resolves.toEqual({ kind: 'timed-out' })
+    expect(store.getRun(id)?.state).toBe('finished')
+    expect(sent).toEqual([])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('a sub-agent that can’t sign in ends as failed, and the Task Lead hears it once', async () => {
+  const turnLines = [
+    JSON.stringify({ method: 'turn/started', params: { turn: { id: 't1' } } }),
+    JSON.stringify({
+      method: 'turn/completed',
+      params: {
+        turn: {
+          id: 't1',
+          status: 'failed',
+          error: { message: 'unauthorized', codexErrorInfo: 'unauthorized' },
+        },
+      },
+    }),
+  ].map((line, offset) => ({ offset, line }))
+  const { task, children, lead, cwd, caller, settle, authFailed, sent, end, tellFinished } =
+    await agentFixture(turnLines)
+  const child = (name: string) =>
+    store.startRun({
+      id: randomUUID(),
+      agent: 'codex',
+      taskId: task.id,
+      cwd,
+      prompt: name,
+      name,
+      parentRunId: lead.id,
+    })
+  const waited = child('Waited on')
+  const other = child('Not waited on')
+  const turnEnded = child('Turn ended')
+  const exited = child('Exited')
+  const waiting = children.wait(waited.id, caller, 60_000)
   authFailed(other.id)
   await settle()
   expect(store.getRun(other.id)?.failure).toContain('Codex needs signing in again')

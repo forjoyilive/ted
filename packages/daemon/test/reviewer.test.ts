@@ -230,6 +230,9 @@ describe('the reviewer', () => {
       )
       await waitForStage(client, task, 'review')
       const runs = await client.ok<RunSummary[]>('GET', `/tasks/${task.id}/runs`)
+      const results = await commandResults(client, task)
+      expect(results[2]?.code).toBe(0)
+      expect(results[2]?.stdout.split('\n').slice(1)).toEqual(['Fine', ''])
       expect(runs.find((r) => r.name === 'Reviewer · Validate')?.agent).toBe('claude')
       const passed = (await threadEvents(client, task)).find((e) => e.validate === 'passed')
       expect(passed).toMatchObject({

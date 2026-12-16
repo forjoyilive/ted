@@ -481,6 +481,7 @@ describe('sub-agents', () => {
       ),
     )
     const [result] = await waitForResults(client, task, 1)
+    expect(result?.code).toBe(0)
     expect(result?.stdout.split('\n').slice(1)).toEqual(['First answer', 'Second answer', ''])
   })
 
