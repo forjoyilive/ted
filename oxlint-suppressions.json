@@ -2746,7 +2746,7 @@
   },
   "packages/daemon/src/tasks/tasks.ts": {
     "anti-slop/no-known-value-widening": {
-      "count": 6
+      "count": 5
     },
     "anti-slop/no-unknown-parameters": {
       "count": 30
