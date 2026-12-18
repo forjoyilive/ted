@@ -2755,7 +2755,7 @@
       "count": 1
     },
     "anti-slop/require-safety-comment-for-type-assertion": {
-      "count": 17
+      "count": 16
     }
   },
   "packages/daemon/src/tasks/thread.ts": {
