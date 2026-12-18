@@ -335,12 +335,7 @@ import {
   baseCheckTimeoutMs,
   conflictChecked,
   conflictRefusal,
-  fileList,
-  HeldRepo,
-  heldText,
   noConflictFound,
-  repairConflictHandOff,
-  repairUncommittedHandOff,
 } from './base-conflict.ts'
 import { createBrowserBroker } from './browser.ts'
 import { createBulkIntake, type FiringLink, IntakeBudgetError } from './bulk-intake.ts'
@@ -385,6 +380,7 @@ import {
   leadClosesRefusal,
   leadFixed,
 } from './failure-cases.ts'
+import { createFailureRepairs } from './failure-repairs.ts'
 import { freshAfterFailure, retryChoice } from './failures.ts'
 import { listTaskFiles, readTaskFile } from './files.ts'
 import {
@@ -3130,8 +3126,6 @@ export function createTasks(options: {
 
   const manyRepos = (task: StoredTask) => task.repos.filter((r) => !r.removed).length > 1
 
-  const repairHandOffs = new Map<string, string>()
-
   function foundConflict(task: StoredTask, conflict: BaseConflict): FoundConflict {
     return {
       stage: task.stage,
@@ -4305,13 +4299,10 @@ export function createTasks(options: {
     agents,
     stallAfterMs,
     local: (id) => execution.local(id),
-    beforeLeadStart: async (id) =>
-      (await incorporateRepairs(find(id), 'lead-starting'))
-        ? taskWorkflow(find(id), { fetch: false })
-        : undefined,
+    beforeLeadStart: (id) => failureRepairs.beforeLeadStart(id),
     afterLeadStart: (id) => {
       latestBase.noteDelivered(id)
-      scheduleRepairChecks(id)
+      failureRepairs.resume(id)
     },
     workflow: (task) => taskWorkflow(task, { fetch: false }),
     entries: (task, resolution) => factoryRepos(resolution.workflow, factoryOf(task)),
@@ -5726,36 +5717,6 @@ export function createTasks(options: {
     }
   }
 
-  function scheduleRepairChecks(
-    taskId: string,
-    mode: 'lead-live' | 'after-hand-off' = 'lead-live',
-  ): void {
-    const task = find(taskId)
-    if (
-      (mode === 'lead-live' && repairHandOffs.has(taskId)) ||
-      inFlight.is(taskId, 'checking') ||
-      task.archived ||
-      task.stopped ||
-      task.waitsForBlockers ||
-      !(validates(task.stage) || mergesHere(task.stage)) ||
-      (mode === 'lead-live' && !validation.pendingRepair(task))
-    )
-      return
-    setChecking(taskId, true)
-    recoverTask(taskId, `revalidate ${task.displayId} after its repair`, async () => {
-      try {
-        await execution.local(taskId)
-        if (!(await incorporateRepairs(find(taskId), mode))) return
-        const current = find(taskId)
-        if (current.archived || current.stopped || current.waitsForBlockers) return
-        if (validates(current.stage)) await validation.enter(taskId)
-        else if (mergesHere(current.stage)) mergeWatcher.watch(taskId)
-      } finally {
-        setChecking(taskId, false)
-      }
-    })
-  }
-
   function withOriginal(task: StoredTask, current: StoredTask): StoredTask & { original?: string } {
     const [first] = store.descriptionVersions(task.id)
     const edited = { ...task, title: current.title, description: current.description }
@@ -6163,7 +6124,9 @@ export function createTasks(options: {
         },
         waitForRepair: async (taskId, failureId, input) => {
           await untilChecksReported(taskId)
-          return holdingSignoff(find(taskId), () => waitForRepair(find(taskId), failureId, input))
+          return holdingSignoff(find(taskId), () =>
+            failureRepairs.wait(find(taskId), failureId, input),
+          )
         },
         holdingSignoff,
         humanComment,
@@ -7422,46 +7385,18 @@ export function createTasks(options: {
     return publicTask(task.id)
   }
 
-  const reopened =
-    'The failure it was meant to repair needs a decision again, and if the same check fails again, the new failure replaces it.'
-
-  function repairNotice(
-    taskId: string,
-    blockerId: string,
-    explanation: string,
-    forBrief = explanation,
-  ): void {
-    const repair = store.failures
-      .list(taskId)
-      .flatMap((f) => f.resolutions)
-      .find((r) => r.repairTask?.id === blockerId)?.repairTask
-    if (!repair) return
-    const body = `${repair.displayId} (“${repair.title}”) ${explanation} The original failure remains unresolved; this does not mean validation passed.`
-    if (store.listComments(taskId).some((c) => c.author.kind === 'ted' && c.body === body)) return
-    store.postComment({ taskId, author: { kind: 'ted' }, title: 'Repair Task changed', body })
-    const brief = store.latestBrief(taskId)?.text
-    if (brief)
-      store.writeBrief({
-        taskId,
-        text: brief.replace(
-          '## Current state',
-          `## Current state\n\n${body.replace(explanation, forBrief)}\n`,
-        ),
-      })
-  }
-
   function removeBlockers(
     taskId: string,
     caller: Caller,
     blockerId?: string,
-    reason = `was unblocked without merging. ${reopened} The next Task Lead Run reassesses the failure.`,
+    action?: string,
   ): void {
     const links = store.blockers(taskId).filter((link) => link.kind === undefined)
     const wasBlocked = links.some((l) => !l.merged)
     const runId = caller.kind === 'run' ? caller.runId : undefined
     for (const link of links) {
       if (blockerId === undefined || link.blockerId === blockerId) {
-        if (!link.merged) repairNotice(taskId, link.blockerId, reason)
+        if (!link.merged) failureRepairs.blockerRemoved(taskId, link.blockerId, action)
         store.removeBlocker(taskId, link.blockerId, runId)
       }
     }
@@ -7483,8 +7418,7 @@ export function createTasks(options: {
   function settleDependents(taskId: string, action = 'archived'): void {
     const dependents = store.blockedBy(taskId)
     for (const dependent of dependents) {
-      const reason = `was ${action} without merging. ${reopened} Its blocker was removed. The next Task Lead Run reassesses the failure.`
-      removeBlockers(dependent, { kind: 'app' }, taskId, reason)
+      removeBlockers(dependent, { kind: 'app' }, taskId, action)
     }
     if (action === 'archived') store.recordArchiveUnblocks(taskId, dependents)
   }
@@ -7709,7 +7643,7 @@ export function createTasks(options: {
     signOffs.forget(taskId)
     mergeWatcher.forget(taskId)
     parentsChecked.delete(taskId)
-    repairHandOffs.delete(taskId)
+    failureRepairs.forget(taskId)
   }
 
   async function removeOne(ref: string): Promise<void> {
@@ -9137,22 +9071,9 @@ export function createTasks(options: {
     finished: leadLifecycle.finished,
   })
 
-  function retryAfterHandOff(run: Run, at: string | undefined): void {
-    if (run.taskId === undefined) return
-    const since = repairHandOffs.get(run.taskId)
-    const task = store.getTask(run.taskId)
-    if (since === undefined || task?.leadRunId !== run.id || (at !== undefined && at < since))
-      return
-    repairHandOffs.delete(task.id)
-    inBackground(`bring the repair into ${task.displayId} after its Task Lead’s turn`, async () => {
-      while (inFlight.is(task.id, 'checking')) await untilChecksIdle(task.id)
-      scheduleRepairChecks(task.id, 'after-hand-off')
-    })
-  }
-
   runs.observe({
-    turnEnded: retryAfterHandOff,
-    finished: (run) => retryAfterHandOff(run, undefined),
+    turnEnded: (run, at) => failureRepairs.leadTurnEnded(run, at),
+    finished: (run) => failureRepairs.leadTurnEnded(run),
   })
 
   function refreshFailureCards(taskId: string): void {
@@ -9384,6 +9305,34 @@ export function createTasks(options: {
     recover: recoverTask,
   })
 
+  const failureRepairs = createFailureRepairs({
+    store,
+    find,
+    factoryOf,
+    taskWorkflow,
+    resolveWorkflow,
+    leadFrom,
+    drafts,
+    removingFactories,
+    taskTree,
+    failures,
+    validation,
+    mergeWatcher,
+    execution,
+    inFlight,
+    setChecking,
+    untilChecksIdle,
+    recoverTask,
+    inBackground,
+    refreshFailureCards,
+    stopForBlockers,
+    worktreesDir,
+    signal: stopping.signal,
+    runs,
+    subAgents,
+    wake,
+  })
+
   leadLifecycle.restoreHealth()
 
   for (const run of store.listRuns()) {
@@ -9514,13 +9463,7 @@ export function createTasks(options: {
     ]),
   )
   cleanupStage.recover()
-  for (const task of store.listTasks()) {
-    const lead = task.leadRunId && store.getRun(task.leadRunId)
-    if (!lead || lead.state === 'finished') continue
-    if (!awaitsIncorporation(task.id)) scheduleRepairChecks(task.id)
-    else if (lead.state === 'idle') scheduleRepairChecks(task.id, 'after-hand-off')
-    else repairHandOffs.set(task.id, new Date().toISOString())
-  }
+  failureRepairs.recover()
   for (const task of interruptedHandOffs) {
     setChecking(task.id, true)
     recoverTask(task.id, `run ${task.displayId}’s checks again`, async () => {
@@ -9724,15 +9667,7 @@ export function createTasks(options: {
     setImmediate(() => {
       if (!closed) inBackground('recover Autopilot requests', () => processAutopilot(task.id))
     })
-    inBackground('stop a blocked Task Lead', async () => {
-      const current = find(task.id)
-      const repair = store.failures
-        .list(task.id)
-        .some((f) => f.resolutions.at(-1)?.resolution === 'repair')
-      if (current.stopped && repair) await stopRepairLead(task.id)
-      else if (current.waitsForBlockers && repair) await finishRepairWait(task.id)
-      else await stopForBlockers(task.id)
-    })
+    failureRepairs.recoverBlockedLead(task.id)
   }
 
   const hashContext = (value: unknown) =>
@@ -9884,322 +9819,6 @@ export function createTasks(options: {
         `Unresolved failure cases hold this Task: ${result.blockers.map(shortReference).join(', ')}`,
       )
   }
-  async function waitForRepair(task: StoredTask, id: string, input: ResolveFailureRequest) {
-    if (input.repair?.kind === 'new')
-      input = {
-        ...input,
-        repair: {
-          ...input.repair,
-          title: failureText(input.repair.title),
-          description: failureText(input.repair.description),
-        },
-      }
-    if (input.reason) input = { ...input, reason: failureText(input.reason) }
-    const value = failures.get(task, id)
-    id = value.id
-    const prior = value.resolutions.find((r) => r.requestId === input.requestId)
-    if (prior) {
-      if (
-        prior.resolution !== 'repair' ||
-        JSON.stringify(prior.repair) !== JSON.stringify(input.repair)
-      )
-        throw new RequestError(409, 'this failure decision already has a different answer')
-      await finishRepairWait(task.id)
-      return failures.get(find(task.id), id)
-    }
-    if (!(validates(task.stage) || mergesHere(task.stage)) || task.archived || task.stopped)
-      throw new RequestError(409, 'repair decisions require an active Validate or Merge Task')
-    if (inFlight.is(task.id, 'checking'))
-      throw new RequestError(409, 'wait for the running checks before choosing a repair')
-    await failures.obligations(task)
-    const current = find(task.id)
-    if (failures.get(current, id).resolutions.some((r) => r.requestId === input.requestId))
-      return waitForRepair(current, id, input)
-    if (
-      current.archived ||
-      current.stopped ||
-      current.stage !== task.stage ||
-      inFlight.is(task.id, 'checking') ||
-      removingFactories.has(task.factoryId)
-    )
-      throw new RequestError(409, 'the Task changed while preparing the repair; try again')
-    const pending = failures.pendingDecision(current, id, input.requestId)
-    const selection = input.repair
-    if (!selection) throw new RequestError(400, 'choose an existing or new repair Task')
-    const note = `Waiting for REPAIR_TASK_REFERENCE to merge. Original failure: ${shortReference(pending.value.id)}. Tested context: ${pending.decision.contextId ? shortReference(pending.decision.contextId) : 'unknown'}. The failure remains unresolved. Keep this Stage and worktree; incorporate the merged repair before fresh validation. Removing a blocker without merging requires explicit Resume and does not pass validation.`
-    const previous = store.latestBrief(task.id)?.text
-    const brief = previous?.includes('## Current state')
-      ? previous.replace('## Current state', `## Current state\n\n${note}\n`)
-      : `## Goal\n${task.title}\n\n## Decisions so far\nThe user approved waiting for a separate repair.\n\n## Current state\n${note}\n\n## Open questions\nThe original failure requires fresh verification.\n\n## Next step\nWait for the repair to merge, then incorporate it and revalidate.`
-    const approval = { failure: pending.value, request: input, brief, drafts: drafts(task.id) }
-    let repair: Task
-    if (selection.kind === 'existing') {
-      repair = find(selection.taskId)
-      if (repair.factoryId !== task.factoryId || repair.archived || repair.stage === 'done')
-        throw new RequestError(409, 'choose an open repair Task in the same Factory')
-      if (repair.id === task.id || taskTree.wouldCycle(repair.id, task.id))
-        throw new RequestError(409, 'this repair would create a blocker cycle')
-      store.approveRepair(approval, repair)
-    } else {
-      const resolution = await resolveWorkflow(factoryOf(task), { fetch: false })
-      const current = find(task.id)
-      if (failures.get(current, id).resolutions.some((r) => r.requestId === input.requestId))
-        return waitForRepair(current, id, input)
-      if (
-        current.archived ||
-        current.stopped ||
-        current.stage !== task.stage ||
-        inFlight.is(task.id, 'checking') ||
-        removingFactories.has(task.factoryId)
-      )
-        throw new RequestError(409, 'the Task changed while preparing the repair; try again')
-      failures.pendingDecision(current, id, input.requestId)
-      repair = await store.createTask({
-        factoryId: task.factoryId,
-        title: failureText(selection.title),
-        description: failureText(selection.description),
-        lead: { ...leadFrom(resolution.workflow.settings), effortMode: 'stage' },
-        repairApproval: {
-          ...approval,
-          ...(selection.start && {
-            startStage: resolution.workflow.next('backlog') as AgentStageId,
-          }),
-        },
-      })
-    }
-    await store.persisted()
-    await finishRepairWait(task.id)
-    return failures.get(find(task.id), id)
-  }
-
-  async function incorporateRepairs(
-    task: StoredTask,
-    mode: 'lead-starting' | 'lead-live' | 'after-hand-off',
-  ): Promise<boolean> {
-    if (mode === 'lead-starting') repairHandOffs.delete(task.id)
-    let incorporated = false
-    for (const value of store.failures.list(task.id)) {
-      const decision = value.resolutions.at(-1)
-      if (value.verifications?.length || decision?.resolution !== 'repair' || !decision.repairTask)
-        continue
-      const progress = value.repairProgress?.findLast((p) => p.requestId === decision.requestId)
-      if (progress) {
-        try {
-          for (const repo of task.repos.filter(
-            (r) => !r.removed && r.pullRequest?.state !== 'merged',
-          )) {
-            await worktreeFileScope(worktreesDir, repo.worktree)
-            const recorded = progress.repos.find((r) => sameRepo(r.repo, repo.repo))
-            if (
-              !recorded ||
-              !(await git.isAncestor(
-                repo.worktree,
-                recorded.head,
-                await git.headCommit(repo.worktree),
-              ))
-            )
-              throw new Error(`The recorded repair is missing from ${repo.repo}’s worktree`)
-          }
-          await taskWorkflow(find(task.id))
-          incorporated = true
-          continue
-        } catch (error) {
-          repairNotice(
-            task.id,
-            decision.repairTask.id,
-            `incorporation could not be confirmed: ${redactSecrets(textOf(error))}. Restore the incorporated revision before retrying validation.`,
-          )
-          store.stopTask(task.id, { runs: find(task.id).runs.length, why: 'repair-incorporation' })
-          await stopRepairLead(task.id)
-          await store.persisted()
-          throw error
-        }
-      }
-      const repair = store.getTask(decision.repairTask.id)
-      if (!repair || !store.isMerged(repair.id)) {
-        repairNotice(
-          task.id,
-          decision.repairTask.id,
-          'has not merged. Reassess the failure or select another repair; no repair was incorporated.',
-        )
-        continue
-      }
-      const resolution = await taskWorkflow(find(task.id), { fetch: false })
-      const factory = factoryOf(task)
-      const entries = factoryRepos(resolution.workflow, factory)
-      const prepared: {
-        repo: (typeof task.repos)[number]
-        head: string
-        commit: string
-        onto: string
-      }[] = []
-      try {
-        for (const repo of task.repos.filter(
-          (r) => !r.removed && r.pullRequest?.state !== 'merged',
-        )) {
-          await worktreeFileScope(worktreesDir, repo.worktree)
-          const entry = repoEntry(entries, repo)
-          if (!entry) throw new Error(`No Factory settings for ${repo.repo}`)
-          const base = repo.pullRequest?.base ?? entry.baseBranch ?? factory.defaultBranch
-          const onto = await git.fetchBranch(repo.worktree, { url: entry.cloneUrl, branch: base })
-          const repaired = repair.repos.find(
-            (r) => !r.removed && r.repo.toLowerCase() === repo.repo.toLowerCase(),
-          )
-          if (repaired) {
-            const repairHead = repaired.pullRequest?.signedOff ?? repaired.pushed?.commit
-            if (!repairHead)
-              throw new Error(`The merged repair’s commit for ${repo.repo} is unavailable`)
-            const contains = await git.isAncestor(repo.worktree, repairHead, onto)
-            if (!contains) {
-              const from = await git.mergeBase(repo.worktree, repairHead, onto)
-              const tree = await git.replayedTree(repo.worktree, { from, to: repairHead, onto })
-              if (tree !== (await git.treeOf(repo.worktree, onto)))
-                throw new Error(
-                  `The target branch of ${repo.repo} does not yet contain the merged repair`,
-                )
-            }
-          }
-          try {
-            prepared.push({ repo, onto, ...(await git.prepareIncorporation(repo.worktree, onto)) })
-          } catch (error) {
-            if (
-              error instanceof git.IncorporationConflictError ||
-              error instanceof git.UncommittedChangesError
-            )
-              throw new HeldRepo({
-                name: repo.name,
-                base,
-                tip: onto,
-                worktree: repo.worktree,
-                files: error.files,
-                conflict: error instanceof git.IncorporationConflictError,
-              })
-            throw error
-          }
-        }
-        const current = store.getTask(task.id)
-        if (!current || current.archived || current.stopped || stopping.signal.aborted) return false
-        if (unmergedBlockers(task.id).length > 0) {
-          store.waitForBlockers(task.id)
-          throw new Error(
-            'The Task is blocked again; wait for its blockers before incorporating the repair',
-          )
-        }
-        for (const plan of prepared) {
-          await worktreeFileScope(worktreesDir, plan.repo.worktree)
-          if ((await git.headCommit(plan.repo.worktree)) !== plan.head)
-            throw new Error('The worktree changed while incorporating the repair; try again')
-          await git.moveBranchTo(plan.repo.worktree, plan.commit)
-        }
-        await taskWorkflow(find(task.id))
-        const repos = prepared.map((p) => ({ repo: p.repo.repo, head: p.commit, onto: p.onto }))
-        const previous = value.repairProgress?.findLast((p) => p.requestId === decision.requestId)
-        if (JSON.stringify(previous?.repos) !== JSON.stringify(repos)) {
-          store.failures.save(
-            {
-              ...value,
-              repairProgress: [
-                ...(value.repairProgress ?? []),
-                {
-                  requestId: decision.requestId,
-                  at: new Date().toISOString(),
-                  repos,
-                },
-              ],
-            },
-            'repair',
-          )
-          repairNotice(
-            task.id,
-            repair.id,
-            'merged and was incorporated. Fresh validation is required; the original execution remains failed.',
-          )
-        }
-        await failures.obligations(find(task.id))
-        incorporated = true
-        refreshFailureCards(task.id)
-      } catch (error) {
-        const current = store.getTask(task.id)
-        if (!current || current.archived || stopping.signal.aborted) return false
-        const multiRepo = task.repos.filter((r) => !r.removed).length > 1
-        if (error instanceof HeldRepo && mode === 'lead-starting') {
-          const { held } = error
-          const where = multiRepo ? ` in ${held.name}` : ''
-          const files = held.files.length > 0 ? ` in ${fileList(held.files)}` : ''
-          const [what, asked] = held.conflict
-            ? [
-                `it conflicts with this Task${where}`,
-                `Ted asked the Task Lead to merge ${held.base} into the Task’s branch${where}, resolve the conflict and commit; fresh validation runs after that.`,
-              ]
-            : [
-                `the worktree${where} has uncommitted changes`,
-                'Ted asked the Task Lead to commit them if they are its own work, or say why not; Ted then tries again.',
-              ]
-          repairNotice(
-            task.id,
-            repair.id,
-            `merged, but ${what}${files}. ${asked}`,
-            `merged, but ${what}. ${asked}`,
-          )
-          store.holdLeadMessage(
-            task.id,
-            held.conflict
-              ? repairConflictHandOff(repair, held, multiRepo)
-              : repairUncommittedHandOff(repair, held, multiRepo),
-          )
-          repairHandOffs.set(task.id, new Date().toISOString())
-          await store.persisted()
-          return false
-        }
-        const [explanation, forBrief] =
-          error instanceof HeldRepo
-            ? heldText(error.held, multiRepo, mode === 'after-hand-off')
-            : [
-                `merged, but incorporation is held: ${redactSecrets(textOf(error))}. Resolve this before validation and use Resume to try again.`,
-              ]
-        repairNotice(task.id, repair.id, explanation, forBrief)
-        store.stopTask(task.id, { runs: find(task.id).runs.length, why: 'repair-incorporation' })
-        await stopRepairLead(task.id)
-        await store.persisted()
-        throw error
-      }
-    }
-    await store.persisted()
-    return incorporated
-  }
-
-  function awaitsIncorporation(taskId: string): boolean {
-    return store.failures.list(taskId).some((value) => {
-      const decision = value.resolutions.at(-1)
-      return (
-        decision?.resolution === 'repair' &&
-        decision.repairTask !== undefined &&
-        !value.verifications?.length &&
-        !value.repairProgress?.some((p) => p.requestId === decision.requestId) &&
-        store.isMerged(decision.repairTask.id)
-      )
-    })
-  }
-
-  function refuseDuringRepairHandOff(task: StoredTask): void {
-    if (repairHandOffs.has(task.id))
-      throw new RequestError(
-        409,
-        `Ted is waiting for you to finish what it asked about the merged repair in ${task.displayId}’s worktree: merge and commit, or commit your own uncommitted changes. End your turn when that is committed, or after saying why you can’t with \`ted comment\`; Ted then brings the repair in and runs the checks itself.`,
-      )
-  }
-
-  async function stopRepairLead(taskId: string) {
-    subAgents.dropFor(taskId)
-    if (store.heldRuns().some((h) => h.taskId === taskId)) store.releaseTaskRun(taskId)
-    await Promise.all(find(taskId).runs.map((run) => runs.stop(run.id)))
-    wake()
-  }
-
-  async function finishRepairWait(taskId: string) {
-    if (store.getTask(taskId)?.waitsForBlockers) await stopRepairLead(taskId)
-  }
-
   async function failureLead<T>(
     ref: string,
     caller: Caller,
@@ -10665,7 +10284,7 @@ export function createTasks(options: {
       await untilChecksReported(task.id)
       return holdingSignoff(task, () =>
         input.resolution === 'repair'
-          ? waitForRepair(find(task.id), id, input)
+          ? failureRepairs.wait(find(task.id), id, input)
           : validation.resolve(find(task.id), id, input),
       )
     },
@@ -11409,7 +11028,7 @@ export function createTasks(options: {
             `${task.displayId} changed Stage while this outcome waited; read the Task again before reporting`,
           )
         }
-        if (outcome.outcome === 'advance') refuseDuringRepairHandOff(task)
+        if (outcome.outcome === 'advance') failureRepairs.refuseAdvance(task)
         if (task.stage === 'backlog' || task.stage === 'done') {
           throw new RequestError(409, `${task.displayId} isn’t in a Stage that has an outcome`)
         }
@@ -12044,7 +11663,7 @@ export function createTasks(options: {
 
     async runChecks(ref, caller, only) {
       const { task } = taskLead(ref, caller, 'runs checks')
-      refuseDuringRepairHandOff(task)
+      failureRepairs.refuseAdvance(task)
       if (handsOff(task.stage)) {
         throw new RequestError(
           409,
