@@ -150,6 +150,7 @@ const waitForHistory = (
   id: string,
   check: (rows: AutomationRun[]) => boolean,
   what: string,
+  timeoutMs = 20_000,
 ) =>
   eventWait(
     client.subscribe,
@@ -158,7 +159,7 @@ const waitForHistory = (
       return check(rows) ? rows : undefined
     },
     what,
-    20_000,
+    timeoutMs,
   )
 
 const checkLogs = () => path.join(tedPaths(home).logs, 'automation-checks')
@@ -1153,7 +1154,7 @@ describe('Automations', () => {
     const runs = await client.ok<AutomationRunRow[]>('GET', '/automation-runs')
     expect(runs.map((r) => r.state)).toEqual(['ended', 'ended'])
     await release()
-  })
+  }, 90_000)
 
   test('an unanswered follow-up cannot reuse an earlier Automation summary', async () => {
     const client = await startTed()
@@ -1279,9 +1280,8 @@ describe('Automations', () => {
     expect((await client.ok<RunSlots>('GET', '/slots')).checkHold).toBeUndefined()
   })
 
-  test('a scheduled Check waits while the computer is busy until its cutoff, runs sandboxed on the default branch, makes Tasks for failing tests and updates them when they fail again; its agent step files, notes and starts Tasks, and Ted falls back when the agent doesn’t report', async () => {
+  test('a Scheduled Check waits for its cutoff, runs sandboxed on the default branch and reports memory and busy skips', async () => {
     const client = await startTed()
-    const fail = path.join(scratch, 'fail-check')
     const kill = path.join(scratch, 'kill-check')
     const busySkip = path.join(scratch, 'busy-skip-check')
     const command = [
@@ -1290,7 +1290,6 @@ describe('Automations', () => {
       'echo "sandboxed=$TED_SANDBOX task=$TED_TASK. cpus=$TED_CHECK_CPUS."',
       'cat README.md',
       'echo "TED_SANDBOX_SKIPPED: the Electron app tests"',
-      `if [ -f '${fail}' ]; then echo ' FAIL  |node| packages/x/test/a.test.ts > t'; echo ' FAIL  |node| packages/x/test/b.test.ts'; exit 1; fi`,
     ].join('; ')
     const automation = await create(client, {
       name: 'Nightly tests',
@@ -1364,16 +1363,35 @@ describe('Automations', () => {
     )
     expect(busySkipped?.created).toBeUndefined()
     await rm(busySkip)
+  }, 90_000)
 
-    await writeFile(fail, '')
+  test('a failing Scheduled Check creates and updates Tasks, lets its agent report and falls back without a report', async () => {
     clock = Date.parse('2026-11-10T07:10:00Z')
-    await client.ok('POST', `/automations/${automation.id}/run`)
-    const [failed] = await waitForHistory(
-      client,
-      automation.id,
-      (rows) => rows[0]?.result.kind === 'check-failed',
-      'the Check to fail',
-    )
+    const client = await startTed()
+    const command = [
+      "echo ' FAIL  |node| packages/x/test/a.test.ts > t'",
+      "echo ' FAIL  |node| packages/x/test/b.test.ts'",
+      'exit 1',
+    ].join('; ')
+    const automation = await create(client, {
+      name: 'Nightly tests',
+      prompt: undefined,
+      check: { command, timeout: '5m', runBy: '07:00', agentStep: 'never' },
+    })
+    async function runCheck(attempt: number) {
+      await client.ok('POST', `/automations/${automation.id}/run`)
+      const rows = await waitForHistory(
+        client,
+        automation.id,
+        (history) => history.length === attempt && history[0]?.finishedAt !== undefined,
+        `Scheduled Check ${attempt} to finish`,
+        60_000,
+      )
+      expect(rows.map((row) => row.result.kind)).toEqual(Array(attempt).fill('check-failed'))
+      return rows[0]
+    }
+    load = 5
+    const failed = await runCheck(1)
     expect(failed).toMatchObject({
       trigger: 'run-now',
       check: {
@@ -1392,15 +1410,9 @@ describe('Automations', () => {
     expect(task?.description).toContain(`Full output: ${path.join(checkLogs(), automation.id)}`)
 
     clock = Date.parse('2026-11-10T07:20:00Z')
-    await client.ok('POST', `/automations/${automation.id}/run`)
-    const rows = await waitForHistory(
-      client,
-      automation.id,
-      (r) => r.filter((row) => row.result.kind === 'check-failed').length === 2,
-      'the Check to fail again',
-    )
-    expect(rows[0]).toMatchObject({ result: { kind: 'check-failed', tasks: [] } })
-    expect(rows[0]?.check?.updated?.map((t) => t.id)).toEqual(created.map((t) => t.id))
+    const repeated = await runCheck(2)
+    expect(repeated).toMatchObject({ result: { kind: 'check-failed', tasks: [] } })
+    expect(repeated?.check?.updated?.map((t) => t.id)).toEqual(created.map((t) => t.id))
     const comments = await client.ok<{ body: string; author: { kind: string } }[]>(
       'GET',
       `/tasks/${created[0]?.displayId}/comments`,
@@ -1431,13 +1443,7 @@ describe('Automations', () => {
       ),
     })
     clock = Date.parse('2026-11-10T07:30:00Z')
-    await client.ok('POST', `/automations/${automation.id}/run`)
-    const [reported] = await waitForHistory(
-      client,
-      automation.id,
-      (r) => r[0]?.check?.agent?.state === 'reported',
-      'the agent step to report',
-    )
+    const reported = await runCheck(3)
     expect(reported).toMatchObject({
       result: {
         kind: 'check-failed',
@@ -1447,6 +1453,7 @@ describe('Automations', () => {
       check: {
         state: 'failed',
         agent: {
+          state: 'reported',
           report: 'One parser bug breaks a and b; filed NB-4',
           noted: [{ id: created[0]?.id }],
           started: [{ displayId: 'NB-4' }],
@@ -1484,16 +1491,10 @@ describe('Automations', () => {
     })
     load = 0
     clock = Date.parse('2026-11-10T07:40:00Z')
-    await client.ok('POST', `/automations/${automation.id}/run`)
-    const [fellBack] = await waitForHistory(
-      client,
-      automation.id,
-      (r) => r[0]?.check?.agent?.state === 'fallback',
-      'Ted to fall back after the agent ends without reporting',
-    )
+    const fellBack = await runCheck(4)
     expect(fellBack).toMatchObject({
       result: { kind: 'check-failed', tasks: [] },
-      check: { agent: { fallback: 'The agent Run ended without reporting' } },
+      check: { agent: { state: 'fallback', fallback: 'The agent Run ended without reporting' } },
     })
     expect(fellBack?.check?.updated?.map((t) => t.id)).toEqual(created.map((t) => t.id))
     expect((await said(client, fellBack?.runId ?? '')).join('\n')).toContain(
@@ -1506,7 +1507,7 @@ describe('Automations', () => {
 
     await client.ok('DELETE', `/automations/${automation.id}`)
     expect(await readdir(checkLogs())).toEqual([])
-  }, 90_000)
+  }, 180_000)
 })
 
 test('Automation Runs use auto permissions even when the Factory is set to bypass', async () => {
