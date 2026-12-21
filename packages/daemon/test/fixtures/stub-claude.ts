@@ -503,6 +503,21 @@ for (;;) {
     const scenario = path.join(process.env.TED_HOME, 'inputs', `${process.env.TED_TASK}.json`)
     if (existsSync(scenario)) own = stepsIn(readFileSync(scenario, 'utf8'))
   }
+  if (
+    demo &&
+    message.message.content.includes('Check that the Garden README has a project heading.')
+  ) {
+    const readme = ['web/README.md', 'README.md'].find((file) => existsSync(file))
+    const heading = readme && readFileSync(readme, 'utf8').startsWith('# Garden\n')
+    own = [
+      {
+        say: heading
+          ? 'Found the Garden heading.\nResult: pass'
+          : 'Missing the Garden heading.\nResult: fail',
+      },
+      { endTurn: true },
+    ]
+  }
   firstDemoMessage = false
   interrupted = false
   for (const step of own.length > 0 ? own : everyMessage) {

@@ -170,6 +170,9 @@ export function demoEnvironment(
   )
   return {
     ...env,
+    ...(edition === 'dev' && tedEnv('TED_SANDBOX', base) === '1' && { TED_SANDBOX: '1' }),
+    ...(tedEnv('TED_ELECTRON_HIDDEN', base) === '1' && { TED_ELECTRON_HIDDEN: '1' }),
+    ...(base.MAC_CHROMIUM_TMPDIR && { MAC_CHROMIUM_TMPDIR: base.MAC_CHROMIUM_TMPDIR }),
     ...(tedEnv('TED_TEST_RUN', base) && { TED_TEST_RUN: tedEnv('TED_TEST_RUN', base) }),
     ...(tedEnv('TED_TEST_FILE', base) && { TED_TEST_FILE: tedEnv('TED_TEST_FILE', base) }),
     ...(tedEnv('TED_EXIT_WITH_PID', base) && {

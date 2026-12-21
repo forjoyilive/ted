@@ -1,9 +1,13 @@
 import type { SpawnOptions } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
-import type { DemoManifest } from '@ted/daemon/demo'
+import { type DemoManifest, demoEnvironment, demoHome } from '@ted/daemon/demo'
 import { expect, test } from 'vitest'
-import { openSampleData, type SampleDataLauncher } from '../src/sample-data.ts'
+import {
+  openSampleData,
+  type SampleDataLauncher,
+  sampleAppArgs,
+  sampleLaunchHome,
+} from '../src/sample-data.ts'
 
 interface Started {
   command: string
@@ -12,11 +16,10 @@ interface Started {
   unref: boolean
 }
 
-function launcher(manifest: DemoManifest | undefined, seedExit = 0, stderr = '') {
+function launcher(manifest: DemoManifest | undefined, seedExit = 0, launchError?: Error) {
   const started: Started[] = []
   const run = ((command: string, args: string[], options: SpawnOptions) => {
     const child = Object.assign(new EventEmitter(), {
-      stderr: new PassThrough(),
       unref: () => {
         entry.unref = true
       },
@@ -25,9 +28,9 @@ function launcher(manifest: DemoManifest | undefined, seedExit = 0, stderr = '')
     started.push(entry)
     if (args[0] === '/app/seed-sample.js')
       setImmediate(() => {
-        child.stderr.end(stderr)
         child.emit('exit', seedExit)
       })
+    else setImmediate(() => (launchError ? child.emit('error', launchError) : child.emit('spawn')))
     return child
   }) satisfies NonNullable<SampleDataLauncher['run']>
   const given: SampleDataLauncher = {
@@ -75,10 +78,84 @@ test('a missing sample is seeded first, and an incomplete one is reset, on Ted�
   }
 })
 
-test('a failed seed opens nothing and names the seeder’s last error', async () => {
-  const { given, started } = launcher(undefined, 1, 'slow request\nError: git: not found\n')
+test('sandboxed Ted Dev checks, seeds and opens a separate sample home inside the Task', async () => {
+  const env = { HOME: '/home/me', TED_HOME: '/task/ted-home', TED_SANDBOX: '1' }
+  const home = sampleLaunchHome(env, 'dev')
+  expect(home).toBe('/task/ted-home/.ted-dev-demo')
+  expect(sampleLaunchHome({ ...env, TED_SANDBOX: undefined }, 'dev')).toBe('/home/me/.ted-dev-demo')
+  expect(sampleLaunchHome(env, 'release')).toBe('/home/me/.ted-sample')
+  const { given, started } = launcher(undefined)
+  await openSampleData({
+    ...given,
+    home,
+    checkHome: async (folder) => {
+      expect(folder).toBe(home)
+      return undefined
+    },
+    environment: (folder) => demoEnvironment(folder, env),
+  })
+  expect(started.map(({ options }) => demoHome(options.env))).toEqual([home, home])
+  for (const child of started) expect(child.options.env?.TED_DEMO).toBe('1')
+})
+
+test('only a hidden preview inherits Electron launch switches and gets its own inspection port', () => {
+  const switches = {
+    hasSwitch: (name: string) => ['no-sandbox', 'remote-debugging-port'].includes(name),
+    getSwitchValue: () => '',
+  }
+  const env = { TED_SANDBOX_ELECTRON: '1', TED_ELECTRON_HIDDEN: '1' }
+  expect(sampleAppArgs('/app', switches, env)).toEqual([
+    '/app',
+    '--no-sandbox',
+    '--remote-debugging-port=0',
+  ])
+  expect(sampleAppArgs('/app', switches, {})).toEqual(['/app'])
+  expect(sampleAppArgs('/app', { ...switches, hasSwitch: () => false }, env)).toEqual(['/app'])
+})
+
+test('a hidden preview waits for the window and reports a crash before it loads', async () => {
+  for (const outcome of ['ready', 'handoff', 'crash']) {
+    const { given } = launcher({ version: 1, complete: true })
+    const child = Object.assign(new EventEmitter(), { unref: () => {} })
+    const opening = openSampleData({
+      ...given,
+      environment: (home) => ({ TED_HOME: home, TED_ELECTRON_HIDDEN: '1' }),
+      run: (_command, _args, options) => {
+        expect(options.stdio).toContain('ipc')
+        setImmediate(() => {
+          child.emit('spawn')
+          setImmediate(() => {
+            if (outcome === 'ready') child.emit('message', 'ready')
+            else child.emit('exit', outcome === 'handoff' ? 0 : 1)
+          })
+        })
+        return child
+      },
+    })
+    if (outcome === 'crash') await expect(opening).rejects.toThrow(/Try again/)
+    else await expect(opening).resolves.toBeUndefined()
+  }
+})
+
+test('a denied folder stops setup and gives advice without the private path', async () => {
+  const { given, started } = launcher(undefined)
+  given.checkHome = async () => {
+    throw Object.assign(new Error('EPERM: scandir /Users/me/.ted-dev-demo'), { code: 'EPERM' })
+  }
   await expect(openSampleData(given)).rejects.toThrow(
-    'Couldn’t prepare the sample data: Error: git: not found',
+    /^Ted couldn’t access the sample projects\. Check folder permissions and try again\.$/,
   )
-  expect(started).toHaveLength(1)
+  expect(started).toHaveLength(0)
+})
+
+test('failed preparation or launch gives a safe next step', async () => {
+  for (const { given, started } of [
+    launcher(undefined, 1),
+    launcher({ version: 1, complete: true }, 0, new Error('spawn /private/app failed')),
+  ]) {
+    await expect(openSampleData(given)).rejects.toThrow(
+      /^Ted couldn’t open the sample projects\. Try again or continue setup without them\.$/,
+    )
+    expect(started).toHaveLength(1)
+  }
 })

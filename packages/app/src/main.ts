@@ -39,7 +39,6 @@ import {
   parseProblemReportRequest,
   parseRendererCrash,
   remoteExecutionOn,
-  sampleHome,
   sentryDsn,
   tedEnv,
   tedHome,
@@ -440,12 +439,14 @@ let opening: Promise<void> | undefined
 
 async function launchSampleData(): Promise<void> {
   if (sampleData) throw new Error('This is the sample data already.')
-  const [{ checkDemoHome, demoEnvironment, sampleSeedScript }, { openSampleData }] =
-    await Promise.all([import('@ted/daemon/demo'), import('./sample-data.ts')])
+  const [
+    { checkDemoHome, demoEnvironment, sampleSeedScript },
+    { openSampleData, sampleAppArgs, sampleLaunchHome },
+  ] = await Promise.all([import('@ted/daemon/demo'), import('./sample-data.ts')])
   await openSampleData({
-    home: sampleHome(),
+    home: sampleLaunchHome(),
     executable: process.execPath,
-    appArgs: app.isPackaged ? [] : [app.getAppPath()],
+    appArgs: app.isPackaged ? [] : sampleAppArgs(app.getAppPath(), app.commandLine),
     seedScript: sampleSeedScript(),
     checkHome: checkDemoHome,
     environment: (home) => demoEnvironment(home),
@@ -1420,6 +1421,10 @@ async function start(): Promise<void> {
     return
   }
   await createWindow()
+  if (edition === 'dev' && sampleData && tedEnv('TED_ELECTRON_HIDDEN') === '1' && process.send) {
+    process.send('ready')
+    process.disconnect()
+  }
   if (tedEnv('TED_DEMO_STARTED'))
     console.log(`Demo window ready in ${Date.now() - Number(tedEnv('TED_DEMO_STARTED'))} ms`)
 }
