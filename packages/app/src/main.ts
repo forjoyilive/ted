@@ -318,6 +318,7 @@ const requests = {
       ppid: metric.pid === process.pid ? process.ppid : process.pid,
       cpuPercent: Math.round(metric.cpu.percentCPUUsage * 10) / 10,
       memoryBytes: memory.get(metric.pid) ?? 0,
+      memoryUnavailable: !memory.has(metric.pid),
       command: metric.type === 'Browser' ? app.getName() : (metric.name ?? metric.type),
       owner: 'app',
       kind: 'ted-app',

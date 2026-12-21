@@ -48,6 +48,7 @@ export interface ProcessInfo {
   ppid: number
   cpuPercent: number
   memoryBytes: number
+  memoryUnavailable?: boolean
   command: string
   owner: 'daemon' | 'app' | { runId: string }
   kind: ProcessKind

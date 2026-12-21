@@ -689,19 +689,14 @@ test('resource readings refresh while Developer mode is visible and stop when hi
     ],
     processes: cpuPercent === null ? null : [],
   }))
+  const appProcess = { ppid: 1, command: 'Ted', owner: 'app', kind: 'ted-app', cpuPercent: 1 }
   const app = bridge({
     tedFolder: () => ({ path: '/test/', platform: 'darwin' }),
     getDiagnostics: diagnostics,
     appProcesses: () => [
-      {
-        pid: 456,
-        ppid: 1,
-        command: 'Ted',
-        owner: 'app',
-        kind: 'ted-app',
-        cpuPercent: 1,
-        memoryBytes: 200 * 1024 ** 2,
-      },
+      { ...appProcess, pid: 456, memoryBytes: 200 * 1024 ** 2 },
+      { ...appProcess, pid: 457, memoryBytes: 0, memoryUnavailable: false },
+      { ...appProcess, pid: 458, memoryBytes: 0, memoryUnavailable: true },
     ],
     readDaemonLog: () => ({ text: '', truncated: false }),
   })
@@ -722,9 +717,10 @@ test('resource readings refresh while Developer mode is visible and stop when hi
     await act(async () => vi.advanceTimersByTimeAsync(5_000))
     expect(screen.getByText('Runs · CPU and memory unavailable')).toBeTruthy()
     expect(screen.getByText('Processes · Only Ted app details available')).toBeTruthy()
-    expect(
-      within(screen.getByRole('table', { name: 'Processes' })).getByText('200 MB'),
-    ).toBeTruthy()
+    const processes = within(screen.getByRole('table', { name: 'Processes' }))
+    expect(processes.getByText('200 MB')).toBeTruthy()
+    expect(processes.getByRole('row', { name: /457 .*0 MB/ })).toBeTruthy()
+    expect(processes.getByRole('row', { name: /458 .*–/ })).toBeTruthy()
     expect(within(screen.getByRole('table', { name: 'Runs' })).getAllByText('–')).toHaveLength(2)
     cpuPercent = 37.8
     await act(async () => vi.advanceTimersByTimeAsync(5_000))

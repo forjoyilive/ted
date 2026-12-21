@@ -422,11 +422,7 @@ function DiagnosticsView({
                 <Cell text={processName(process)} />
                 <Cell text={`${process.cpuPercent}%`} number />
                 <Cell
-                  text={
-                    diagnostics?.partial && process.memoryBytes === 0
-                      ? '–'
-                      : memorySize(process.memoryBytes)
-                  }
+                  text={process.memoryUnavailable ? '–' : memorySize(process.memoryBytes)}
                   number
                 />
               </tr>
