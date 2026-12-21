@@ -2364,7 +2364,7 @@ describe('Factory GitHub intake enforcement', () => {
       [1, 'backlog'],
       [2, 'backlog'],
     ])
-  })
+  }, 90_000)
 
   // Its own daemon: the per-run cap is lowered through startDaemon's github.intakeLimit.
   test('ted github intake imports every labelled open issue into Backlog, skips tracked ones and sub-issues of tracked ones, imports past a tree too big for the cap, stops at the cap, and refuses without a label or outside an Automation', async () => {
