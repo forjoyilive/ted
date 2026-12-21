@@ -669,7 +669,7 @@ test('Developer replaces stale memory figures until the next successful reading'
 
 test('resource readings refresh while Developer mode is visible and stop when hidden', async () => {
   const { DeveloperPage } = await import('../src/renderer/settings/DeveloperPage.tsx')
-  let cpuPercent = 12.5
+  let cpuPercent: number | null = 12.5
   let hidden = false
   const show = (visible: boolean) => {
     hidden = !visible
@@ -683,15 +683,26 @@ test('resource readings refresh while Developer mode is visible and stop when hi
         agent: 'codex',
         state: 'working',
         cpuPercent,
-        memoryBytes: 128 * 1024 ** 2,
+        memoryBytes: cpuPercent === null ? null : 128 * 1024 ** 2,
         tokens: { input: 0, output: 0 },
       },
     ],
-    processes: [],
+    processes: cpuPercent === null ? null : [],
   }))
   const app = bridge({
     tedFolder: () => ({ path: '/test/', platform: 'darwin' }),
     getDiagnostics: diagnostics,
+    appProcesses: () => [
+      {
+        pid: 456,
+        ppid: 1,
+        command: 'Ted',
+        owner: 'app',
+        kind: 'ted-app',
+        cpuPercent: 1,
+        memoryBytes: 200 * 1024 ** 2,
+      },
+    ],
     readDaemonLog: () => ({ text: '', truncated: false }),
   })
   const memoryReads = () => app.request.mock.calls.filter(([name]) => name === 'memoryUse').length
@@ -707,25 +718,34 @@ test('resource readings refresh while Developer mode is visible and stop when hi
     await act(async () => {})
     expect(screen.getByText('12.5%')).toBeTruthy()
     expect(screen.getByText('128 MB')).toBeTruthy()
+    cpuPercent = null
+    await act(async () => vi.advanceTimersByTimeAsync(5_000))
+    expect(screen.getByText('Runs · CPU and memory unavailable')).toBeTruthy()
+    expect(screen.getByText('Processes · Only Ted app details available')).toBeTruthy()
+    expect(
+      within(screen.getByRole('table', { name: 'Processes' })).getByText('200 MB'),
+    ).toBeTruthy()
+    expect(within(screen.getByRole('table', { name: 'Runs' })).getAllByText('–')).toHaveLength(2)
     cpuPercent = 37.8
     await act(async () => vi.advanceTimersByTimeAsync(5_000))
+    expect(screen.queryByText('Runs · CPU and memory unavailable')).toBeNull()
     expect(screen.getByText('37.8%')).toBeTruthy()
     expect(screen.queryByText('12.5%')).toBeNull()
-    expect(diagnostics).toHaveBeenCalledTimes(2)
-    expect(memoryReads()).toBe(2)
+    expect(diagnostics).toHaveBeenCalledTimes(3)
+    expect(memoryReads()).toBe(3)
 
     show(false)
     await act(async () => vi.advanceTimersByTimeAsync(20_000))
-    expect(diagnostics).toHaveBeenCalledTimes(2)
-    expect(memoryReads()).toBe(2)
-    await act(async () => show(true))
     expect(diagnostics).toHaveBeenCalledTimes(3)
     expect(memoryReads()).toBe(3)
+    await act(async () => show(true))
+    expect(diagnostics).toHaveBeenCalledTimes(4)
+    expect(memoryReads()).toBe(4)
 
     view.rerender(<DeveloperPage settings={defaultMachineSettings} dispatch={vi.fn()} />)
     await act(async () => vi.advanceTimersByTimeAsync(10_000))
     expect(screen.queryByRole('region', { name: 'Diagnostics' })).toBeNull()
-    expect(diagnostics).toHaveBeenCalledTimes(3)
+    expect(diagnostics).toHaveBeenCalledTimes(4)
   } finally {
     Reflect.deleteProperty(document, 'hidden')
     vi.useRealTimers()

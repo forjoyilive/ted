@@ -16,6 +16,7 @@ import { createAgents } from '../src/agents/index.ts'
 import * as diagnosticsModule from '../src/diagnostics.ts'
 import { classifyProcesses, countAgentRuns, sharedUsage } from '../src/diagnostics.ts'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
+import * as processList from '../src/process-list.ts'
 import { loadRunTokens } from '../src/run-token.ts'
 import { runFiles } from '../src/runs/host-files.ts'
 import { parsedOutput } from '../src/runs/parsed-output.ts'
@@ -180,7 +181,7 @@ describe('Diagnostics', () => {
     const diagnostics = await waitUntil(async () => {
       const { body } = await client.call('GET', '/diagnostics')
       const found = (body as Diagnostics).runs.find((r) => r.runId === run.id)
-      return found?.tokens.output === 350 && found.memoryBytes > 0
+      return found?.tokens.output === 350 && (found.memoryBytes ?? 0) > 0
         ? (body as Diagnostics)
         : undefined
     }, 'the Run’s token use and processes')
@@ -190,6 +191,7 @@ describe('Diagnostics', () => {
       agent: 'claude',
       tokens: { input: 2000, output: 350 },
     })
+    if (!diagnostics.processes) throw new Error('Expected process details')
     const owned = diagnostics.processes.filter(
       (p) => typeof p.owner === 'object' && p.owner.runId === run.id,
     )
@@ -288,6 +290,78 @@ describe('Diagnostics', () => {
 
     expect((await client.call('GET', '/runs/nope/raw')).status).toBe(404)
     expect((await client.call('GET', '/runs/..%2F..%2Fdaemon.json/raw')).status).toBe(404)
+  })
+
+  test('Diagnostics and Copy report retain Runs across failed process reads and recovery', async () => {
+    const client = await start()
+    const run = await client.startRun(
+      [
+        { endTurn: true, usage: { input_tokens: 1200, output_tokens: 300 } },
+        { waitFor: path.join(cwd, 'never') },
+      ],
+      cwd,
+    )
+    const read = () => client.call('GET', '/diagnostics')
+    const report = () => client.call('GET', '/diagnostics/report')
+    const processes = vi
+      .spyOn(processList, 'readProcesses')
+      .mockRejectedValue(new Error('spawn EPERM'))
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const failures = () =>
+      log.mock.calls.filter(([message]) => message === 'Ted couldn’t read process details.')
+    try {
+      await waitUntil(async () => {
+        const { body } = await read()
+        return (body as Diagnostics).runs.some((r) => r.runId === run.id && r.tokens.output === 300)
+      }, 'token counts without process access')
+      expect(await read()).toMatchObject({
+        status: 200,
+        body: {
+          processes: null,
+          runs: [
+            expect.objectContaining({
+              runId: run.id,
+              cpuPercent: null,
+              memoryBytes: null,
+              tokens: { input: 1200, output: 300 },
+            }),
+          ],
+          memory: { totalBytes: expect.any(Number) },
+        },
+      })
+      for (const path of ['/diagnostics/report', '/diagnostics/report?log=0']) {
+        const { status, body } = await client.call('GET', path)
+        expect(status).toBe(200)
+        const { text } = body as { text: string }
+        expect(text).toContain(run.id)
+        expect(text).toContain('CPU and memory unavailable · tokens 1200 in, 300 out')
+        expect(text).toContain('Process details unavailable')
+      }
+      expect(failures()).toHaveLength(1)
+      const sample = [
+        { pid: process.pid, ppid: process.ppid, command: 'node', cpuPercent: 3, memoryBytes: 1024 },
+      ]
+      processes.mockResolvedValueOnce(sample).mockResolvedValueOnce(sample)
+      expect(await read()).toMatchObject({
+        status: 200,
+        body: {
+          processes: [expect.objectContaining({ pid: process.pid, cpuPercent: 3 })],
+          runs: [expect.objectContaining({ runId: run.id, cpuPercent: 0, memoryBytes: 0 })],
+        },
+      })
+      expect(await report()).toMatchObject({
+        status: 200,
+        body: { text: expect.stringContaining('CPU 3%') },
+      })
+      expect(await report()).toMatchObject({
+        status: 200,
+        body: { text: expect.stringContaining('Process details unavailable') },
+      })
+      expect(failures()).toHaveLength(2)
+    } finally {
+      processes.mockRestore()
+      log.mockRestore()
+    }
   })
 
   test('Copy report gathers the version, Runs and daemon log, with the home folder hidden', async (context) => {

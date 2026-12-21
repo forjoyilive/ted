@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process'
 import { open } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import {
   type AgentRunCount,
   type Diagnostics,
@@ -21,6 +19,7 @@ import {
 import { memoryTotal, processName } from '@ted/protocol/memory'
 import type { Agents } from './agents/index.ts'
 import { availableMemory, totalMemory } from './busy.ts'
+import { type PsRow, readProcesses } from './process-list.ts'
 import { processMemory } from './process-memory.ts'
 import { type ProcessRoot, processRoot } from './process-roots.ts'
 import { redactSecrets } from './redact.ts'
@@ -31,7 +30,6 @@ import type { RunOutputReader } from './runs/run-output.ts'
 import { storeFileSizes } from './store/files.ts'
 import type { TedStore } from './store/index.ts'
 
-const execFileAsync = promisify(execFile)
 const maxLogBytes = 256 * 1024
 const runsShown = 50
 const reportLogBytes = 64 * 1024
@@ -42,35 +40,6 @@ export interface DiagnosticsSources {
   store: TedStore
   agents: Agents
   runs: Pick<RunManager, 'output'>
-}
-
-export interface PsRow {
-  pid: number
-  ppid: number
-  cpuPercent: number
-  memoryBytes: number
-  command: string
-}
-
-async function processes(): Promise<PsRow[]> {
-  const { stdout } = await execFileAsync('ps', ['-A', '-o', 'pid=,ppid=,pcpu=,rss=,comm='], {
-    timeout: 5_000,
-    maxBuffer: 8 * 1024 * 1024,
-  })
-  return stdout.split('\n').flatMap((line) => {
-    const match = /^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(.+)$/.exec(line)
-    if (!match) return []
-    const [, pid = '', ppid = '', cpu = '', rss = '', command = ''] = match
-    return [
-      {
-        pid: Number(pid),
-        ppid: Number(ppid),
-        cpuPercent: Number(cpu),
-        memoryBytes: Number(rss) * 1024,
-        command: path.basename(command.trim()),
-      },
-    ]
-  })
 }
 
 const finishedTokens = new WeakMap<
@@ -173,12 +142,13 @@ async function ownedProcesses(
   home: string,
   live: Run[],
   describe: Describe,
+  sample?: PsRow[],
 ): Promise<ProcessInfo[]> {
   const [pids, rows] = await Promise.all([
     Promise.all(
       live.map((run) => (run.asleep ? undefined : currentHostPid(path.join(home, 'runs', run.id)))),
     ),
-    processes(),
+    sample ?? readProcesses(),
   ])
   const hosts = new Map<number, ProcessRun>()
   pids.forEach((pid, index) => {
@@ -301,30 +271,50 @@ export async function memoryUse(sources: UsageSources): Promise<MemoryUse> {
   return (await currentUsage(sources)).memory
 }
 
+const failedProcessReads = new WeakSet<TedStore>()
+
+async function diagnosticProcesses(sources: DiagnosticsSources, live: Run[]) {
+  const { store, home } = sources
+  let rows: PsRow[]
+  try {
+    rows = await readProcesses()
+  } catch (error) {
+    if (!failedProcessReads.has(store)) {
+      failedProcessReads.add(store)
+      console.error('Ted couldn’t read process details.', redactSecrets(String(error)))
+    }
+    return null
+  }
+  failedProcessReads.delete(store)
+  return ownedProcesses(home, live, describeRun(store), rows)
+}
+
 export async function collectDiagnostics(sources: DiagnosticsSources): Promise<Diagnostics> {
   const all = sources.store.listRuns()
   const recent = new Set(all.slice(-runsShown))
   const runs = all.filter((run) => run.state !== 'finished' || recent.has(run)).reverse()
   const [owned, availableBytes] = await Promise.all([
-    ownedProcesses(
-      sources.home,
+    diagnosticProcesses(
+      sources,
       runs.filter((run) => run.state !== 'finished'),
-      describeRun(sources.store),
     ),
     availableMemory(),
   ])
   const tokens = tokenUse(sources, runs)
 
   const runDiagnostics: RunDiagnostics[] = runs.map((run) => {
-    const mine = owned.filter((p) => typeof p.owner === 'object' && p.owner.runId === run.id)
+    const mine = owned?.filter((p) => typeof p.owner === 'object' && p.owner.runId === run.id)
     return {
       runId: run.id,
       agent: run.agent,
       state: run.state,
       ...(run.taskId !== undefined && { taskId: run.taskId }),
       startedAt: run.startedAt,
-      cpuPercent: Math.round(mine.reduce((sum, p) => sum + p.cpuPercent, 0) * 10) / 10,
-      memoryBytes: mine.reduce((sum, p) => sum + p.memoryBytes, 0),
+      cpuPercent:
+        mine === undefined
+          ? null
+          : Math.round(mine.reduce((sum, p) => sum + p.cpuPercent, 0) * 10) / 10,
+      memoryBytes: mine?.reduce((sum, p) => sum + p.memoryBytes, 0) ?? null,
       tokens: tokens.get(run.id) ?? { input: 0, output: 0 },
     }
   })
@@ -365,6 +355,12 @@ export function readRunOutput(home: string, runId: string): Promise<LogText> {
 
 const megabytes = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`
 
+function runUsage(run: RunDiagnostics): string {
+  return run.cpuPercent === null || run.memoryBytes === null
+    ? 'CPU and memory unavailable'
+    : `CPU ${run.cpuPercent}% · ${megabytes(run.memoryBytes)}`
+}
+
 export async function report(
   sources: DiagnosticsSources,
   { includeLog = true, cpu }: { includeLog?: boolean; cpu?: string } = {},
@@ -384,14 +380,14 @@ export async function report(
     'Runs',
     ...diagnostics.runs.map(
       (run) =>
-        `${run.runId} ${run.agent} ${run.state} started ${run.startedAt}${run.taskId !== undefined ? ` Task ${run.taskId}` : ''} · CPU ${run.cpuPercent}% · ${megabytes(run.memoryBytes)} · tokens ${run.tokens.input} in, ${run.tokens.output} out`,
+        `${run.runId} ${run.agent} ${run.state} started ${run.startedAt}${run.taskId !== undefined ? ` Task ${run.taskId}` : ''} · ${runUsage(run)} · tokens ${run.tokens.input} in, ${run.tokens.output} out`,
     ),
     '',
     'Processes',
-    ...diagnostics.processes.map(
+    ...(diagnostics.processes?.map(
       (p) =>
         `${p.pid} (parent ${p.ppid})${includeLog ? ` ${p.command}` : ''} · ${processName(p)} · CPU ${p.cpuPercent}% · ${megabytes(p.memoryBytes)}`,
-    ),
+    ) ?? ['Process details unavailable']),
     ...(log
       ? ['', `Daemon log${log.truncated ? ' (last 64 KB)' : ''}`, log.text]
       : ['', 'Daemon log and process command lines left out']),
