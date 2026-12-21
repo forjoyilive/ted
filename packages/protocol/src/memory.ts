@@ -2,6 +2,8 @@ import type { ProcessInfo, ProcessRun, ProcessRunRole } from './diagnostics.ts'
 import { agentDisplayNames } from './health.ts'
 import { shortReference } from './reference.ts'
 
+export const memoryUnavailable = 'Ted couldn’t read its memory use here.'
+
 export interface MemoryGroup {
   count: number
   bytes: number

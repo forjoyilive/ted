@@ -10,7 +10,7 @@ import {
   sortRuns,
   type TableSort,
 } from '@ted/protocol/diagnostics-sort'
-import { memorySize, memorySummary, processName } from '@ted/protocol/memory'
+import { memorySize, memorySummary, memoryUnavailable, processName } from '@ted/protocol/memory'
 import { shortReference } from '@ted/protocol/reference'
 import { profileSeconds } from '@ted/protocol/slow'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
@@ -130,7 +130,13 @@ export function DeveloperPage({ settings }: SettingsPageProps) {
         </SettingRow>
         <SettingRow
           setting="app.developer.memory"
-          detail={memory.value ? memorySummary(memory.value) : (memory.error ?? 'Reading…')}
+          detail={
+            memory.value === null || memory.error
+              ? memoryUnavailable
+              : memory.value
+                ? memorySummary(memory.value)
+                : 'Reading…'
+          }
         />
         <SettingRow
           setting="app.developer.folder"
