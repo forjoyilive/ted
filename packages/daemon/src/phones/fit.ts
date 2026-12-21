@@ -31,7 +31,7 @@ export function jsonBytes(value: Measured): number {
 }
 
 type PageSize<T> = { empty: PageBody } | { emptyAt: (row: T, index: number) => PageBody }
-type ShrinkFirst<T> = (row: T, room: number) => { row: T; stop?: boolean }
+type ShrinkFirst<T> = (row: T, room: number) => { row: T; stop?: { more: boolean } }
 
 export function* pageRows<T, R extends PageRow>(
   source: Iterable<T>,
@@ -57,9 +57,7 @@ function fitRows<T extends PageRow>(
   const rows: T[] = []
   const overhead = 'empty' in around ? jsonBytes(around.empty) : 0
   let used = 0
-  let stop = false
   for (const row of source) {
-    if (stop) return { rows, more: true }
     const base = 'emptyAt' in around ? jsonBytes(around.emptyAt(row, rows.length)) : overhead
     const comma = rows.length > 0 ? 1 : 0
     const room = limit - base - used - comma
@@ -74,8 +72,8 @@ function fitRows<T extends PageRow>(
     const bytes = jsonBytes(fitted.row)
     if (bytes > room) return { rows, more: true }
     rows.push(fitted.row)
+    if (fitted.stop) return { rows, more: fitted.stop.more }
     used = bytes
-    stop = fitted.stop ?? false
   }
   return { rows, more: false }
 }

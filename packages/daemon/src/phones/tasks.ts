@@ -500,11 +500,11 @@ export function createPhoneTasks(source: PhoneTaskSource, now: () => number): Ph
     return found ? chatItemDetail(found, offset) : { code: 'gone' }
   }
 
-  function shrinkComment(whole: PhoneCommentEntry, room: number) {
+  function shrinkComment(whole: PhoneCommentEntry, room: number, more: boolean) {
     if (whole.chatItem) {
       const { chatItem, ...row } = whole
       const available = room - jsonBytes({ ...row, chatItem: null }) + 4
-      return { row: { ...row, chatItem: fitChatItem(chatItem, available) }, stop: true }
+      return { row: { ...row, chatItem: fitChatItem(chatItem, available) }, stop: { more } }
     }
     const { imageList = [], ...withoutImages } = whole
     const bare = {
@@ -556,7 +556,7 @@ export function createPhoneTasks(source: PhoneTaskSource, now: () => number): Ph
             ? { entries: [], cursor: encodeCommentsCursor(comment) }
             : { entries: [] },
       },
-      shrinkComment,
+      (comment, room) => shrinkComment(comment, room, ordered.length > 1),
     )
     const last = entries.at(-1)
     const body: PhoneTaskCommentsBody = {

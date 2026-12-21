@@ -36,11 +36,19 @@ test('only shortens the first row and checks the result still fits', () => {
   expect(fillPage(['a', huge], page, () => ({ row: 'b' }))).toEqual({ rows: ['a'], more: true })
 })
 
-test('a shortened conversation entry can end the page even with room left', () => {
-  const rows = ['x'.repeat(phoneReplyBodyMax), 'b']
-  expect(fillPage(rows, page, () => ({ row: 'a', stop: true }))).toEqual({
+test('stops at a shortened conversation entry without reading the next comment', () => {
+  const huge = 'x'.repeat(phoneReplyBodyMax)
+  function* candidates() {
+    yield huge
+    throw new Error('Read past the shortened entry')
+  }
+  expect(fillPage(candidates(), page, () => ({ row: 'a', stop: { more: true } }))).toEqual({
     rows: ['a'],
     more: true,
+  })
+  expect(fillPage([huge], page, () => ({ row: 'a', stop: { more: false } }))).toEqual({
+    rows: ['a'],
+    more: false,
   })
 })
 
