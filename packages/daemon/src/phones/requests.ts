@@ -48,7 +48,7 @@ import {
   phoneApprovalFits,
   type phoneMoveApprovals,
 } from './approvals.ts'
-import { cutChars, fitImagePrefix, fitText, jsonBytes, textBytes } from './fit.ts'
+import { cutChars, fillPage, fitImagePrefix, fitText, jsonBytes, textBytes } from './fit.ts'
 import { type PhoneIconFactory, phoneFactoryIcons } from './icons.ts'
 import { isImage, parseImageId, phoneCaption, phoneImageId, phoneImageList } from './images.ts'
 import { phoneTaskActions } from './task-actions.ts'
@@ -909,15 +909,10 @@ export function createPhoneRequests(inbox: PhoneInbox): PhoneRequests {
       if (request.snoozedUntil !== undefined) found.summary.snoozedUntil = request.snoozedUntil
       return [found.summary]
     })
-    const requests: PhoneRequestSummary[] = []
     const capability = canSnooze ? { canSnooze } : {}
-    let size = jsonBytes({ ...capability, requests: [], more: all.length })
-    for (const summary of all) {
-      const next = jsonBytes(summary) + (requests.length > 0 ? 1 : 0)
-      if (size + next > phoneReplyBodyMax) break
-      requests.push(summary)
-      size += next
-    }
+    const { rows: requests } = fillPage(all, {
+      empty: { ...capability, requests: [], more: all.length },
+    })
     return { body: { ...capability, requests, more: all.length - requests.length } }
   }
 
