@@ -20,7 +20,6 @@ import {
   parseCommentsCursor,
   parseTasksCursor,
   phoneCommentTextMax,
-  phoneCursorMax,
   phoneDescriptionMax,
   phoneDoneDays,
   phoneLabelMax,
@@ -40,7 +39,16 @@ import { statusLabel } from '@ted/protocol/task-status'
 import { redactSecrets } from '../redact.ts'
 import type { TedStore } from '../store/index.ts'
 import { chatItemDetail, chatItemEntry, fitted as fitChatItem } from './chats.ts'
-import { cutChars, fitImagePrefix, fitText, jsonBytes } from './fit.ts'
+import {
+  cursorRoom,
+  cutChars,
+  fillPage,
+  fitImagePrefix,
+  fitLabels,
+  fitText,
+  jsonBytes,
+  pageRows,
+} from './fit.ts'
 import { phoneFactoryIcons } from './icons.ts'
 import { isImage, phoneImageList } from './images.ts'
 import { commentRequestKind, type PhoneOutcome } from './requests.ts'
@@ -90,7 +98,6 @@ export interface PhoneTasks {
 
 const dayMs = 24 * 60 * 60 * 1000
 const stageCacheMs = 10_000
-const cursorRoom = 'x'.repeat(phoneCursorMax)
 
 function plain(text: string, max: number): string {
   return cutChars(redactSecrets(text), max)
@@ -199,25 +206,12 @@ function authorOf(comment: Comment): string {
   }
 }
 
-const sectionLabelSteps = [100, 50, 20, 0]
-
 export function fitSections(sections: readonly PhoneTaskSection[]): PhoneTaskSection[] {
-  const room = phoneReplyBodyMax / 2
-  if (jsonBytes(sections) <= room) return [...sections]
-  for (const max of sectionLabelSteps) {
-    const cut = sections.map((section) => ({ ...section, label: cutChars(section.label, max) }))
-    if (jsonBytes(cut) <= room) return cut
-  }
-  const kept: PhoneTaskSection[] = []
-  let size = jsonBytes([])
-  for (const section of sections) {
-    const bare = { ...section, label: '' }
-    const next = jsonBytes(bare) + (kept.length > 0 ? 1 : 0)
-    if (size + next > room) break
-    kept.push(bare)
-    size += next
-  }
-  return kept
+  return fitLabels(
+    sections,
+    (section, max) => ({ ...section, label: cutChars(section.label, max) }),
+    (section) => ({ ...section, label: '' }),
+  )
 }
 
 interface Placed {
@@ -366,21 +360,17 @@ export function createPhoneTasks(source: PhoneTaskSource, now: () => number): Ph
     )
     const remaining = after ? placed.filter((entry) => compareKeys(entry.key, after) > 0) : placed
     const stamp = new Date(at).toISOString()
-    const rows: PhoneTaskRow[] = []
-    let size = jsonBytes({ rows: [], sections, cursor: cursorRoom, at: stamp })
-    let last: PhoneTasksCursor | undefined
-    for (const entry of remaining) {
-      const next = jsonBytes(entry.row) + (rows.length > 0 ? 1 : 0)
-      if (size + next > phoneReplyBodyMax) break
-      rows.push(entry.row)
-      size += next
-      last = entry.key
-    }
-    const more = rows.length < remaining.length ? last : undefined
+    const { rows, more } = fillPage(
+      pageRows(remaining, (entry) => entry.row),
+      {
+        empty: { rows: [], sections, cursor: cursorRoom, at: stamp },
+      },
+    )
+    const last = more ? remaining[rows.length - 1]?.key : undefined
     const body: PhoneTasksBody = {
       rows,
       sections,
-      ...(more !== undefined && { cursor: encodeTasksCursor(more) }),
+      ...(last !== undefined && { cursor: encodeTasksCursor(last) }),
       at: stamp,
     }
     return { body }
@@ -510,6 +500,28 @@ export function createPhoneTasks(source: PhoneTaskSource, now: () => number): Ph
     return found ? chatItemDetail(found, offset) : { code: 'gone' }
   }
 
+  function shrinkComment(whole: PhoneCommentEntry, room: number) {
+    if (whole.chatItem) {
+      const { chatItem, ...row } = whole
+      const available = room - jsonBytes({ ...row, chatItem: null }) + 4
+      return { row: { ...row, chatItem: fitChatItem(chatItem, available) }, stop: true }
+    }
+    const { imageList = [], ...withoutImages } = whole
+    const bare = {
+      ...withoutImages,
+      text: '',
+      ...(whole.images > 0 && { moreImages: whole.images }),
+    }
+    const fitted = fitText(whole.text, Math.max(0, room - jsonBytes(bare)))
+    const text = { ...withoutImages, text: fitted.text, cut: whole.cut || fitted.cut }
+    const row = fitImagePrefix(imageList.length, room, (count) => ({
+      ...text,
+      ...(count > 0 && { imageList: imageList.slice(0, count) }),
+      ...(count < whole.images && { moreImages: whole.images - count }),
+    }))
+    return { row }
+  }
+
   async function comments(
     taskId: string,
     cursor: string | undefined,
@@ -531,52 +543,26 @@ export function createPhoneTasks(source: PhoneTaskSource, now: () => number): Ph
     ]
       .filter((row) => !after || newerFirst(row, after) > 0)
       .toSorted(newerFirst)
-    const entries: PhoneCommentEntry[] = []
-    const emptyPageSize = jsonBytes({ entries: [] })
-    let size = emptyPageSize
-    for (const comment of ordered) {
-      const whole: PhoneCommentEntry =
-        'chatItem' in comment ? comment : entry(comment, stages, waiting)
-      const comma = entries.length > 0 ? 1 : 0
-      const cursorBytes =
-        entries.length + 1 < ordered.length
-          ? jsonBytes({ entries: [], cursor: encodeCommentsCursor(comment) }) - emptyPageSize
-          : 0
-      const room = phoneReplyBodyMax - size - comma - cursorBytes
-      let shown = whole
-      if (jsonBytes(whole) > room) {
-        if (entries.length > 0) break
-        if (whole.chatItem) {
-          const { chatItem, ...row } = whole
-          shown = {
-            ...row,
-            chatItem: fitChatItem(chatItem, room - jsonBytes({ ...row, chatItem: null }) + 4),
-          }
-          entries.push(shown)
-          break
-        }
-        const { imageList = [], ...withoutImages } = whole
-        const bare = {
-          ...withoutImages,
-          text: '',
-          ...(whole.images > 0 && { moreImages: whole.images }),
-        }
-        const fitted = fitText(whole.text, Math.max(0, room - jsonBytes(bare)))
-        const text = { ...withoutImages, text: fitted.text, cut: whole.cut || fitted.cut }
-        shown = fitImagePrefix(imageList.length, room, (count) => ({
-          ...text,
-          ...(count > 0 && { imageList: imageList.slice(0, count) }),
-          ...(count < whole.images && { moreImages: whole.images - count }),
-        }))
-      }
-      entries.push(shown)
-      size += jsonBytes(shown) + comma
-    }
+    const candidates = pageRows(
+      ordered,
+      (comment): PhoneCommentEntry =>
+        'chatItem' in comment ? comment : entry(comment, stages, waiting),
+    )
+    const { rows: entries, more } = fillPage(
+      candidates,
+      {
+        emptyAt: (comment, index) =>
+          index + 1 < ordered.length
+            ? { entries: [], cursor: encodeCommentsCursor(comment) }
+            : { entries: [] },
+      },
+      shrinkComment,
+    )
     const last = entries.at(-1)
     const body: PhoneTaskCommentsBody = {
       entries,
       ...(last !== undefined &&
-        entries.length < ordered.length && {
+        more && {
           cursor: encodeCommentsCursor({ createdAt: last.createdAt, id: last.id }),
         }),
     }

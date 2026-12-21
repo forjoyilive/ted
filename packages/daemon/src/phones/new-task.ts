@@ -17,14 +17,13 @@ import {
   phoneFileMissing,
   phoneLabelMax,
   phoneNewTaskPriority,
-  phoneReplyBodyMax,
   phoneTaskModelsMax,
   RequestValidationError,
 } from '@ted/protocol'
 import { AlreadyStartedError, RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
 import type { Caller } from '../tasks/tasks.ts'
-import { cutChars, jsonBytes } from './fit.ts'
+import { cutChars, fillPage, pageRows } from './fit.ts'
 import { phoneFactoryIcons, phoneFactoryImage } from './icons.ts'
 import type { PhoneOutcome } from './requests.ts'
 import type { PhoneTasks } from './tasks.ts'
@@ -162,24 +161,22 @@ export function createPhoneNewTask(
 
   return {
     factories() {
-      const factories: PhoneFactory[] = []
       const all = changes.factories()
       const icons = phoneFactoryIcons(all)
       const ordered = [...all].sort(
         (a, b) => a.position - b.position || a.createdAt.localeCompare(b.createdAt),
       )
-      for (const factory of ordered) {
+      const rows = pageRows(ordered, (factory): PhoneFactory => {
         const icon = icons.get(factory.id)
-        const entry: PhoneFactory = {
+        return {
           id: factory.id,
           key: factory.key,
           name: cutChars(redactSecrets(factory.name), phoneLabelMax),
           ...(icon !== undefined && { icon }),
           defaultPriority: phoneNewTaskPriority,
         }
-        if (jsonBytes({ factories: [...factories, entry] }) > phoneReplyBodyMax) break
-        factories.push(entry)
-      }
+      })
+      const { rows: factories } = fillPage(rows, { empty: { factories: [] } })
       return { body: { factories } }
     },
     async options(factoryKey, includePiModels) {

@@ -8,12 +8,7 @@ import type {
   Plan,
   StartPlanRequest,
 } from '@ted/protocol'
-import {
-  phoneChatAgentDescriptionMax,
-  phoneLabelMax,
-  phoneReplyBodyMax,
-  RequestValidationError,
-} from '@ted/protocol'
+import { phoneChatAgentDescriptionMax, phoneLabelMax, RequestValidationError } from '@ted/protocol'
 import { agentDescription, pickerOrder } from '@ted/protocol/agent-chat-view'
 import { RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
@@ -21,7 +16,7 @@ import type { MessageWithFiles } from '../runs/message-files.ts'
 import type { PhoneChatRetry, PhoneChatSent } from '../store/phones.ts'
 import type { Caller } from '../tasks/tasks.ts'
 import { planSend } from './chats.ts'
-import { cutChars, jsonBytes } from './fit.ts'
+import { cutChars, fillPage, pageRows } from './fit.ts'
 import type { PhoneOutcome } from './requests.ts'
 
 type PhoneCaller = Extract<Caller, { kind: 'phone' }>
@@ -266,9 +261,9 @@ export function createPhoneChatActions(
       `list the Agents of ${key}`,
     )
     if (!Array.isArray(listed)) return listed
-    const shown: PhoneChatAgent[] = []
-    for (const agent of pickerOrder(listed)) {
-      const entry: PhoneChatAgent = {
+    const rows = pageRows(
+      pickerOrder(listed),
+      (agent): PhoneChatAgent => ({
         id: agent.id,
         name: cutChars(redactSecrets(agent.name), phoneLabelMax),
         description: cutChars(
@@ -276,10 +271,9 @@ export function createPhoneChatActions(
           phoneChatAgentDescriptionMax,
         ),
         planner: agent.id === plannerId,
-      }
-      if (jsonBytes({ agents: [...shown, entry] }) > phoneReplyBodyMax) break
-      shown.push(entry)
-    }
+      }),
+    )
+    const { rows: shown } = fillPage(rows, { empty: { agents: [] } })
     return { body: { agents: shown } }
   }
 

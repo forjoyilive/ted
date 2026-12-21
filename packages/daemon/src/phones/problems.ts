@@ -8,9 +8,9 @@ import {
   phoneProblemFactoryMax,
   phoneProblemsMax,
   phoneProblemTextMax,
-  phoneReplyBodyMax,
 } from '@ted/protocol'
 import { redactSecrets } from '../redact.ts'
+import { fillPage, pageRows } from './fit.ts'
 
 export interface PhoneProblemSource {
   banners(): Banner[]
@@ -32,14 +32,14 @@ export function stopsWork(source: Pick<PhoneProblemSource, 'banners'>): Banner[]
 export function phoneProblems(
   source: Pick<PhoneProblemSource, 'banners' | 'factoryName'>,
 ): PhoneProblemsBody {
-  const problems: PhoneProblem[] = []
-  for (const banner of stopsWork(source)
+  const banners = stopsWork(source)
     .filter((banner) => isShowing(banner))
     .sort(bannerOrder)
-    .slice(0, phoneProblemsMax)) {
+    .slice(0, phoneProblemsMax)
+  const rows = pageRows(banners, (banner): PhoneProblem => {
     const factory =
       banner.factoryId === undefined ? undefined : source.factoryName(banner.factoryId)
-    const problem: PhoneProblem = {
+    return {
       id: banner.id,
       ...(banner.factoryId !== undefined && {
         factory: cutChars(factory ?? 'A removed Factory', phoneProblemFactoryMax),
@@ -48,14 +48,9 @@ export function phoneProblems(
       raisedAt: banner.raisedAt,
       dismissible: true,
     }
-    if (jsonBytes({ problems: [...problems, problem] }) > phoneReplyBodyMax) break
-    problems.push(problem)
-  }
+  })
+  const { rows: problems } = fillPage(rows, { empty: { problems: [] } })
   return { problems }
-}
-
-function jsonBytes(body: PhoneProblemsBody): number {
-  return Buffer.byteLength(JSON.stringify(body), 'utf8')
 }
 
 export function problemNotificationKey(banner: Pick<Banner, 'id'>): string {

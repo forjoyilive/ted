@@ -39,9 +39,7 @@ import {
   phoneChatTextMax,
   phoneChatTitleMax,
   phoneChatToolTitleMax,
-  phoneCursorMax,
   phoneLabelMax,
-  phoneReplyBodyMax,
   planRequestLabel,
   type Round,
   type RoundQuestion,
@@ -64,7 +62,15 @@ import {
 import { RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
 import { confirmationApproval, outsideApproval, phoneApprovalFits } from './approvals.ts'
-import { cutChars, type Fitted, fitText, jsonBytes } from './fit.ts'
+import {
+  cursorRoom,
+  cutChars,
+  type Fitted,
+  fillPage,
+  fitLabels,
+  fitText,
+  jsonBytes,
+} from './fit.ts'
 import { phoneFactoryIcons } from './icons.ts'
 import type { PhoneOutcome } from './requests.ts'
 import type { PhoneTaskFactory } from './tasks.ts'
@@ -169,8 +175,6 @@ interface Entry {
   item: PhoneChatItem
   lines(): PhoneChatDetailLine[]
 }
-
-const cursorRoom = 'x'.repeat(phoneCursorMax)
 
 const coordinatorTones: Readonly<Record<Coordinator['status'], PhoneTaskTone>> = {
   ready: 'none',
@@ -680,25 +684,12 @@ function newestFirst(a: PhoneChatsCursor, b: PhoneChatsCursor): number {
   )
 }
 
-const factoryNameSteps = [100, 50, 20, 0]
-
 export function fitFactories(factories: readonly PhoneChatFactory[]): PhoneChatFactory[] {
-  const room = phoneReplyBodyMax / 2
-  if (jsonBytes(factories) <= room) return [...factories]
-  for (const max of factoryNameSteps) {
-    const cut = factories.map((factory) => ({ ...factory, name: cutChars(factory.name, max) }))
-    if (jsonBytes(cut) <= room) return cut
-  }
-  const kept: PhoneChatFactory[] = []
-  let size = jsonBytes([])
-  for (const factory of factories) {
-    const bare = { id: factory.id, name: '' }
-    const next = jsonBytes(bare) + (kept.length > 0 ? 1 : 0)
-    if (size + next > room) break
-    kept.push(bare)
-    size += next
-  }
-  return kept
+  return fitLabels(
+    factories,
+    (factory, max) => ({ ...factory, name: cutChars(factory.name, max) }),
+    (factory) => ({ id: factory.id, name: '' }),
+  )
 }
 
 function factoryOrder(a: PhoneTaskFactory, b: PhoneTaskFactory): number {
@@ -812,21 +803,16 @@ export function createPhoneChats(source: PhoneChatSource): PhoneChats {
     const archivedCount = scoped.filter((row) => row.archived).length
     const shown = scoped.filter((row) => row.archived === archived).toSorted(newestFirst)
     const remaining = after ? shown.filter((row) => newestFirst(row, after) > 0) : shown
-    const page: PhoneChatRow[] = []
-    let size = jsonBytes({ factories, rows: [], archivedCount, cursor: cursorRoom })
-    for (const row of remaining) {
-      const next = jsonBytes(row) + (page.length > 0 ? 1 : 0)
-      if (size + next > phoneReplyBodyMax) break
-      page.push(row)
-      size += next
-    }
+    const { rows: page, more } = fillPage(remaining, {
+      empty: { factories, rows: [], archivedCount, cursor: cursorRoom },
+    })
     const last = page.at(-1)
     const body: PhoneChatsBody = {
       factories,
       rows: page,
       archivedCount,
       ...(last !== undefined &&
-        page.length < remaining.length && {
+        more && {
           cursor: encodeChatsCursor({ lastAt: last.lastAt, kind: last.kind, id: last.id }),
         }),
     }
@@ -859,27 +845,24 @@ export function createPhoneChats(source: PhoneChatSource): PhoneChats {
     const end =
       at === undefined ? all.length : all.findIndex((entry) => entry.item.id === at.itemId)
     if (end === -1) return { code: 'gone' }
-    const page: PhoneChatItem[] = []
-    let size = jsonBytes({ items: [], cursor: cursorRoom })
-    let start = end
-    while (start > 0) {
-      const whole = all[start - 1]?.item
-      if (whole === undefined) break
-      const comma = page.length > 0 ? 1 : 0
-      let shown = whole
-      if (size + jsonBytes(whole) + comma > phoneReplyBodyMax) {
-        if (page.length > 0) break
-        shown = fitted(whole, phoneReplyBodyMax - size)
+    function* newest(entries: Entry[]): Generator<PhoneChatItem> {
+      for (let index = end - 1; index >= 0; index--) {
+        const entry = entries[index]
+        if (!entry) break
+        yield entry.item
       }
-      page.unshift(shown)
-      size += jsonBytes(shown) + comma
-      start--
     }
+    const { rows, more } = fillPage(
+      newest(all),
+      { empty: { items: [], cursor: cursorRoom } },
+      (item, room) => ({ row: fitted(item, room) }),
+    )
+    const page = rows.reverse()
     const oldest = page[0]
     const body: PhoneChatItemsBody = {
       items: page,
       ...(oldest !== undefined &&
-        start > 0 && { cursor: encodeChatItemsCursor({ chatKind: kind, itemId: oldest.id }) }),
+        more && { cursor: encodeChatItemsCursor({ chatKind: kind, itemId: oldest.id }) }),
     }
     return { body }
   }
@@ -902,14 +885,9 @@ export function createPhoneChats(source: PhoneChatSource): PhoneChats {
 
 export function chatItemDetail(entry: Entry, offset: number): PhoneOutcome {
   const lines = entry.lines()
-  const shown: PhoneChatDetailLine[] = []
-  let size = jsonBytes({ lines: [], next: Number.MAX_SAFE_INTEGER })
-  for (const line of lines.slice(offset)) {
-    const next = jsonBytes(line) + (shown.length > 0 ? 1 : 0)
-    if (size + next > phoneReplyBodyMax) break
-    shown.push(line)
-    size += next
-  }
+  const { rows: shown, more } = fillPage(lines.slice(offset), {
+    empty: { lines: [], next: Number.MAX_SAFE_INTEGER },
+  })
   const end = offset + shown.length
-  return { body: { lines: shown, ...(end < lines.length && { next: end }) } }
+  return { body: { lines: shown, ...(more && { next: end }) } }
 }

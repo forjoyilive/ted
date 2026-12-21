@@ -1,30 +1,20 @@
-import type {
-  PhoneChatDetailLine,
-  PhoneChatFactory,
-  PhoneChatItem,
-  PhoneChatRow,
-  PhoneCommentEntry,
-  PhoneReplyBody,
-  PhoneRequestSummary,
-  PhoneTaskRow,
-  PhoneTaskSection,
+import {
+  type PhoneChatFactory,
+  type PhoneCommentEntry,
+  type PhoneReplyBody,
+  type PhoneTaskSection,
+  phoneCursorMax,
+  phoneReplyBodyMax,
 } from '@ted/protocol'
 
-type Measured =
-  | PhoneReplyBody
-  | PhoneRequestSummary
-  | PhoneTaskRow
-  | PhoneTaskSection
-  | readonly PhoneTaskSection[]
-  | PhoneCommentEntry
-  | PhoneChatRow
-  | PhoneChatItem
-  | PhoneChatDetailLine
-  | readonly PhoneChatFactory[]
-  | { factories: PhoneChatFactory[]; rows: PhoneChatRow[]; archivedCount: number; cursor: string }
-  | { items: PhoneChatItem[]; cursor: string }
-  | { lines: PhoneChatDetailLine[]; next: number }
-  | string
+export const cursorRoom = 'x'.repeat(phoneCursorMax)
+
+type ListItems<Body> = Body extends PhoneReplyBody
+  ? Extract<Body[keyof Body], readonly object[]>[number]
+  : never
+type PageRow = ListItems<PhoneReplyBody> | string
+type PageBody = PhoneReplyBody | readonly PageRow[]
+type Measured = PageBody | PageRow | (Omit<PhoneCommentEntry, 'chatItem'> & { chatItem: null })
 
 export interface Fitted {
   text: string
@@ -38,6 +28,70 @@ export function cutChars(text: string, max: number): string {
 
 export function jsonBytes(value: Measured): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+type PageSize<T> = { empty: PageBody } | { emptyAt: (row: T, index: number) => PageBody }
+type ShrinkFirst<T> = (row: T, room: number) => { row: T; stop?: boolean }
+
+export function* pageRows<T, R extends PageRow>(
+  source: Iterable<T>,
+  project: (item: T) => R,
+): Generator<R> {
+  for (const item of source) yield project(item)
+}
+
+export function fillPage<T extends PageRow>(
+  source: Iterable<T>,
+  around: PageSize<T>,
+  shrinkFirst?: ShrinkFirst<T>,
+) {
+  return fitRows(source, around, phoneReplyBodyMax, shrinkFirst)
+}
+
+function fitRows<T extends PageRow>(
+  source: Iterable<T>,
+  around: PageSize<T>,
+  limit: number,
+  shrinkFirst?: ShrinkFirst<T>,
+) {
+  const rows: T[] = []
+  const overhead = 'empty' in around ? jsonBytes(around.empty) : 0
+  let used = 0
+  let stop = false
+  for (const row of source) {
+    if (stop) return { rows, more: true }
+    const base = 'emptyAt' in around ? jsonBytes(around.emptyAt(row, rows.length)) : overhead
+    const comma = rows.length > 0 ? 1 : 0
+    const room = limit - base - used - comma
+    const size = jsonBytes(row)
+    if (size <= room) {
+      rows.push(row)
+      used += comma + size
+      continue
+    }
+    if (rows.length > 0 || !shrinkFirst || room <= 0) return { rows, more: true }
+    const fitted = shrinkFirst(row, room)
+    const bytes = jsonBytes(fitted.row)
+    if (bytes > room) return { rows, more: true }
+    rows.push(fitted.row)
+    used = bytes
+    stop = fitted.stop ?? false
+  }
+  return { rows, more: false }
+}
+
+export function fitLabels<T extends PhoneTaskSection | PhoneChatFactory>(
+  rows: readonly T[],
+  shorten: (row: T, max: number) => T,
+  bare: (row: T) => T,
+): T[] {
+  const room = phoneReplyBodyMax / 2
+  if (jsonBytes(rows) <= room) return [...rows]
+  for (const max of [100, 50, 20, 0]) {
+    const cut = rows.map((row) => shorten(row, max))
+    if (jsonBytes(cut) <= room) return cut
+  }
+  return fitRows(rows.map(bare), { empty: [] }, room).rows
 }
 
 export function textBytes(text: string): number {
