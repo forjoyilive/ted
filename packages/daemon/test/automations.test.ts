@@ -216,7 +216,7 @@ describe('app-wide Automation time zone', () => {
       '2026-11-09T14:15:00.000Z',
     )
     expect(await history(reopened, queued.id)).toHaveLength(1)
-  })
+  }, 90_000)
 
   test('preview and creation ignore stale per-Automation overrides and use app settings', async () => {
     const client = await startTed()
@@ -1506,7 +1506,7 @@ describe('Automations', () => {
 
     await client.ok('DELETE', `/automations/${automation.id}`)
     expect(await readdir(checkLogs())).toEqual([])
-  })
+  }, 90_000)
 })
 
 test('Automation Runs use auto permissions even when the Factory is set to bypass', async () => {

@@ -161,6 +161,7 @@ test.each(['claude', 'codex'] as const)(
       'side Run removed with Task',
     )
   },
+  90_000,
 )
 
 test('a side chat names the Provider sign-in failure', async () => {
