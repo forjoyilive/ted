@@ -27,13 +27,13 @@ const proposal = {
     {
       title: 'Share a read-only link',
       scope: 'Publish one note with an expiring URL.',
-      files: ['src/share/links.ts', 'src/share/ShareDialog.tsx'],
+      files: ['web/src/share/links.ts', 'web/src/share/ShareDialog.tsx'],
     },
     {
       title: 'Manage shared links',
       scope: 'List and revoke published links.',
       blockedBy: [1],
-      files: ['src/share/links.ts', 'src/settings/SharedLinks.tsx'],
+      files: ['web/src/share/links.ts', 'web/src/settings/SharedLinks.tsx'],
     },
   ],
 }

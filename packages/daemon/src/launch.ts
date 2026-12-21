@@ -27,6 +27,7 @@ import { rollLog, tedLogLimits } from './logs.ts'
 import { nodeEntry } from './node-entry.ts'
 
 export { watchExitWith } from './exit-with.ts'
+export { closeInheritedFds, inheritedFdsEnv } from './inherited-fds.ts'
 export { crashReport } from './logs.ts'
 
 const execFileAsync = promisify(execFile)

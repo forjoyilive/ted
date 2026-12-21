@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { scriptLiteral, tedPaths } from '@ted/protocol'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { prepareDemo, stopDemo } from '../src/dev/demo.ts'
+import { commitDemoTask, demoGit, demoWorkflow } from '../src/dev/fixtures.ts'
 import {
   checkDemoHome,
   demoEnvironment,
@@ -15,7 +16,10 @@ import {
   markDemo,
   withDemoEnvironment,
 } from '../src/dev/home.ts'
+import { demoSmokeInstruction, isDemoSmokeCheck } from '../src/dev/smoke.ts'
 import { lockHolders } from '../src/lock.ts'
+import { instructionCheckPrompt } from '../src/tasks/instruction-checks.ts'
+import { tedSubAgentPrompt } from '../src/workflow/workflow.ts'
 import { sandboxReasons, skipInsideTedSandbox } from './support/ted-sandbox.ts'
 
 let folder: string
@@ -55,6 +59,49 @@ test('requires explicit reset for incomplete or incompatible demos', async () =>
   await expect(prepareDemo(folder)).rejects.toThrow('--reset')
   await markDemo(folder, { version: demoVersion + 1, complete: true })
   await expect(prepareDemo(folder)).rejects.toThrow('--reset')
+})
+
+test('the sandboxed sample uses an instruction Check instead of nesting a sandbox', () => {
+  const env = demoEnvironment(folder, { TED_SANDBOX: '1', TED_ELECTRON_HIDDEN: '1' })
+  expect(env.TED_ELECTRON_HIDDEN).toBe('1')
+  expect(demoWorkflow(demoEnvironment(folder, env))).toContain(
+    `instruction: '${demoSmokeInstruction}'`,
+  )
+  expect(demoWorkflow(demoEnvironment(folder, {}))).toContain("run: 'node check.js'")
+})
+
+test('the sample agent only checks the README for Ted’s Smoke instruction', async () => {
+  const prompt = (name: string, instruction: string) =>
+    tedSubAgentPrompt(
+      instructionCheckPrompt({
+        name,
+        instruction,
+        displayId: 'GD-9',
+        title: 'Update notes',
+        repos: [],
+        fix: false,
+      }),
+      [],
+    )
+  expect(isDemoSmokeCheck(await prompt('Smoke', demoSmokeInstruction))).toBe(true)
+  expect(isDemoSmokeCheck(`Explain “${demoSmokeInstruction}”`)).toBe(false)
+  expect(isDemoSmokeCheck(await prompt('Other', demoSmokeInstruction))).toBe(false)
+  expect(isDemoSmokeCheck(await prompt('Smoke', `Explain “${demoSmokeInstruction}”`))).toBe(false)
+})
+
+test('a sample Task reaches Merge with its README committed and a clean index', async () => {
+  await prepareDemo(folder)
+  const worktree = path.join(folder, 'fixture-repos', 'garden')
+  await mkdir(path.join(folder, 'inputs'), { recursive: true })
+  await commitDemoTask(folder, {
+    displayId: 'GD-1',
+    title: 'Remember the last note',
+    repos: [{ name: 'web', worktree, branch: 'main' }],
+  } as Parameters<typeof commitDemoTask>[1])
+  expect(await demoGit(folder, worktree, 'show', 'HEAD:README.md')).toContain(
+    'Remember the last note',
+  )
+  expect(await demoGit(folder, worktree, 'status', '--porcelain')).toBe('')
 })
 
 test('demo children receive only local fixtures and no inherited credentials or capabilities', () => {

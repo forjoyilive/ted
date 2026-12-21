@@ -6,10 +6,12 @@ import { crashReporter, type ReportCrash } from '@ted/daemon/crash-report'
 import { executionHome } from '@ted/daemon/execution'
 import {
   clearQuit,
+  closeInheritedFds,
   crashReport,
   type DaemonConnection,
   type DaemonSupervisor,
   daemonRestartDelaysMs,
+  inheritedFdsEnv,
   markQuit,
   stopTedProcesses,
   superviseDaemon,
@@ -39,7 +41,6 @@ import {
   parseProblemReportRequest,
   parseRendererCrash,
   remoteExecutionOn,
-  sampleHome,
   sentryDsn,
   tedEnv,
   tedHome,
@@ -438,18 +439,22 @@ async function choosePicture(): Promise<string | undefined> {
 
 const remoteExecution = remoteExecutionOn()
 const sampleData = tedEnv('TED_DEMO') === '1'
+if (sampleData) closeInheritedFds()
 let opening: Promise<void> | undefined
 
 async function launchSampleData(): Promise<void> {
   if (sampleData) throw new Error('This is the sample data already.')
-  const [{ checkDemoHome, demoEnvironment, sampleSeedScript }, { openSampleData }] =
-    await Promise.all([import('@ted/daemon/demo'), import('./sample-data.ts')])
+  const [
+    { checkDemoHome, demoEnvironment, sampleSeedScript },
+    { openSampleData, sampleAppArgs, sampleLaunchHome },
+  ] = await Promise.all([import('@ted/daemon/demo'), import('./sample-data.ts')])
   await openSampleData({
-    home: sampleHome(),
+    home: sampleLaunchHome(),
     executable: process.execPath,
-    appArgs: app.isPackaged ? [] : [app.getAppPath()],
+    appArgs: app.isPackaged ? [] : sampleAppArgs(app.getAppPath(), app.commandLine),
     seedScript: sampleSeedScript(),
     checkHome: checkDemoHome,
+    inheritedFdsEnv,
     environment: (home) => demoEnvironment(home),
   })
 }
@@ -1422,6 +1427,10 @@ async function start(): Promise<void> {
     return
   }
   await createWindow()
+  if (edition === 'dev' && sampleData && tedEnv('TED_ELECTRON_HIDDEN') === '1' && process.send) {
+    process.send('ready')
+    process.disconnect()
+  }
   if (tedEnv('TED_DEMO_STARTED'))
     console.log(`Demo window ready in ${Date.now() - Number(tedEnv('TED_DEMO_STARTED'))} ms`)
 }

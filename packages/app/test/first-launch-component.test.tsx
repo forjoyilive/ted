@@ -370,10 +370,17 @@ test('Try with sample data opens it in another window, and says what went wrong 
   expect(within(sample).getByText(/another window/)).toBeTruthy()
 
   a.handle('openSampleData', async () => {
-    throw new Error('Couldn’t prepare the sample data: git not found')
+    throw new Error(
+      'Ted couldn’t access the sample projects. Check folder permissions and try again.',
+    )
   })
   await user().click(within(sample).getByRole('button', { name: 'Try with sample data' }))
   expect((await within(sample).findByRole('alert')).textContent).toBe(
-    'Couldn’t prepare the sample data: git not found',
+    'Ted couldn’t access the sample projects. Check folder permissions and try again.',
   )
+
+  a.handle('openSampleData', async () => {})
+  await user().click(within(sample).getByRole('button', { name: 'Try with sample data' }))
+  expect(await within(sample).findByText(/another window/)).toBeTruthy()
+  expect(within(sample).queryByRole('alert')).toBeNull()
 })

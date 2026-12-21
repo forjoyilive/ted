@@ -3,9 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import { edition, tedEnv } from '@ted/protocol'
 import { gitEnv } from '../command-env.ts'
 import { nodeEntry, shellScript } from '../node-entry.ts'
 import { demoEnvironment } from './home.ts'
+import { demoSmokeInstruction } from './smoke.ts'
 
 const exec = promisify(execFile)
 export async function demoGit(home: string, cwd: string, ...args: string[]): Promise<string> {
@@ -20,7 +22,14 @@ export async function demoGit(home: string, cwd: string, ...args: string[]): Pro
   return stdout.trim()
 }
 
-export const workflow = `version: 1
+// macOS refuses a second sandbox inside the Ted Dev App. The sample agent can
+// inspect the project directly without launching a sandboxed repo command.
+export function demoWorkflow(env: NodeJS.ProcessEnv = process.env): string {
+  const smoke =
+    edition === 'dev' && tedEnv('TED_SANDBOX', env) === '1'
+      ? `instruction: '${demoSmokeInstruction}', agent: claude`
+      : "run: 'node check.js'"
+  return `version: 1
 lead: { agent: claude }
 reviewer: { agent: claude }
 planner: { agent: claude }
@@ -30,7 +39,7 @@ stages:
   design: { gate: true }
   validate:
     checks:
-      - { name: Smoke, run: 'node check.js' }
+      - { name: Smoke, ${smoke} }
   review: { gate: true, based_on: abcdef0 }
   merge: { gate: true }
 repos:
@@ -44,6 +53,7 @@ repos:
         device: iPhone 17
   - { name: api, remote: 'https://github.com/demo/garden-api' }
 `
+}
 
 const standIns = () => ({
   'stub-gh': new URL('../../test/fixtures/stub-gh.ts', import.meta.url),
@@ -84,6 +94,7 @@ export async function makeDemoOrigins(home: string): Promise<void> {
     path.join(home, 'gitconfig'),
     '[user]\n name = Ted Demo\n email = demo@example.invalid\n[core]\n hooksPath = /dev/null\n',
   )
+  const workflow = demoWorkflow()
   for (const name of ['garden', 'garden-api', 'journal']) {
     const cwd = path.join(home, 'fixture-repos', name)
     await mkdir(path.join(cwd, '.ted', 'stages'), { recursive: true })
@@ -199,6 +210,8 @@ export async function commitDemoTask(
     const tree = await run(['write-tree'])
     const commit = await run(['commit-tree', tree, '-p', parent, '-m', task.title])
     await run(['update-ref', `refs/heads/${repo.branch}`, commit, parent])
+    // The commit used a private index. Keep the worktree’s index in sync for Merge.
+    await demoGit(home, repo.worktree, 'read-tree', commit)
     await writeFile(path.join(repo.worktree, 'README.md'), text)
   }
 }
