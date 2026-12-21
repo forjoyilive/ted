@@ -10,6 +10,7 @@ import type { IdleTimer } from '../idle.ts'
 import { redactSecrets } from '../redact.ts'
 import { chatItems } from '../runs/conversations.ts'
 import type { RunManager } from '../runs/run-manager.ts'
+import { runTurn } from '../runs/run-turn.ts'
 import type { TedStore } from '../store/index.ts'
 import type { StoredSideChat } from '../store/side-chats.ts'
 import type { QueueSource } from '../tasks/queue.ts'
@@ -169,7 +170,7 @@ export function createSideChats(options: {
     let c = saved.forRun(id)
     if (closed || !c || c.state !== 'working' || starts.has(id) || stops.has(id)) return
     const run = store.getRun(id)
-    if (!run || paused(c)) return
+    if (!run) return
     c = reconcile(c)
     const entries = runs.output.entries(id).filter((e) => e.offset >= c.outputAfter)
     const agent = agents.get(run.agent)
@@ -181,6 +182,13 @@ export function createSideChats(options: {
       fail(c, 'The side chat attempted to use a tool. Its reply was stopped.')
       return
     }
+    if (run.state !== 'finished' && run.state !== 'idle' && !run.problem && !run.failure) return
+    const turn = runTurn(agent, entries, run.cwd).latest()
+    if (turn.reason && (turn.completed || run.state === 'finished' || run.problem || run.failure)) {
+      fail(c, turn.reason)
+      return
+    }
+    if (paused(c)) return
     if (run.state === 'finished') {
       fail(c, 'The reply was interrupted. Retry to continue.')
       return
@@ -189,9 +197,8 @@ export function createSideChats(options: {
       fail(c, 'The reply could not complete. Retry to continue.')
       return
     }
-    if (run.state === 'idle' && entries.some((e) => agent.turnFrom(e.line) === 'completed')) {
-      const answer = agent.chat(entries, run.cwd).findLast((e) => e.kind === 'agent')
-      if (answer?.kind !== 'agent' || !answer.done || !answer.text.trim()) {
+    if (run.state === 'idle' && turn.completed) {
+      if (!turn.reply?.done) {
         fail(c, 'The agent returned an empty or incomplete reply. Retry to continue.')
         return
       }

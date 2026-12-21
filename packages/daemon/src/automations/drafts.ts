@@ -7,6 +7,7 @@ import { AgentDisabledError, agentWait } from '../agent-eligibility.ts'
 import { RequestError } from '../errors.ts'
 import { redactSecrets } from '../redact.ts'
 import { chatItems } from '../runs/conversations.ts'
+import { runTurn } from '../runs/run-turn.ts'
 import type { StoredAutomationDraft } from '../store/automation-drafts.ts'
 import { queuedRuns, runLimits } from '../tasks/queued-runs.ts'
 import { removeInside } from '../tasks/remove-files.ts'
@@ -137,6 +138,14 @@ export function createAutomationDrafts(options: AutomationsOptions) {
     if (!starting.has(id)) void stopAndClean(id)
     changed()
   }
+  function latest(id: string) {
+    const run = store.getRun(id)
+    if (!run) return undefined
+    const entries = runs.output
+      .entries(id)
+      .filter((entry) => entry.offset > (outputAfter.get(id) ?? -1))
+    return runTurn(agents.get(run.agent), entries, run.cwd).latest()
+  }
   function settle(id: string) {
     if (closed) return
     const draft = saved.get(id)
@@ -145,6 +154,7 @@ export function createAutomationDrafts(options: AutomationsOptions) {
     if (run.problem || run.failure) {
       end(id, 'failed', {
         error:
+          latest(id)?.reason ??
           'The drafting agent could not complete the request. Check the selected model and try again.',
       })
     } else if (run.state === 'waiting') {
@@ -152,23 +162,9 @@ export function createAutomationDrafts(options: AutomationsOptions) {
         error: 'The agent asked to use a tool. Try drafting again with a clearer request.',
       })
     } else if (run.state === 'idle') {
-      const agent = agents.get(run.agent)
-      const entries = runs.output
-        .entries(id)
-        .filter((entry) => entry.offset > (outputAfter.get(id) ?? -1))
-      const started = entries.findLastIndex((entry) => agent.turnFrom(entry.line) === 'started')
-      if (started < 0) return
-      const turn = entries.slice(started)
-      const lastSignal = turn.findLast((entry) => agent.turnFrom(entry.line) !== undefined)
-      if (!lastSignal || agent.turnFrom(lastSignal.line) !== 'completed') return
-      const interrupted = turn.findLastIndex(
-        (entry) => agent.usageFrom(entry.line)?.limited || agent.authErrorFrom(entry.line),
-      )
-      const output = turn.slice(interrupted + 1)
-      if (interrupted >= 0 && !output.some((entry) => agent.agentTextFrom(entry.line)?.trim()))
-        return
-      const last = agent.chat(output, run.cwd).findLast((e) => e.kind === 'agent')
-      const prompt = last?.kind === 'agent' && last.done ? last.text.trim() : ''
+      const turn = latest(id)
+      if (!turn?.started || !turn.completed || turn.interrupted) return
+      const prompt = turn.reply?.done ? turn.reply.text.trim() : ''
       if (!prompt || Buffer.byteLength(prompt) > draftPromptMaxBytes) {
         end(id, 'failed', {
           error: 'The agent returned an empty, incomplete or oversized Prompt. Try again.',
@@ -294,9 +290,11 @@ export function createAutomationDrafts(options: AutomationsOptions) {
         saved.change(run.id, 'queued')
         deadlines.delete(run.id)
         setImmediate(changed)
-      } else if (!closed)
+      } else if (!closed && draft && active(draft))
         end(run.id, 'failed', {
-          error: 'The drafting agent stopped before returning a Prompt. Try again.',
+          error:
+            latest(run.id)?.reason ??
+            'The drafting agent stopped before returning a Prompt. Try again.',
         })
     },
   })
@@ -319,7 +317,9 @@ export function createAutomationDrafts(options: AutomationsOptions) {
               ? (deadlines.get(draft.id) ?? now)
               : Date.parse(draft.updatedAt) + keepMs)
         ) {
-          end(draft.id, 'failed', { error: 'Prompt drafting took too long. Try again.' })
+          end(draft.id, 'failed', {
+            error: latest(draft.id)?.reason ?? 'Prompt drafting took too long. Try again.',
+          })
         } else if (
           !active(draft) &&
           now - Date.parse(draft.updatedAt) > keepMs &&

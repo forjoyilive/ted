@@ -44,6 +44,7 @@ import type { IdleTimer } from '../idle.ts'
 import type { MemoryWatch } from '../memory-kills.ts'
 import { redactSecrets } from '../redact.ts'
 import type { RunManager } from '../runs/run-manager.ts'
+import { runTurn } from '../runs/run-turn.ts'
 import type { Sandbox } from '../sandbox.ts'
 import type { StorageLocations } from '../storage-locations.ts'
 import type {
@@ -851,9 +852,9 @@ export function createAutomations(options: AutomationsOptions): Automations {
 
   function finalMessage(runId: string): string | undefined {
     const run = store.getRun(runId)
-    if (!run) return undefined
-    const entries = agents.get(run.agent).chat(runs.output.entries(run.id), run.cwd)
-    const text = entries.findLast((e) => e.kind === 'agent')?.text
+    if (!run || run.failure || run.problem) return undefined
+    const text = runTurn(agents.get(run.agent), runs.output.entries(run.id), run.cwd).latest().reply
+      ?.text
     return text === undefined ? undefined : firstLine(text) || undefined
   }
 

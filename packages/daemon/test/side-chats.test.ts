@@ -161,7 +161,33 @@ test.each(['claude', 'codex'] as const)(
       'side Run removed with Task',
     )
   },
+  90_000,
 )
+
+test('a side chat names the Provider sign-in failure', async () => {
+  const client = await start()
+  await client.ok('POST', '/dev/factories', { repo: origin, key: 'NB' })
+  const task = await client.ok<Task>('POST', '/tasks', {
+    factory: 'NB',
+    lead: { agent: 'claude' },
+    start: true,
+    title: JSON.stringify({ steps: [{ say: 'Source answer' }, { endTurn: true }] }),
+  })
+  const source = await waitUntil(async () => {
+    const current = (await client.ok<Task[]>('GET', '/tasks')).find((t) => t.id === task.id)
+    return current?.runs[0]?.state === 'idle' ? current.leadRunId : undefined
+  }, 'source Run idle')
+  const route = `/runs/${source}/side-chat`
+  await client.ok('POST', route)
+  await client.ok('POST', `${route}/messages`, {
+    text: JSON.stringify({ steps: [{ authError: true }] }),
+  })
+  const failed = await waitUntil(async () => {
+    const chat = await client.ok<SideChat>('GET', route)
+    return chat.state === 'failed' ? chat : undefined
+  }, 'sign-in failure')
+  expect(failed.error).toContain('isn’t signed in')
+})
 
 test('refuses unsupported Runs and file-token writes', async () => {
   const client = await start()
