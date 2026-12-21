@@ -1155,6 +1155,26 @@ describe('Automations', () => {
     await release()
   })
 
+  test('an unanswered follow-up cannot reuse an earlier Automation summary', async () => {
+    const client = await startTed()
+    const automation = await create(client, {
+      agent: 'claude',
+      prompt: steps(
+        { say: 'Earlier answer' },
+        { emit: { type: 'user', message: { content: 'Follow-up' } } },
+        { endTurn: true },
+      ),
+    })
+    await client.ok('POST', `/automations/${automation.id}/run`)
+    const [row] = await waitForHistory(
+      client,
+      automation.id,
+      (rows) => rows[0]?.result.kind === 'no-new-tasks',
+      'the unanswered turn to finish',
+    )
+    expect(row?.message).toBeUndefined()
+  })
+
   test('turning an Automation off lets its open Run finish and stops further firings', async () => {
     const client = await startTed()
     const automation = await create(client, {

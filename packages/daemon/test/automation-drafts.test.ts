@@ -339,6 +339,13 @@ describe('Automation Prompt drafting', () => {
   test.each([
     { label: 'empty output', instructions: script({ endTurn: true }) },
     {
+      label: 'a Provider error after a partial Prompt',
+      instructions: script(
+        { say: 'Partial Prompt' },
+        { emit: { type: 'result', is_error: true, result: 'offline' } },
+      ),
+    },
+    {
       label: 'oversized output',
       instructions: script({ lines: 1, everyMs: 0, pad: 100_001 }, { endTurn: true }),
     },

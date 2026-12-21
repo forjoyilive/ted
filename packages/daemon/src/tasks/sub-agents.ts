@@ -22,6 +22,7 @@ import * as git from '../git.ts'
 import { promptGuidance } from '../guidance.ts'
 import { resolveReference } from '../references.ts'
 import type { RunManager } from '../runs/run-manager.ts'
+import { type AgentTrouble, runTurn } from '../runs/run-turn.ts'
 import type {
   ReviewerPurpose,
   ReviewScope,
@@ -31,7 +32,6 @@ import type {
 } from '../store/index.ts'
 import { stageTitle, subAgentPrompt, tedSubAgentPrompt } from '../workflow/workflow.ts'
 import type { QueueEntry } from './queue.ts'
-import { type AgentTrouble, runTurn } from './run-turn.ts'
 import type { Caller } from './tasks.ts'
 import { subAgentRefusal } from './validate-settings.ts'
 import { durationMs } from './worktree.ts'
@@ -77,7 +77,7 @@ export interface SubAgents {
   close(): void
 }
 
-export type { AgentTrouble } from './run-turn.ts'
+export type { AgentTrouble } from '../runs/run-turn.ts'
 
 export const maxStartsPerVisit = 2
 
