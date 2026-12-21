@@ -224,9 +224,13 @@ function DeveloperTools({
   )
 }
 
-async function loadDiagnostics(): Promise<Diagnostics> {
+async function loadDiagnostics() {
   const [diagnostics, own] = await Promise.all([ted.getDiagnostics(), ted.appProcesses()])
-  return { ...diagnostics, processes: [...diagnostics.processes, ...own] }
+  return {
+    ...diagnostics,
+    partial: diagnostics.processes === null,
+    processes: [...(diagnostics.processes ?? []), ...own],
+  }
 }
 
 interface Column<Key extends string> {
@@ -327,7 +331,7 @@ function DiagnosticsView({
   sort,
   onCopyReport,
 }: {
-  diagnostics: Diagnostics | undefined
+  diagnostics: (Diagnostics & { partial: boolean }) | undefined
   sort: DiagnosticsSort
   onCopyReport: () => void
 }) {
@@ -366,7 +370,9 @@ function DiagnosticsView({
           }
         />
         <div className={styles.tableRow}>
-          <h3 className={styles.tableTitle}>Runs</h3>
+          <h3 className={styles.tableTitle}>
+            {diagnostics?.partial ? 'Runs · CPU and memory unavailable' : 'Runs'}
+          </h3>
           {diagnostics && diagnostics.runs.length === 0 ? (
             <p className={styles.tableEmpty}>No Runs yet.</p>
           ) : (
@@ -383,8 +389,14 @@ function DiagnosticsView({
                     <Cell text={shortReference(run.runId)} title={run.runId} mono />
                     <Cell text={providerName(run)} />
                     <Cell text={run.state} />
-                    <Cell text={live ? `${run.cpuPercent}%` : '–'} number />
-                    <Cell text={live ? memorySize(run.memoryBytes) : '–'} number />
+                    <Cell
+                      text={live && run.cpuPercent !== null ? `${run.cpuPercent}%` : '–'}
+                      number
+                    />
+                    <Cell
+                      text={live && run.memoryBytes !== null ? memorySize(run.memoryBytes) : '–'}
+                      number
+                    />
                     <Cell text={tokens(run.tokens.input)} number />
                     <Cell text={tokens(run.tokens.output)} number />
                   </tr>
@@ -395,7 +407,7 @@ function DiagnosticsView({
         </div>
         <div className={styles.tableRow}>
           <h3 className={styles.tableTitle} data-setting="app.developer.processes">
-            Processes
+            {diagnostics?.partial ? 'Processes · Only Ted app details available' : 'Processes'}
           </h3>
           <SortableTable
             label="Processes"
@@ -409,7 +421,10 @@ function DiagnosticsView({
                 <Cell text={process.command} mono />
                 <Cell text={processName(process)} />
                 <Cell text={`${process.cpuPercent}%`} number />
-                <Cell text={memorySize(process.memoryBytes)} number />
+                <Cell
+                  text={process.memoryUnavailable ? '–' : memorySize(process.memoryBytes)}
+                  number
+                />
               </tr>
             ))}
           </SortableTable>

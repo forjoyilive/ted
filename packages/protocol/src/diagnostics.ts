@@ -12,8 +12,8 @@ export interface RunDiagnostics {
   state: RunState
   taskId?: string
   startedAt: string
-  cpuPercent: number
-  memoryBytes: number
+  cpuPercent: number | null
+  memoryBytes: number | null
   tokens: TokenUse
 }
 
@@ -48,6 +48,7 @@ export interface ProcessInfo {
   ppid: number
   cpuPercent: number
   memoryBytes: number
+  memoryUnavailable?: boolean
   command: string
   owner: 'daemon' | 'app' | { runId: string }
   kind: ProcessKind
@@ -58,7 +59,7 @@ export interface ProcessInfo {
 
 export interface Diagnostics {
   runs: RunDiagnostics[]
-  processes: ProcessInfo[]
+  processes: ProcessInfo[] | null
   memory: { totalBytes: number; availableBytes: number }
 }
 

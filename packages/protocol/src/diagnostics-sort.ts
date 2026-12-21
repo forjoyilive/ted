@@ -100,7 +100,7 @@ function processKey(process: ProcessInfo, column: ProcessSortColumn): Key {
     case 'cpu':
       return process.cpuPercent
     case 'memory':
-      return process.memoryBytes
+      return process.memoryUnavailable ? null : process.memoryBytes
   }
 }
 
