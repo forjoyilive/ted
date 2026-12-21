@@ -7,6 +7,7 @@ import { edition, tedEnv } from '@ted/protocol'
 import { gitEnv } from '../command-env.ts'
 import { nodeEntry, shellScript } from '../node-entry.ts'
 import { demoEnvironment } from './home.ts'
+import { demoSmokeInstruction } from './smoke.ts'
 
 const exec = promisify(execFile)
 export async function demoGit(home: string, cwd: string, ...args: string[]): Promise<string> {
@@ -26,7 +27,7 @@ export async function demoGit(home: string, cwd: string, ...args: string[]): Pro
 export function demoWorkflow(env: NodeJS.ProcessEnv = process.env): string {
   const smoke =
     edition === 'dev' && tedEnv('TED_SANDBOX', env) === '1'
-      ? "instruction: 'Check that the Garden README has a project heading.', agent: claude"
+      ? `instruction: '${demoSmokeInstruction}', agent: claude`
       : "run: 'node check.js'"
   return `version: 1
 lead: { agent: claude }

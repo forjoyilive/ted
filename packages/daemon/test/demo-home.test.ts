@@ -16,7 +16,10 @@ import {
   markDemo,
   withDemoEnvironment,
 } from '../src/dev/home.ts'
+import { demoSmokeInstruction, isDemoSmokeCheck } from '../src/dev/smoke.ts'
 import { lockHolders } from '../src/lock.ts'
+import { instructionCheckPrompt } from '../src/tasks/instruction-checks.ts'
+import { tedSubAgentPrompt } from '../src/workflow/workflow.ts'
 import { sandboxReasons, skipInsideTedSandbox } from './support/ted-sandbox.ts'
 
 let folder: string
@@ -62,9 +65,28 @@ test('the sandboxed sample uses an instruction Check instead of nesting a sandbo
   const env = demoEnvironment(folder, { TED_SANDBOX: '1', TED_ELECTRON_HIDDEN: '1' })
   expect(env.TED_ELECTRON_HIDDEN).toBe('1')
   expect(demoWorkflow(demoEnvironment(folder, env))).toContain(
-    "instruction: 'Check that the Garden README has a project heading.'",
+    `instruction: '${demoSmokeInstruction}'`,
   )
   expect(demoWorkflow(demoEnvironment(folder, {}))).toContain("run: 'node check.js'")
+})
+
+test('the sample agent only checks the README for Ted’s Smoke instruction', async () => {
+  const prompt = (name: string, instruction: string) =>
+    tedSubAgentPrompt(
+      instructionCheckPrompt({
+        name,
+        instruction,
+        displayId: 'GD-9',
+        title: 'Update notes',
+        repos: [],
+        fix: false,
+      }),
+      [],
+    )
+  expect(isDemoSmokeCheck(await prompt('Smoke', demoSmokeInstruction))).toBe(true)
+  expect(isDemoSmokeCheck(`Explain “${demoSmokeInstruction}”`)).toBe(false)
+  expect(isDemoSmokeCheck(await prompt('Other', demoSmokeInstruction))).toBe(false)
+  expect(isDemoSmokeCheck(await prompt('Smoke', `Explain “${demoSmokeInstruction}”`))).toBe(false)
 })
 
 test('a sample Task reaches Merge with its README committed and a clean index', async () => {

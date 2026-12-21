@@ -39,6 +39,7 @@ function launcher(manifest: DemoManifest | undefined, seedExit = 0, launchError?
     appArgs: [],
     seedScript: '/app/seed-sample.js',
     checkHome: async () => manifest,
+    inheritedFdsEnv: () => ({}),
     environment: (home) => ({ TED_HOME: home, PATH: '/usr/bin' }),
     run,
   }
@@ -96,6 +97,14 @@ test('sandboxed Ted Dev checks, seeds and opens a separate sample home inside th
   })
   expect(started.map(({ options }) => demoHome(options.env))).toEqual([home, home])
   for (const child of started) expect(child.options.env?.TED_DEMO).toBe('1')
+})
+
+test('each child gets a fresh descriptor list alongside the isolated sample home', async () => {
+  const { given, started } = launcher(undefined)
+  let fd = 3
+  await openSampleData({ ...given, inheritedFdsEnv: () => ({ TED_INHERITED_FDS: `${fd++}:1:2` }) })
+  expect(started.map(({ options }) => options.env?.TED_INHERITED_FDS)).toEqual(['3:1:2', '4:1:2'])
+  for (const child of started) expect(child.options.env?.TED_HOME).toBe(given.home)
 })
 
 test('only a hidden preview inherits Electron launch switches and gets its own inspection port', () => {

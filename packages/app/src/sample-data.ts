@@ -38,6 +38,7 @@ export interface SampleDataLauncher {
   appArgs: string[]
   seedScript: string
   checkHome: (home: string) => Promise<DemoManifest | undefined>
+  inheritedFdsEnv: () => NodeJS.ProcessEnv
   environment: (home: string) => NodeJS.ProcessEnv
   run?: (command: string, args: string[], options: SpawnOptions) => StartedProcess
 }
@@ -71,7 +72,7 @@ async function prepareAndOpen(launcher: SampleDataLauncher): Promise<void> {
   const known = await launcher.checkHome(launcher.home)
   if (!known?.complete) {
     const seed = run(launcher.executable, [launcher.seedScript, ...(known ? ['--reset'] : [])], {
-      env: { ...environment, ELECTRON_RUN_AS_NODE: '1' },
+      env: { ...environment, ...launcher.inheritedFdsEnv(), ELECTRON_RUN_AS_NODE: '1' },
       stdio: ['ignore', 'ignore', 'inherit'],
     })
     const [code] = await once(seed, 'exit')
@@ -79,7 +80,7 @@ async function prepareAndOpen(launcher: SampleDataLauncher): Promise<void> {
   }
   const preview = edition === 'dev' && tedEnv('TED_ELECTRON_HIDDEN', environment) === '1'
   const opened = run(launcher.executable, launcher.appArgs, {
-    env: environment,
+    env: { ...environment, ...launcher.inheritedFdsEnv() },
     detached: true,
     stdio: preview ? ['ignore', 'ignore', 'inherit', 'ipc'] : 'ignore',
   })

@@ -19,6 +19,7 @@ import type {
   ReportOutcomeRequest,
   SetClarifyDepthRequest,
 } from '@ted/protocol'
+import { isDemoSmokeCheck } from '../../src/dev/smoke.ts'
 import { readStubJson } from './stub-json.ts'
 
 type DemoRequest =
@@ -503,10 +504,7 @@ for (;;) {
     const scenario = path.join(process.env.TED_HOME, 'inputs', `${process.env.TED_TASK}.json`)
     if (existsSync(scenario)) own = stepsIn(readFileSync(scenario, 'utf8'))
   }
-  if (
-    demo &&
-    message.message.content.includes('Check that the Garden README has a project heading.')
-  ) {
+  if (demo && firstDemoMessage && isDemoSmokeCheck(message.message.content)) {
     const readme = ['web/README.md', 'README.md'].find((file) => existsSync(file))
     const heading = readme && readFileSync(readme, 'utf8').startsWith('# Garden\n')
     own = [

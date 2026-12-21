@@ -6,10 +6,12 @@ import { crashReporter, type ReportCrash } from '@ted/daemon/crash-report'
 import { executionHome } from '@ted/daemon/execution'
 import {
   clearQuit,
+  closeInheritedFds,
   crashReport,
   type DaemonConnection,
   type DaemonSupervisor,
   daemonRestartDelaysMs,
+  inheritedFdsEnv,
   markQuit,
   stopTedProcesses,
   superviseDaemon,
@@ -435,6 +437,7 @@ async function choosePicture(): Promise<string | undefined> {
 
 const remoteExecution = remoteExecutionOn()
 const sampleData = tedEnv('TED_DEMO') === '1'
+if (sampleData) closeInheritedFds()
 let opening: Promise<void> | undefined
 
 async function launchSampleData(): Promise<void> {
@@ -449,6 +452,7 @@ async function launchSampleData(): Promise<void> {
     appArgs: app.isPackaged ? [] : sampleAppArgs(app.getAppPath(), app.commandLine),
     seedScript: sampleSeedScript(),
     checkHome: checkDemoHome,
+    inheritedFdsEnv,
     environment: (home) => demoEnvironment(home),
   })
 }
