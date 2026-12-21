@@ -11,8 +11,9 @@ import {
   type TokenUse,
   tedPaths,
 } from '@ted/protocol'
-import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'vitest'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, test, vi } from 'vitest'
 import { createAgents } from '../src/agents/index.ts'
+import * as diagnosticsModule from '../src/diagnostics.ts'
 import { classifyProcesses, countAgentRuns, sharedUsage } from '../src/diagnostics.ts'
 import { type RunningDaemon, startDaemon } from '../src/index.ts'
 import { loadRunTokens } from '../src/run-token.ts'
@@ -55,6 +56,30 @@ async function start() {
   daemon = await startDaemon({ home, version: '9.9.9', claudeBin: stubClaudePath })
   return api(daemon.port, { appKey: daemon.appToken })
 }
+
+test('memory requests log only the first failure until a reading succeeds', async () => {
+  const client = await start()
+  const read = () => client.call('GET', '/diagnostics/memory')
+  const failure = { status: 503, body: { error: 'Ted couldn’t read its memory use here.' } }
+  const memory = vi
+    .spyOn(diagnosticsModule, 'memoryUse')
+    .mockRejectedValue(new Error('spawn EPERM'))
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    expect(await read()).toEqual(failure)
+    expect(await read()).toEqual(failure)
+    expect(log).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenCalledWith(failure.body.error, expect.stringContaining('spawn EPERM'))
+    const reading = { daemon: { bytes: 123 } } as MemoryUse
+    memory.mockResolvedValueOnce(reading)
+    expect(await read()).toEqual({ status: 200, body: reading })
+    expect(await read()).toEqual(failure)
+    expect(log).toHaveBeenCalledTimes(2)
+  } finally {
+    memory.mockRestore()
+    log.mockRestore()
+  }
+})
 
 test('each process is classified by the nearest Run host, Check or App above it', () => {
   const row = (pid: number, ppid: number, command = 'node') => ({

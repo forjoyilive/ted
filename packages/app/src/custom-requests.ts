@@ -77,7 +77,7 @@ export interface CustomRequests {
   openSampleData: () => Promise<void>
   chooseProfilePicture: () => Promise<MachineSettings>
   copyReport: () => Promise<void>
-  memoryUse: () => Promise<MemoryUse>
+  memoryUse: () => Promise<MemoryUse | null>
   resourceUsage: () => Promise<ResourceReading>
   appProcesses: () => Promise<ProcessInfo[]>
   tedFolder: () => Promise<{ path: string; platform: string }>

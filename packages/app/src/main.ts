@@ -94,7 +94,7 @@ import {
 import { createTaskBrowsers } from './browser.ts'
 import { fixedHosts, guestProxyRules, type HeldLookups, heldLookups } from './browser-proxy.ts'
 import type { CustomHandlers, CustomRequests } from './custom-requests.ts'
-import { getAutomation, taskBrief } from './daemon-adapters.ts'
+import { getAutomation, getMemoryUse, taskBrief } from './daemon-adapters.ts'
 import { forwardDaemonRequest, isForwardedRequest } from './daemon-requests.ts'
 import { saveFactoryExport } from './export.ts'
 import { openIntegrationInstructions } from './integration-instructions.ts'
@@ -299,7 +299,8 @@ const requests = {
     clipboard.writeText((await client.getReport()).text)
   },
   memoryUse: async (client) => {
-    const [use, own] = await Promise.all([client.getMemoryUse(), appUsage()])
+    const [use, own] = await Promise.all([getMemoryUse(client), appUsage()])
+    if (use === null) return null
     return { ...use, app: { count: own.count, bytes: own.memoryBytes } }
   },
   resourceUsage: async (client) => {

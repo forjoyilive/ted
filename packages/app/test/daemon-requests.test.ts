@@ -2,7 +2,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { DaemonClient, DaemonRequestError, defaultMachineSettings } from '@ted/protocol'
 import { expect, test, vi } from 'vitest'
-import { getAutomation, taskBrief } from '../src/daemon-adapters.ts'
+import { getAutomation, getMemoryUse, taskBrief } from '../src/daemon-adapters.ts'
 import {
   daemonRequests,
   forwardDaemonRequest,
@@ -177,3 +177,12 @@ function typeAssertions(api: ReturnType<typeof daemonRequests>) {
   return wrong
 }
 void typeAssertions
+
+test('only an unavailable memory reading becomes null before reaching Electron', async () => {
+  const instance = client()
+  const read = vi.spyOn(instance, 'getMemoryUse')
+  read.mockRejectedValueOnce(new DaemonRequestError(503, 'unavailable'))
+  expect(await getMemoryUse(instance)).toBeNull()
+  read.mockRejectedValueOnce(new DaemonRequestError(403, 'forbidden'))
+  await expect(getMemoryUse(instance)).rejects.toMatchObject({ status: 403 })
+})

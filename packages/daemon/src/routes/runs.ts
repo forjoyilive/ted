@@ -5,6 +5,7 @@ import {
   parseStartDevRunRequest,
   parseStartSubAgentRequest,
 } from '@ted/protocol'
+import { memoryUnavailable } from '@ted/protocol/memory'
 import { matchReference } from '@ted/protocol/reference'
 import {
   collectDiagnostics,
@@ -15,12 +16,16 @@ import {
   report,
 } from '../diagnostics.ts'
 import { RequestError as HttpError } from '../errors.ts'
+import { redactSecrets } from '../redact.ts'
 import { resolveReference } from '../references.ts'
 import { messageWithFiles } from '../runs/message-files.ts'
+import type { TedStore } from '../store/index.ts'
 import { jsonRoute, type Route, routePattern } from './route.ts'
 
 const maxWaitMs = 60_000
 const defaultWaitMs = 25_000
+
+const failedMemoryReads = new WeakSet<TedStore>()
 
 const routes: Route[] = [
   {
@@ -102,7 +107,22 @@ const routes: Route[] = [
   {
     method: 'GET',
     path: /^\/diagnostics\/memory$/,
-    handle: async (_, options) => [200, await memoryUse(options)],
+    async handle(_, options) {
+      try {
+        const memory = await memoryUse(options)
+        failedMemoryReads.delete(options.store)
+        return [200, memory]
+      } catch (error) {
+        if (!failedMemoryReads.has(options.store)) {
+          failedMemoryReads.add(options.store)
+          console.error(
+            memoryUnavailable,
+            redactSecrets(error instanceof Error ? (error.stack ?? error.message) : String(error)),
+          )
+        }
+        throw new HttpError(503, memoryUnavailable)
+      }
+    },
   },
   {
     method: 'GET',

@@ -649,6 +649,24 @@ test('Record a CPU profile asks for one profile at a time and shows where it was
   expect(api.request.mock.calls.filter(([name]) => name === 'recordProfile')).toHaveLength(2)
 })
 
+test('Developer replaces stale memory figures until the next successful reading', async () => {
+  const { DeveloperPage } = await import('../src/renderer/settings/DeveloperPage.tsx')
+  const app = bridge({ tedFolder: () => ({ path: '/test/', platform: 'darwin' }) })
+  const reading = await app.request('memoryUse')
+  const refresh = () => document.dispatchEvent(new Event('visibilitychange'))
+  render(<DeveloperPage settings={defaultMachineSettings} dispatch={vi.fn()} />)
+  await screen.findByText(/Daemon and Run hosts/)
+  app.handle('memoryUse', () => null)
+  refresh()
+  const message = 'Ted couldn’t read its memory use here.'
+  await screen.findByText(message)
+  expect(screen.queryByText(/Daemon and Run hosts/)).toBeNull()
+  app.handle('memoryUse', () => reading)
+  refresh()
+  await screen.findByText(/Daemon and Run hosts/)
+  expect(screen.queryByText(message)).toBeNull()
+})
+
 test('resource readings refresh while Developer mode is visible and stop when hidden', async () => {
   const { DeveloperPage } = await import('../src/renderer/settings/DeveloperPage.tsx')
   let cpuPercent = 12.5
