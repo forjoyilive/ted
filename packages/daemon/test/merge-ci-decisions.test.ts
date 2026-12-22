@@ -12,6 +12,7 @@ import {
   type GhMerge,
   getTask,
   ghCalls,
+  heldLeadSteps,
   merges,
   readGh,
   setGh,
@@ -37,15 +38,24 @@ const failing = (over: Partial<Check> = {}): Check => ({
   ...over,
 })
 
-async function atMerge(merge: GhMerge, checks: Check[]) {
+async function beforeAdvance(merge: GhMerge) {
   const client = await start({
     files: { '.github/workflows/ci.yml': 'on: pull_request\n' },
     merge: { ...merge, checks: [running] },
   })
-  const { task, signoff } = await toSignoff(client)
+  const { task, signoff } = await toSignoff(client, { title: heldLeadSteps(client) })
   await approve(client, signoff)
   await waitForStage(client, task, 'merge')
   await waitForPullRequest(client, task.id)
+  const agent = await lead(client, task)
+  const advance = () => agent.call('POST', `/tasks/${task.id}/outcome`, { outcome: 'advance' })
+  return { client, task, advance }
+}
+
+async function atMerge(merge: GhMerge, checks: Check[]) {
+  const { client, task, advance } = await beforeAdvance(merge)
+  const result = await advance()
+  expect(result.status, JSON.stringify(result.body)).toBe(200)
   const state = await readGh()
   await writeFile(
     ctx.ghState,
@@ -270,6 +280,29 @@ test(
       'left Merge',
     )
     expect(await merges()).toEqual([])
+  },
+  long,
+)
+
+test(
+  'a passing rerun releases a merge blocked before the Task Lead advanced',
+  async () => {
+    const { client, task, advance } = await beforeAdvance({})
+    await setGh({ checks: [failing()] })
+    const [failure] = await recorded(client, task)
+    if (!failure) throw new Error('no failure')
+    const refused = await advance()
+    expect(refused.status).toBe(409)
+    expect(JSON.stringify(refused.body)).toContain('Ted saved your Merge report')
+    await polls()
+    expect(await merges()).toEqual([])
+    const request = await ask(client, task, failure)
+    await setGh({ checks: [failing({ id: 'build-2', conclusion: 'SUCCESS' })] })
+    await waitForStage(client, task, 'done')
+    expect((await comments(client, task)).find((c) => c.id === request)?.answer?.kind).toBe(
+      'withdrawn',
+    )
+    expect(await merges()).toHaveLength(1)
   },
   long,
 )

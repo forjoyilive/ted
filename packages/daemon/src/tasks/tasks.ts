@@ -3767,14 +3767,14 @@ export function createTasks(options: {
           : `Ted merges ${task.displayId}’s pull requests and moves it to Done when they’ve merged; there’s no outcome to report at Merge`,
       )
     }
+    if (!store.mergeHistory(task.id).leadAdvanced) store.mergeLeadAdvanced(task.id, 'lead')
     const open = openMergeFailures(store, task.id)
     if (open.length > 0) {
       throw new RequestError(
         409,
-        `${task.displayId} has ${open.length === 1 ? 'an open failure' : `${open.length} open failures`} at Merge; assess ${open.length === 1 ? 'it' : 'them'} with \`ted failure\` first. Ted goes on with the merge once ${open.length === 1 ? 'it is' : 'they are'} resolved.`,
+        `${task.displayId} has ${open.length === 1 ? 'an open failure' : `${open.length} open failures`} at Merge. Ted saved your Merge report. Assess ${open.length === 1 ? 'it' : 'them'} with \`ted failure\`. Ted resumes automatically once all failures are resolved.`,
       )
     }
-    store.mergeLeadAdvanced(task.id, 'lead')
     const advanced = find(task.id)
     const mode = mergeMode(advanced, workflow)
     if (mode === 'merge') startMerging(advanced, workflow)
