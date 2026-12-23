@@ -47,7 +47,7 @@ export function startGuard(what: string): StartGuard {
   }
 }
 
-type OwnKind = 'planning' | 'automation' | 'automation-draft'
+type OwnKind = 'side-chat' | 'coordinator' | 'planning' | 'automation' | 'automation-draft'
 type Slot<K extends OwnKind> = Omit<Extract<SlotHolder, { kind: K }>, 'kind' | 'runs'>
 
 export interface QueuedRunsSpec<K extends OwnKind> {
@@ -63,7 +63,10 @@ export interface QueuedRunsSpec<K extends OwnKind> {
   holds(id: string): boolean
   slot(id: string): Slot<K> | undefined
   isClosed?(): boolean
-  done?(id: string): void
+  startKey?(id: string): string | undefined
+  startingRunId?(key: string): string | undefined
+  failed?(id: string, cause: unknown): void
+  done?(id: string, key: string): void
   starting?: StartGuard
 }
 
@@ -77,23 +80,33 @@ export function queuedRuns<K extends OwnKind>(
   spec: QueuedRunsSpec<K>,
 ): QueuedRuns {
   const starting = spec.starting ?? startGuard(spec.what)
+  const startKey = spec.startKey ?? ((id: string) => id)
+  const { startingRunId, failed } = spec
   const source: QueueSource = {
-    starting: () => starting.keys(),
+    starting: () =>
+      startingRunId ? starting.keys().flatMap((key) => startingRunId(key) ?? []) : starting.keys(),
     queued: () =>
       spec
         .waiting()
-        .filter((item) => !starting.has(item.id))
+        .filter((item) => {
+          const key = startKey(item.id)
+          return key !== undefined && !starting.has(key)
+        })
         .map((item): QueueEntry => ({ ...item, kind: spec.kind })),
     runnable: (id) => spec.runnable(id),
     begin(id) {
       if (spec.isClosed?.()) return
-      starting.begin(id, () => spec.launch(id), {
-        done: () => (spec.done ? spec.done(id) : pump()),
+      const key = startKey(id)
+      if (key === undefined) return
+      starting.begin(key, () => spec.launch(id), {
+        ...(failed && { failed: (cause) => failed(id, cause) }),
+        done: () => (spec.done ? spec.done(id, key) : pump()),
       })
     },
     holders: () =>
       spec.candidates().flatMap((id): SlotHolder[] => {
-        if (!starting.has(id) && !spec.holds(id)) return []
+        const key = startKey(id)
+        if (key === undefined || (!starting.has(key) && !spec.holds(id))) return []
         const slot = spec.slot(id)
         // SAFETY: Slot<K> is the K member of SlotHolder without kind and runs, so adding both back gives that member.
         return slot ? [{ kind: spec.kind, ...slot, runs: 1 } as SlotHolder] : []

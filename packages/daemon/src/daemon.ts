@@ -974,7 +974,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         runs,
         agents,
         health,
-        tasks,
+        queue: tasks,
         ...(idle && { idle }),
       })
       const commands = createExecutionCommands({ store })

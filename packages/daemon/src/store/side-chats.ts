@@ -18,11 +18,14 @@ export function createSideChatStore(options: {
   commit: Store<typeof schema>['commit']
   changed: (sourceRunId: string) => void
 }) {
-  const list = () =>
-    options.store.query(queryDb(sideChats)).map((row) => JSON.parse(row.data) as StoredSideChat)
+  const all = (where?: { sourceRunId: string }) =>
+    options.store
+      .query(queryDb(where ? sideChats.where(where) : sideChats))
+      .map((row) => JSON.parse(row.data) as StoredSideChat)
+  const list = () => all()
   return {
     list,
-    get: (id: string) => list().find((c) => c.sourceRunId === id),
+    get: (sourceRunId: string) => all({ sourceRunId })[0],
     forRun: (id: string) => list().find((c) => c.id === id),
     save(value: StoredSideChat) {
       options.commit(

@@ -122,8 +122,7 @@ import type { PromptPart, StoredCoordinator } from '../store/coordinators.ts'
 import type { StoredFactory, TedStore } from '../store/index.ts'
 import type { PhoneChatRetry } from '../store/phones.ts'
 import { approvedShape, createProposalTasks, highestPriority } from '../tasks/proposal-tasks.ts'
-import type { QueueSource } from '../tasks/queue.ts'
-import { automaticResumes, startGuard } from '../tasks/queued-runs.ts'
+import { automaticResumes, queuedRuns, startGuard } from '../tasks/queued-runs.ts'
 import { factoryRepos } from '../tasks/repos.ts'
 import { roundAnswers } from '../tasks/rounds.ts'
 import type { Caller, Tasks } from '../tasks/tasks.ts'
@@ -659,77 +658,59 @@ export function createCoordinators(options: {
     }
     return messages.length
   }
-  const source: QueueSource = {
-    starting: () => launching.keys().flatMap((id) => saved.get(id)?.runId ?? []),
-    queued: () =>
+  const { pump } = queuedRuns(tasks, {
+    kind: 'coordinator',
+    what: 'Coordinator',
+    starting: launching,
+    startingRunId: (id) => saved.get(id)?.runId,
+    isClosed: () => closed,
+    waiting: () =>
       saved
         .list()
-        .filter(
-          (c) => c.phase === 'queued' && !launching.has(c.id) && !held(c.id) && !changing.has(c.id),
-        )
-        .map((c) => ({ id: c.id, factoryId: c.factoryId, kind: 'coordinator', rank: 0 })),
-    runnable: (id) => {
+        .filter((c) => c.phase === 'queued' && !held(c.id) && !changing.has(c.id))
+        .map((c) => ({ id: c.id, factoryId: c.factoryId, rank: 0 })),
+    runnable(id) {
       const c = saved.get(id)
       return c !== undefined && !chatWait(c) && !stopping.has(id)
     },
-    begin(id) {
-      if (closed) return
-      launching.begin(id, () => launch(id), {
-        failed(error) {
-          if (error instanceof AgentDisabledError) {
-            const current = saved.get(id)
-            if (current?.phase === 'working' && !store.getRun(current.runId))
-              save({ ...current, phase: 'queued' })
-          } else {
-            const current = saved.get(id)
-            if (
-              !(error instanceof RunEndedBeforeInput) ||
-              !current ||
-              !(resumedAfterEnd(current) || resumeAfterEnd(current))
-            )
-              fail(id, error)
-          }
-        },
-        done() {
-          if (!closed) {
-            const current = saved.get(id)
-            if (current && store.getRun(current.runId)) steering.syncQueuedFlag(current.runId)
-            pump()
-          }
-        },
-      })
-    },
-    holders: () =>
-      saved
-        .list()
-        .filter(
-          (c) =>
-            c.phase === 'working' ||
-            launching.has(c.id) ||
-            stopping.has(c.id) ||
-            ['working', 'waiting'].includes(store.getRun(c.runId)?.state ?? ''),
+    launch,
+    failed(id, error) {
+      if (error instanceof AgentDisabledError) {
+        const current = saved.get(id)
+        if (current?.phase === 'working' && !store.getRun(current.runId))
+          save({ ...current, phase: 'queued' })
+      } else {
+        const current = saved.get(id)
+        if (
+          !(error instanceof RunEndedBeforeInput) ||
+          !current ||
+          !(resumedAfterEnd(current) || resumeAfterEnd(current))
         )
-        .map((c) => ({
-          kind: 'coordinator',
-          runId: c.runId,
-          factoryId: c.factoryId,
-          name: agentOf(c).name,
-          runs: 1,
-        })),
-    describe: (id, place) => {
+          fail(id, error)
+      }
+    },
+    done(id) {
+      if (!closed) {
+        const current = saved.get(id)
+        if (current && store.getRun(current.runId)) steering.syncQueuedFlag(current.runId)
+        pump()
+      }
+    },
+    candidates: () => saved.list().map((c) => c.id),
+    holds(id) {
       const c = saved.get(id)
       return (
-        c && {
-          kind: 'coordinator',
-          place,
-          runId: c.runId,
-          factoryId: c.factoryId,
-          name: agentOf(c).name,
-        }
+        !!c &&
+        (c.phase === 'working' ||
+          stopping.has(id) ||
+          ['working', 'waiting'].includes(store.getRun(c.runId)?.state ?? ''))
       )
     },
-  }
-  const pump = tasks.addQueueSource(source)
+    slot(id) {
+      const c = saved.get(id)
+      return c && { runId: c.runId, factoryId: c.factoryId, name: agentOf(c).name }
+    },
+  })
 
   async function folder(id: string, under = 'coordinators'): Promise<string> {
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new RequestError(400, 'invalid Coordinator Run ID')
