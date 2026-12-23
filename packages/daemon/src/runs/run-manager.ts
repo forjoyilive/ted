@@ -109,6 +109,8 @@ export interface RunManagerOptions {
   env?: () => NodeJS.ProcessEnv
   oldestHost?: number
   stopGraceMs?: number
+  wakeTimeoutMs?: number
+  sleepHostHoldsLock?: typeof holdsLock
   inputAckMs?: number
   inputRetries?: number
   inputRetryMs?: number
@@ -401,20 +403,20 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     following.set(runId, done)
   }
 
-  function rest(runId: string, inputFrom: number, hostGone = false): void {
-    const gone = Promise.withResolvers<void>()
-    if (hostGone) gone.resolve()
+  function rest(runId: string, inputFrom: number, hostGone = false): AbortSignal {
+    const gone = new AbortController()
+    if (hostGone) gone.abort()
     asleep.set(runId, {
       inputFrom,
       wake: false,
       failures: 0,
       retryAt: 0,
       waiters: new Set(),
-      hostGone: gone.promise,
-      markHostGone: gone.resolve,
+      hostGone: gone,
     })
     replacing.add(runId)
     store.setRunAsleep(runId, true)
+    return gone.signal
   }
 
   function restFromMarker(runId: string, inputFrom: number): void {
@@ -436,7 +438,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     const resting = asleep.get(runId)
     if (!resting) return
     asleep.delete(runId)
-    resting.markHostGone()
+    resting.hostGone.abort()
     tellObservers(runId, (observer, ended) => observer.woke?.(ended))
     const stopped = new RequestError(409, 'The Run stopped before its agent started again')
     for (const waiter of resting.waiters) waiter.reject(stopped)
@@ -549,7 +551,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
           let spawned: ReturnType<typeof spawnHost> | undefined
           const resting = asleep.get(runId)
           if (resting && run.state !== 'idle') resting.wake = true
-          resting?.markHostGone()
+          resting?.hostGone.abort()
           try {
             for (;;) {
               if (resting) await wakeAsked(resting, signal)
@@ -1305,12 +1307,65 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     return true
   }
 
+  async function finishSleep(
+    runId: string,
+    lock: string,
+    pid: number,
+    agent: number | undefined,
+    gone: AbortSignal,
+  ): Promise<void> {
+    const started = Date.now()
+    const pending = () => !shuttingDown && !gone.aborted && isLockHeld(lock)
+    while (Date.now() - started < stopGraceMs && pending()) await sleep(pollMs)
+    if (!pending()) return
+    const host = `Run ${runId}’s host (PID ${pid})`
+    console.warn(oneLine(`${host} still holds its lock after ${Date.now() - started} ms`))
+    const confirm = options.sleepHostHoldsLock ?? holdsLock
+    let delay = pollMs
+    let warned = false
+    while (pending()) {
+      const owned = await confirm(lock, pid)
+      if (!pending()) return
+      if (owned) {
+        const child = agent !== undefined && (await parentOf(agent)) === pid
+        if (!pending()) return
+        if (child) signal(agent, 'SIGKILL')
+        signal(pid, 'SIGKILL')
+      } else if (!warned) {
+        console.warn(
+          oneLine(`Couldn’t confirm ${host} owns the lock. Retrying without signaling it.`),
+        )
+        warned = true
+      }
+      await sleep(delay)
+      delay = Math.min(delay * 2, 2_000)
+    }
+  }
+
   async function wakeForInput(runId: string): Promise<void> {
     stirred.add(runId)
     const resting = asleep.get(runId)
     if (!resting) return
+    const gone = resting.hostGone.signal
+    if (!gone.aborted) {
+      await new Promise<void>((resolve, reject) => {
+        const ready = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          gone.removeEventListener('abort', ready)
+          reject(
+            new RequestError(
+              409,
+              'The previous agent is still stopping. Your message wasn’t sent. Try again shortly.',
+            ),
+          )
+        }, options.wakeTimeoutMs ?? 20_000)
+        gone.addEventListener('abort', ready, { once: true })
+      })
+    }
     resting.wake = true
-    await resting.hostGone
   }
 
   function inputQuiet(runId: string, since: number): boolean {
@@ -1605,15 +1660,11 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       rmSync(temporary, { force: true })
       writeFileSync(temporary, JSON.stringify({ inputFrom }), { mode: 0o600, flag: 'wx' })
       renameSync(temporary, files.asleep)
-      rest(runId, inputFrom)
+      const gone = rest(runId, inputFrom)
       signal(pid, 'SIGTERM')
-      void (async () => {
-        const deadline = Date.now() + stopGraceMs
-        while (Date.now() < deadline && isLockHeld(files.lock)) await sleep(pollMs)
-        if (!(await holdsLock(files.lock, pid))) return
-        if (agent !== undefined && (await parentOf(agent)) === pid) signal(agent, 'SIGKILL')
-        signal(pid, 'SIGKILL')
-      })().catch((error: Error) => console.error(`couldn’t end Run ${runId}’s host:`, error))
+      void finishSleep(runId, files.lock, pid, agent, gone).catch((error: Error) =>
+        console.error(`couldn’t end Run ${runId}’s host:`, oneLine(error.message)),
+      )
       return true
     },
     asleep: (runId) => asleep.has(runId),
@@ -1869,8 +1920,7 @@ interface Resting {
   failures: number
   retryAt: number
   waiters: Set<{ resolve: () => void; reject: (error: Error) => void }>
-  hostGone: Promise<void>
-  markHostGone: () => void
+  hostGone: AbortController
 }
 
 function restingFrom(files: ReturnType<typeof runFiles>): { inputFrom: number } | undefined {

@@ -4,8 +4,8 @@ import path from 'node:path'
 import type { Coordinator, Factory, Run, RunSummary, Task } from '@ted/protocol'
 import type { JsonObject } from '@ted/protocol/parse'
 import { afterEach, beforeEach, expect, test } from 'vitest'
-import { type RunningDaemon, startDaemon } from '../src/index.ts'
-import { tryLock } from '../src/lock.ts'
+import { type DaemonOptions, type RunningDaemon, startDaemon } from '../src/index.ts'
+import { holdsLock, tryLock } from '../src/lock.ts'
 import {
   maySleep,
   type Sleeper,
@@ -51,7 +51,7 @@ afterEach(async () => {
   await rm(scratch, { recursive: true, force: true })
 })
 
-async function start(runs?: { stopGraceMs: number }) {
+async function start(runs?: DaemonOptions['runs']) {
   daemon = await startDaemon({
     ...(runs && { runs }),
     home,
@@ -378,9 +378,7 @@ test('an idle Coordinator chat sleeps, stays asleep across a daemon restart and 
   expect(record.argv[record.argv.indexOf('--resume') + 1]).toBe(run.sessionId)
 }, 120_000)
 
-// Its own daemon: a wake fails only after the stop grace, so this one needs a short grace.
-test('a wake that keeps failing shows a banner until the agent starts', async () => {
-  const client = await start({ stopGraceMs: 3_000 })
+async function sleepingLead(client: Awaited<ReturnType<typeof start>>, stopWaitsFor?: string) {
   await client.ok<Factory>('POST', '/dev/factories', { repo: origin, key: 'NB' })
   const task = await client.ok<Task>('POST', '/tasks', {
     title: JSON.stringify({ steps: [{ say: 'ready' }, { endTurn: true }] }),
@@ -397,7 +395,7 @@ test('a wake that keeps failing shows a banner until the agent starts', async ()
   }, 'an idle Task Lead Run')
   await writeFile(
     path.join(home, 'stub-claude.json'),
-    JSON.stringify({ resumeSteps: [{ say: 'awake' }, { endTurn: true }] }),
+    JSON.stringify({ stopWaitsFor, resumeSteps: [{ say: 'awake' }, { endTurn: true }] }),
   )
   await withClockAhead(() =>
     waitUntil(
@@ -405,6 +403,74 @@ test('a wake that keeps failing shows a banner until the agent starts', async ()
       'the idle Run to be put to sleep',
     ),
   )
+  return run
+}
+
+test('chat resumes after a sleeping host ignores SIGTERM and the first ownership check fails', async () => {
+  let checks = 0
+  const client = await start({
+    stopGraceMs: 3_000,
+    sleepHostHoldsLock: async (lock, pid) => {
+      checks += 1
+      return checks > 1 && holdsLock(lock, pid)
+    },
+  })
+  const run = await sleepingLead(client, path.join(home, 'hold-stop'))
+  const [first] = await hostStarts(run.id)
+  await client.ok('POST', `/runs/${run.id}/messages`, { text: 'Are you there?' })
+  const resumed = await waitUntil(
+    async () => {
+      const found = await client.getRun(run.id)
+      return assistantTexts(found.conversation).includes('awake') ? found : undefined
+    },
+    'the resumed agent to answer',
+    60_000,
+  )
+  expect(checks).toBeGreaterThanOrEqual(2)
+  expect(resumed.run.sessionId).toBe(run.sessionId)
+  expect(assistantTexts(resumed.conversation).filter((text) => text === 'awake')).toHaveLength(1)
+  expect(isAlive(Number(first?.hostPid))).toBe(false)
+}, 120_000)
+
+test('chat times out without sending while ownership is uncertain and cleanup keeps trying', async () => {
+  let allow = false
+  let checked = false
+  const client = await start({
+    stopGraceMs: 3_000,
+    wakeTimeoutMs: 3_000,
+    sleepHostHoldsLock: async (lock, pid) => {
+      checked = true
+      return allow && holdsLock(lock, pid)
+    },
+  })
+  const run = await sleepingLead(client, path.join(home, 'hold-stop'))
+  const [first] = await hostStarts(run.id)
+  await waitUntil(() => checked || undefined, 'an inconclusive ownership check')
+  const route = `/runs/${run.id}/messages`
+  const failed = await client.call('POST', route, { text: 'Do not deliver' })
+  expect(failed).toMatchObject({
+    status: 409,
+    body: { error: expect.stringContaining('wasn’t sent') },
+  })
+  expect(isAlive(Number(first?.hostPid))).toBe(true)
+  expect(isAlive(Number(first?.agentPid))).toBe(true)
+  allow = true
+  await waitUntil(() => !isAlive(Number(first?.hostPid)) || undefined, 'cleanup after the timeout')
+  await client.ok('POST', route, { text: 'Retry after cleanup' })
+  await waitUntil(
+    async () =>
+      assistantTexts((await client.getRun(run.id)).conversation).includes('awake') || undefined,
+    'the retry to reach the resumed agent',
+    60_000,
+  )
+  const input = path.join(home, 'runs', run.id, 'input.jsonl')
+  expect(await readFile(input, 'utf8')).not.toContain('Do not deliver')
+}, 90_000)
+
+// Its own daemon: a wake fails only after the stop grace, so this one needs a short grace.
+test('a wake that keeps failing shows a banner until the agent starts', async () => {
+  const client = await start({ stopGraceMs: 3_000 })
+  const run = await sleepingLead(client)
   const lockPath = path.join(home, 'runs', run.id, 'host.lock')
   const lock = await waitUntil(() => tryLock(lockPath), 'the old host to let go of its lock')
   const wakeBanners = async () =>
