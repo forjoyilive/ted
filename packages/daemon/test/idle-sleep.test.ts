@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { Coordinator, Factory, Run, RunSummary, Task } from '@ted/protocol'
@@ -432,7 +432,7 @@ test('chat resumes after a sleeping host ignores SIGTERM and the first ownership
   expect(isAlive(Number(first?.hostPid))).toBe(false)
 }, 120_000)
 
-test('chat times out without sending while ownership is uncertain and cleanup keeps trying', async () => {
+test('an exit record before lock release still allows chat to time out and cleanup to retry', async () => {
   let allow = false
   let checked = false
   const client = await start({
@@ -445,6 +445,10 @@ test('chat times out without sending while ownership is uncertain and cleanup ke
   })
   const run = await sleepingLead(client, path.join(home, 'hold-stop'))
   const [first] = await hostStarts(run.id)
+  await appendFile(
+    path.join(home, 'runs', run.id, 'host.log'),
+    `${JSON.stringify({ t: 'exit', code: 0, signal: null, stopped: true })}\n`,
+  )
   await waitUntil(() => checked || undefined, 'an inconclusive ownership check')
   const route = `/runs/${run.id}/messages`
   const failed = await client.call('POST', route, { text: 'Do not deliver' })

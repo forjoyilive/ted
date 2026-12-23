@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   type Factory,
@@ -10,11 +10,13 @@ import {
 } from '@ted/protocol'
 import { expect, test } from 'vitest'
 import { type RunningDaemon, startDaemon } from '../src/daemon.ts'
+import { holdsLock } from '../src/lock.ts'
 import { runFiles } from '../src/runs/host-files.ts'
 import type { TedStore } from '../src/store/index.ts'
 import {
   api,
   appClient,
+  assistantTexts,
   commitToOrigin,
   killRunHosts,
   makeOriginRepo,
@@ -257,3 +259,103 @@ test('phone chat actions survive a daemon restart before the action returns to t
     await cleanup()
   }
 }, 90_000)
+
+test('a sleeping planner queues a phone message once while its old host cannot be confirmed', async () => {
+  const { home, cleanup } = await makeTempHome()
+  const relay = await startRelayStub()
+  let daemon: RunningDaemon | undefined
+  let phone: TestPhone | undefined
+  let ahead = 0
+  let allow = false
+  let checked = false
+  const text = 'Deliver after the old host exits'
+  try {
+    const scratch = path.join(home, 'fixture')
+    const repo = await makeOriginRepo(scratch)
+    await commitToOrigin(scratch, {
+      '.ted/workflow.yaml': 'version: 1\nlead: { agent: claude }\nplanner: { agent: claude }\n',
+    })
+    daemon = await startDaemon({
+      home,
+      version: '9.9.9',
+      claudeBin: stubClaudePath,
+      idleSleep: { now: () => Date.now() + ahead, checkEveryMs: 50 },
+      runs: {
+        stopGraceMs: 3_000,
+        sleepHostHoldsLock: async (lock, pid) => {
+          checked = true
+          return allow && holdsLock(lock, pid)
+        },
+      },
+      phones: {
+        keyrings: memoryKeyrings().keyrings,
+        relayUrl: relay.url,
+        macName: async () => 'Sleeping planner Mac',
+        relayDelaysMs: [50],
+      },
+    })
+    const info = await readDaemonInfo(home)
+    if (!info) throw new Error('No daemon.json')
+    const client = appClient(info, daemon.appToken)
+    const http = api(daemon.port, { appKey: daemon.appToken })
+    const response = await http.call('POST', '/dev/factories', { repo, key: 'NB' })
+    expect(response.status).toBeLessThan(300)
+    const offer = await client.createPhonePairing()
+    phone = new TestPhone(offer.link)
+    await phone.pair('Sleeping planner trial')
+    await client.approvePhonePairing({ pairing: phone.link.pairing })
+    await phone.approved()
+    const chat = parsePhoneChatCreatedBody(
+      body(
+        await phone.send({
+          type: 'request',
+          route: 'chat-create',
+          factory: 'NB',
+          agentId: 'planner',
+          text: JSON.stringify({ steps: [{ say: 'ready' }, { endTurn: true }] }),
+          createId: createId(),
+        }),
+      ),
+    ).chat
+    await waitUntil(async () => {
+      const found = await http.call('GET', `/runs/${chat.id}`)
+      return found.status === 200 && (await client.getRun(chat.id)).run.state === 'idle'
+    }, 'the planner to become idle')
+    await writeFile(
+      path.join(home, 'stub-claude.json'),
+      JSON.stringify({
+        stopWaitsFor: path.join(home, 'hold-stop'),
+        resumeSteps: [{ say: 'awake' }, { endTurn: true }],
+      }),
+    )
+    ahead = 31 * 60_000
+    await waitUntil(async () => (await client.getRun(chat.id)).run.asleep, 'the planner to sleep')
+    ahead = 0
+    const request = {
+      type: 'request',
+      route: 'chat-message',
+      chatKind: 'plan',
+      chatId: chat.id,
+      text,
+      createId: createId(),
+    } as const
+    expect(body(await phone.send(request))).toEqual({ queued: true })
+    await waitUntil(() => checked, 'the old host to outlive its grace period')
+    expect(body(await phone.send(request))).toEqual({ queued: true })
+    allow = true
+    await waitUntil(
+      async () => assistantTexts((await client.getRun(chat.id)).conversation).includes('awake'),
+      'the saved message to reach the resumed planner',
+      60_000,
+    )
+    const input = await readFile(runFiles(path.join(home, 'runs', chat.id)).input, 'utf8')
+    expect(input.split('\n').filter((line) => line.includes(text))).toHaveLength(1)
+    expect(body(await phone.send(request))).toEqual({ queued: true })
+  } finally {
+    phone?.close()
+    await daemon?.stop()
+    await relay.close()
+    await killRunHosts(home)
+    await cleanup()
+  }
+}, 120_000)

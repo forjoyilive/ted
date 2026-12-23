@@ -403,9 +403,9 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     following.set(runId, done)
   }
 
-  function rest(runId: string, inputFrom: number, hostGone = false): AbortSignal {
+  function rest(runId: string, inputFrom: number, pid?: number): AbortSignal {
     const gone = new AbortController()
-    if (hostGone) gone.abort()
+    if (pid === undefined) gone.abort()
     asleep.set(runId, {
       inputFrom,
       wake: false,
@@ -413,6 +413,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       retryAt: 0,
       waiters: new Set(),
       hostGone: gone,
+      pid,
     })
     replacing.add(runId)
     store.setRunAsleep(runId, true)
@@ -425,7 +426,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       rmSync(runFiles(path.join(runsDir, runId)).asleep, { force: true })
       return
     }
-    rest(runId, inputFrom, true)
+    rest(runId, inputFrom)
     let size = 0
     try {
       size = statSync(runFiles(path.join(runsDir, runId)).input).size
@@ -543,8 +544,18 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
         commitBatch(runId, { ...batch, records: kept }, false, generation)
         offset = batch.toOffset
         if (exited || hostGone) {
-          for (let waited = 0; isLockHeld(files.lock) && waited < stopGraceMs; waited += pollMs) {
-            await sleep(pollMs)
+          const sleepingPid = asleep.get(runId)?.pid
+          if (sleepingPid !== undefined) {
+            // The exit record precedes lock release. Another process can acquire it before we poll.
+            while (!hostGone && isLockHeld(files.lock) && !hostExited(sleepingPid)) {
+              if (signal.aborted || closed) break
+              await sleep(pollMs)
+            }
+            if (signal.aborted && !stopRequested.has(runId)) return
+          } else {
+            for (let waited = 0; isLockHeld(files.lock) && waited < stopGraceMs; waited += pollMs) {
+              await sleep(pollMs)
+            }
           }
           const run = store.getRun(runId)
           if (!run) return
@@ -1179,8 +1190,14 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     const runDir = path.join(runsDir, runId)
     const run = store.getRun(runId)
     if (!run || run.state === 'finished') throw new Error(`no live Run ${runId}`)
-    if (asleep.has(runId)) {
+    const resting = asleep.get(runId)
+    if (resting) {
       if (!canDispatch()) return false
+      if (messages.some(({ id }) => store.isImmediatePhoneMessage(id))) {
+        refuseWake()
+        resting.wake = true
+        return false
+      }
       await wake(runId)
     }
     stirred.add(runId)
@@ -1660,7 +1677,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       rmSync(temporary, { force: true })
       writeFileSync(temporary, JSON.stringify({ inputFrom }), { mode: 0o600, flag: 'wx' })
       renameSync(temporary, files.asleep)
-      const gone = rest(runId, inputFrom)
+      const gone = rest(runId, inputFrom, pid)
       signal(pid, 'SIGTERM')
       void finishSleep(runId, files.lock, pid, agent, gone).catch((error: Error) =>
         console.error(`couldn’t end Run ${runId}’s host:`, oneLine(error.message)),
@@ -1906,6 +1923,15 @@ async function generationBefore(
   return generation
 }
 
+function hostExited(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error instanceof Error && 'code' in error && error.code === 'ESRCH'
+  }
+}
+
 async function hostPid(
   runDir: string,
   first: Extract<HostRecord, { t: 'start' }>,
@@ -1920,6 +1946,7 @@ interface Resting {
   failures: number
   retryAt: number
   waiters: Set<{ resolve: () => void; reject: (error: Error) => void }>
+  pid: number | undefined
   hostGone: AbortController
 }
 
