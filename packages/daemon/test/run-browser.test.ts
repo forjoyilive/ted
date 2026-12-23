@@ -38,7 +38,7 @@ const pngSize = (data: Buffer) => ({ width: data.readUInt32BE(16), height: data.
 
 const browser = (...args: string[]) => ({ run: ['ted', 'browser', ...args] })
 
-async function setUp(apps?: string[]) {
+async function setUp(desk?: { apps: string[]; reads: string[] }) {
   const { home, cleanup } = await makeTempHome()
   const scratch = await mkdtemp(path.join(tmpdir(), 'ted-run-browser-'))
   process.env.TED_ELECTRON_BIN = resolveElectron()
@@ -55,11 +55,12 @@ async function setUp(apps?: string[]) {
   await commitToOrigin(scratch, {
     '.ted/workflow.yaml': [
       'version: 1',
+      `sandbox_reads: ${JSON.stringify(desk?.reads ?? [stubApp])}`,
       'order: [intake, work, merge]',
       'repos:',
       '  - name: widgets',
       '    apps:',
-      ...(apps ?? [
+      ...(desk?.apps ?? [
         '      - name: Web',
         '        kind: web',
         `        run: "'${process.execPath}' '${stubApp}'"`,
@@ -261,14 +262,21 @@ test('an Audit files one Backlog Task with its screenshot, and a second Audit of
 // Its own setup: an Electron App instead of the web App, started in the real OS sandbox.
 test('an Automation Run drives its Electron App in the sandbox with a hidden window, and every Electron process ends with the firing', async () => {
   const mark = `stub-electron-${randomUUID()}`
-  const { client, ok } = await setUp([
-    '      - name: Desk',
-    '        kind: command',
-    '        electron: true',
-    `        run: "'${resolveElectron()}' '${stubElectron}' $TED_ELECTRON_ARGS"`,
-    '        env:',
-    `          STUB_ELECTRON_MARK: ${mark}`,
-  ])
+  const electron = resolveElectron()
+  const executableDir = path.dirname(electron)
+  const bundle =
+    process.platform === 'darwin' ? path.resolve(executableDir, '../..') : executableDir
+  const { client, ok } = await setUp({
+    reads: [stubElectron, bundle],
+    apps: [
+      '      - name: Desk',
+      '        kind: command',
+      '        electron: true',
+      `        run: "'${electron}' '${stubElectron}' $TED_ELECTRON_ARGS"`,
+      '        env:',
+      `          STUB_ELECTRON_MARK: ${mark}`,
+    ],
+  })
   const electronProcesses = async () => {
     const args =
       process.platform === 'darwin' ? ['-axEww', '-o', 'command='] : ['axeww', '-o', 'command=']
