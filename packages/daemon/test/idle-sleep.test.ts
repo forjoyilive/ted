@@ -51,7 +51,10 @@ afterEach(async () => {
   await rm(scratch, { recursive: true, force: true })
 })
 
-async function start(runs?: DaemonOptions['runs']) {
+async function start(
+  runs?: DaemonOptions['runs'],
+  options: Pick<DaemonOptions, 'wrap' | 'idleSleep'> = {},
+) {
   daemon = await startDaemon({
     ...(runs && { runs }),
     home,
@@ -60,6 +63,7 @@ async function start(runs?: DaemonOptions['runs']) {
     codexBin: path.join(scratch, 'no-codex-here'),
     nudgeAfterMs: 600_000,
     idleSleep: { now: () => Date.now() + ahead, checkEveryMs: 50 },
+    ...options,
     disk: {
       freeBytes: async () => free,
       checkEveryMs: 20,
@@ -169,7 +173,36 @@ test('an idle Task Lead’s agent is ended after the idle time and starts again 
       FORGED: 'yes',
     }),
   )
-  client = await start()
+  const nextPoll = Promise.withResolvers<void>()
+  let checking = false
+  let overlap = false
+  client = await start(undefined, {
+    idleSleep: {
+      checkEveryMs: 50,
+      now: () => {
+        if (checking) nextPoll.resolve()
+        return Date.now() + ahead
+      },
+    },
+    wrap: {
+      runs: (runs) => ({
+        ...runs,
+        async sleep(id, quietSince) {
+          if (checking) {
+            overlap = true
+            return false
+          }
+          checking = true
+          try {
+            await nextPoll.promise
+            return await runs.sleep(id, quietSince)
+          } finally {
+            checking = false
+          }
+        },
+      }),
+    },
+  })
   expect(await asleep('the Run to stay asleep under a new daemon')).toMatchObject({
     state: 'idle',
   })
@@ -213,8 +246,9 @@ test('an idle Task Lead’s agent is ended after the idle time and starts again 
       return (found.asleep && (await hostStarts(run.id)).length === 3) || undefined
     }, 'the Run to sleep a third time'),
   )
+  expect(overlap).toBe(false)
   const sent = await client.call('POST', `/runs/${run.id}/messages`, { text: 'And now?' })
-  expect(sent.status).toBeLessThan(300)
+  expect(sent.status, JSON.stringify(sent.body)).toBeLessThan(300)
   const woken = await waitUntil(async () => {
     const found = await client.getRun(run.id)
     return assistantTexts(found.conversation).filter((t) => t === 'awake').length === 3

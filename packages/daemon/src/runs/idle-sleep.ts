@@ -111,6 +111,7 @@ export function sleepIdleRuns(options: IdleSleepOptions): IdleSleep {
   const { store, runs } = options
   const now = options.now ?? Date.now
   let closed = false
+  const checking = new Set<string>()
 
   function sleeperOf(run: Run, live: readonly Run[]): Sleeper | undefined {
     const kind = sleepKind(run, store)
@@ -141,7 +142,7 @@ export function sleepIdleRuns(options: IdleSleepOptions): IdleSleep {
     const live = store.liveRuns()
     const at = now()
     for (const run of live) {
-      if (run.state !== 'idle' || run.asleep) continue
+      if (run.state !== 'idle' || run.asleep || checking.has(run.id)) continue
       const sleeper = sleeperOf(run, live)
       if (!sleeper) continue
       const resting = maySleep({
@@ -154,9 +155,11 @@ export function sleepIdleRuns(options: IdleSleepOptions): IdleSleep {
         now: at,
       })
       if (!resting) continue
+      checking.add(run.id)
       runs
         .sleep(run.id, at - afterMs)
         .catch((error: Error) => console.error(`couldn’t put Run ${run.id} to sleep:`, error))
+        .finally(() => checking.delete(run.id))
     }
   }
 
