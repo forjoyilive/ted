@@ -713,7 +713,7 @@ export function runsArea(ctx: StoreContext): RunsArea {
               ...phoneChat.retry,
               chatKind: 'plan',
               chatId: phoneChat.chatId,
-              queued: phoneChat.immediate !== true,
+              queued: phoneChat.immediate !== true || asleepRuns.has(runId),
             },
             writes,
             phoneChat.immediate ? message.id : undefined,

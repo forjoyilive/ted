@@ -70,7 +70,7 @@ import { pruneRunOutput, runOutputEnd } from './retention.ts'
 import { loadRunTokens } from './run-token.ts'
 import { createConversations } from './runs/conversations.ts'
 import { sleepIdleRuns } from './runs/idle-sleep.ts'
-import { type RunManager, startRunManager } from './runs/run-manager.ts'
+import { type RunManager, type RunManagerOptions, startRunManager } from './runs/run-manager.ts'
 import { createSteering } from './runs/steering.ts'
 import { followTaskTokens } from './runs/task-tokens.ts'
 import { restartOnNewVersions } from './runs/version-restarts.ts'
@@ -146,7 +146,15 @@ export interface DaemonOptions {
     stopGraceMs?: number
     logBytes?: number
   }
-  runs?: { stopGraceMs?: number; inputAckMs?: number; inputRetries?: number; inputRetryMs?: number }
+  runs?: Pick<
+    RunManagerOptions,
+    | 'stopGraceMs'
+    | 'inputAckMs'
+    | 'inputRetries'
+    | 'inputRetryMs'
+    | 'wakeTimeoutMs'
+    | 'sleepHostHoldsLock'
+  >
   lockWaitMs?: number
   simulators?: { supported?: boolean; pollMs?: number; idleMs?: number }
   emulators?: { supported?: boolean; pollMs?: number; idleMs?: number; bootTimeoutMs?: number }

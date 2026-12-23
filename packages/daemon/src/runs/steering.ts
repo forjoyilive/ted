@@ -339,6 +339,13 @@ export function createSteering(options: {
         if (waiter.texts.length === 0) waiter.done()
       }
     },
+    woke(run) {
+      if (
+        run.state === 'idle' &&
+        queued(run.id).some(({ id }) => store.isImmediatePhoneMessage(id))
+      )
+        void flush(run).catch(logFailure(run.id))
+    },
     boundary(run) {
       if (hasPending(run.id)) void flush(run).catch(logFailure(run.id))
     },
@@ -416,7 +423,7 @@ export function createSteering(options: {
             files,
             phoneChat: { ...phoneChat, immediate: true },
           })
-          await deliver(live, [message], { includeHeld: true })
+          if (!(await deliver(live, [message], { includeHeld: true }))) return message
           const { queued: _, ...sent } = message
           return sent
         }
