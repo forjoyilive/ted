@@ -111,6 +111,7 @@ export interface RunManagerOptions {
   stopGraceMs?: number
   wakeTimeoutMs?: number
   sleepHostHoldsLock?: typeof holdsLock
+  onWakeHeld?: () => void
   inputAckMs?: number
   inputRetries?: number
   inputRetryMs?: number
@@ -450,18 +451,14 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
   }
 
   async function wakeAsked(resting: Resting, signal: AbortSignal): Promise<void> {
-    while (
-      !(
-        resting.wake &&
-        envSource !== undefined &&
-        Date.now() >= resting.retryAt &&
-        store.newWorkHold() === undefined
-      )
-    ) {
+    for (;;) {
       signal.throwIfAborted()
+      if (resting.wake && envSource !== undefined && Date.now() >= resting.retryAt) {
+        if (store.newWorkHold() === undefined) return
+        options.onWakeHeld?.()
+      }
       await sleep(pollMs)
     }
-    signal.throwIfAborted()
   }
 
   function refuseWake(): void {
@@ -1194,7 +1191,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     if (resting) {
       if (!canDispatch()) return false
       if (messages.some(({ id }) => store.isImmediatePhoneMessage(id))) {
-        refuseWake()
+        refuseWhileShuttingDown()
         resting.wake = true
         return false
       }

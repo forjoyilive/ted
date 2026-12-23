@@ -154,6 +154,7 @@ export interface DaemonOptions {
     | 'inputRetryMs'
     | 'wakeTimeoutMs'
     | 'sleepHostHoldsLock'
+    | 'onWakeHeld'
   >
   lockWaitMs?: number
   simulators?: { supported?: boolean; pollMs?: number; idleMs?: number }

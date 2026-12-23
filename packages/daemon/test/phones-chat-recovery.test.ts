@@ -260,14 +260,16 @@ test('phone chat actions survive a daemon restart before the action returns to t
   }
 }, 90_000)
 
-test('a sleeping planner queues a phone message once while its old host cannot be confirmed', async () => {
+test('a sleeping planner delivers phone messages once after host delays and pauses in new work', async () => {
   const { home, cleanup } = await makeTempHome()
   const relay = await startRelayStub()
   let daemon: RunningDaemon | undefined
   let phone: TestPhone | undefined
+  let store: TedStore | undefined
   let ahead = 0
   let allow = false
   let checked = false
+  let wakeHeld = false
   const text = 'Deliver after the old host exits'
   try {
     const scratch = path.join(home, 'fixture')
@@ -279,9 +281,18 @@ test('a sleeping planner queues a phone message once while its old host cannot b
       home,
       version: '9.9.9',
       claudeBin: stubClaudePath,
+      wrap: {
+        store(value) {
+          store = value
+          return value
+        },
+      },
       idleSleep: { now: () => Date.now() + ahead, checkEveryMs: 50 },
       runs: {
         stopGraceMs: 3_000,
+        onWakeHeld: () => {
+          wakeHeld = true
+        },
         sleepHostHoldsLock: async (lock, pid) => {
           checked = true
           return allow && holdsLock(lock, pid)
@@ -351,6 +362,47 @@ test('a sleeping planner queues a phone message once while its old host cannot b
     const input = await readFile(runFiles(path.join(home, 'runs', chat.id)).input, 'utf8')
     expect(input.split('\n').filter((line) => line.includes(text))).toHaveLength(1)
     expect(body(await phone.send(request))).toEqual({ queued: true })
+
+    if (!store) throw new Error('No open store')
+    for (const retry of [false, true]) {
+      const reply = retry ? 'Received the retried message' : 'Received the single message'
+      await writeFile(
+        path.join(home, 'stub-claude.json'),
+        JSON.stringify({ resumeSteps: [{ say: reply }, { endTurn: true }] }),
+      )
+      ahead = 31 * 60_000
+      await waitUntil(async () => (await client.getRun(chat.id)).run.asleep, 'the planner to sleep')
+      ahead = 0
+      const message = {
+        ...request,
+        text: retry ? 'Retried during the pause' : 'Sent once during the pause',
+        createId: createId(),
+      }
+      wakeHeld = false
+      store.holdNewWork('test disk full')
+      try {
+        expect(body(await phone.send(message))).toEqual({ queued: true })
+        if (retry) expect(body(await phone.send(message))).toEqual({ queued: true })
+        await waitUntil(() => wakeHeld, 'the pending wake to encounter the pause')
+        expect((await client.getRun(chat.id)).run.asleep).toBe(true)
+        expect(
+          store
+            .runMessages(chat.id)
+            .filter((item) => item.queued)
+            .map((item) => item.text),
+        ).toEqual([message.text])
+      } finally {
+        store.holdNewWork(undefined)
+      }
+      await waitUntil(
+        async () => assistantTexts((await client.getRun(chat.id)).conversation).includes(reply),
+        'the planner to answer after the pause clears',
+        60_000,
+      )
+      if (retry) expect(body(await phone.send(message))).toEqual({ queued: true })
+      const lines = await readFile(runFiles(path.join(home, 'runs', chat.id)).input, 'utf8')
+      expect(lines.split('\n').filter((line) => line.includes(message.text))).toHaveLength(1)
+    }
   } finally {
     phone?.close()
     await daemon?.stop()
