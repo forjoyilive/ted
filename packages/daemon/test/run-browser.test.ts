@@ -177,6 +177,7 @@ test('an Automation Run drives its web App in a headless browser, at a narrow wi
     'GET',
     `/attachments/${shots[0]?.hash}/${encodeURIComponent('Web screenshot.png')}`,
   )
+  expect(await ok('GET', `/runs/${runId}/browser/captures/${shots[0]?.hash}`)).toEqual(bytes)
   const { width, height } = pngSize(Buffer.from(bytes.data, 'base64'))
   expect({ width, height }).toEqual({ width: 390, height: 844 })
 })

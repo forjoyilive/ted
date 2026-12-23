@@ -35,16 +35,16 @@ export const browserRoutes: Route[] = [
     path: /^\/runs\/([^/]+)\/browser$/,
     waits: true,
     runToken: true,
-    async handle({ body, params: [runId = ''], caller }, { tasks }) {
-      return [200, await tasks.runBrowserCommand(runId, caller, body)]
+    async handle({ body, params: [runId = ''], caller }, { runApps }) {
+      return [200, await runApps.browser(runId, caller, body)]
     },
   }),
   {
     method: 'GET',
     path: /^\/runs\/([^/]+)\/browser\/captures\/([^/]+)$/,
     runToken: true,
-    async handle({ params: [runId = '', hash = ''], caller }, { tasks, attachments }) {
-      return [200, await attachments.read(tasks.runBrowserCapture(runId, caller, hash))]
+    async handle({ params: [runId = '', hash = ''], caller }, { runApps, attachments }) {
+      return [200, await attachments.read(runApps.capture(runId, caller, hash))]
     },
   },
   jsonRoute(parseBrowserPollRequest, {

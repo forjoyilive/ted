@@ -98,6 +98,16 @@ test('only its Task can command the browser; the app bridge completes commands o
   const key = await loadRunTokens(tedPaths(home).runTokenKey)
   const run = api(daemon.port, key.issue(current.leadRunId ?? ''))
   const file = api(daemon.port, info.token)
+  expect(
+    await run.call('POST', '/runs/other/browser', { action: 'open', app: { name: 'Web' } }),
+  ).toEqual({
+    status: 403,
+    body: { error: 'A Run can reach only its own Apps' },
+  })
+  expect(await run.call('GET', '/runs/other/browser/captures/missing')).toEqual({
+    status: 403,
+    body: { error: 'A Run can reach only its own browser' },
+  })
   expect((await run.call('POST', '/browser/poll', { session: 'owner' })).status).toBe(403)
   expect((await file.call('POST', '/browser/poll', { session: 'owner' })).status).toBe(403)
   expect((await run.call('POST', `/tasks/${task.id}/browser`, { action: 'open' })).status).toBe(400)
