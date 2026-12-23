@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises'
+import { rm, writeFile } from 'node:fs/promises'
 import type { Comment, FailureCase, Task } from '@ted/protocol'
 import { tedPaths } from '@ted/protocol'
 import { expect, test } from 'vitest'
@@ -12,6 +12,7 @@ import {
   type GhMerge,
   getTask,
   ghCalls,
+  heldLeadSteps,
   merges,
   readGh,
   setGh,
@@ -37,15 +38,24 @@ const failing = (over: Partial<Check> = {}): Check => ({
   ...over,
 })
 
+async function beforeAdvance(client: Client) {
+  const { task, signoff } = await toSignoff(client, { title: heldLeadSteps(client) })
+  await approve(client, signoff)
+  await waitForStage(client, task, 'merge')
+  await waitForPullRequest(client, task.id)
+  const agent = await lead(client, task)
+  const advance = () => agent.call('POST', `/tasks/${task.id}/outcome`, { outcome: 'advance' })
+  return { task, advance }
+}
+
 async function atMerge(merge: GhMerge, checks: Check[]) {
   const client = await start({
     files: { '.github/workflows/ci.yml': 'on: pull_request\n' },
     merge: { ...merge, checks: [running] },
   })
-  const { task, signoff } = await toSignoff(client)
-  await approve(client, signoff)
-  await waitForStage(client, task, 'merge')
-  await waitForPullRequest(client, task.id)
+  const { task, advance } = await beforeAdvance(client)
+  const result = await advance()
+  expect(result.status, JSON.stringify(result.body)).toBe(200)
   const state = await readGh()
   await writeFile(
     ctx.ghState,
@@ -274,26 +284,40 @@ test(
   long,
 )
 
+async function passBeforeAnswer(client: Client, task: Task, failure: FailureCase) {
+  const request = await ask(client, task, failure)
+  await setGh({ checks: [failing({ id: 'build-2', conclusion: 'SUCCESS' })] })
+  const answer = await waitUntil(
+    async () => (await comments(client, task)).find((c) => c.id === request)?.answer,
+    'the question to be answered',
+  )
+  expect(answer.kind).toBe('withdrawn')
+  await waitForStage(client, task, 'done')
+  expect((await resolve(client, task, failure, request, 'accepted')).status).toBe(409)
+}
+
 test(
   'a rerun that passes before the user answers withdraws the question and the Task merges',
   async () => {
     const { client, task } = await atMerge({}, [failing()])
     const [failure] = await recorded(client, task)
     if (!failure) throw new Error('no failure')
-    const request = await ask(client, task, failure)
-    await setGh({ checks: [failing({ id: 'build-2', conclusion: 'SUCCESS' })] })
-    const answer = await waitUntil(
-      async () => (await comments(client, task)).find((c) => c.id === request)?.answer,
-      'the question to be answered',
-    )
-    expect(answer.kind).toBe('withdrawn')
-    await waitUntil(
-      async () => ((await merges()).length > 0 ? true : undefined),
-      'the pull request to be merged',
-    )
-    await waitForStage(client, task, 'done')
+    await passBeforeAnswer(client, task, failure)
     expect(await merges()).toHaveLength(1)
-    expect((await resolve(client, task, failure, request, 'accepted')).status).toBe(409)
+
+    await rm(client.mergingFile)
+    await setGh({ merged: false, checks: [running] })
+    const second = await beforeAdvance(client)
+    await setGh({ checks: [failing()] })
+    const [early] = await recorded(client, second.task)
+    if (!early) throw new Error('no failure before advance')
+    const refused = await second.advance()
+    expect(refused.status).toBe(409)
+    expect(JSON.stringify(refused.body)).toContain('Ted saved your Merge report')
+    await polls()
+    expect(await merges()).toHaveLength(1)
+    await passBeforeAnswer(client, second.task, early)
+    expect(await merges()).toHaveLength(2)
   },
   long,
 )

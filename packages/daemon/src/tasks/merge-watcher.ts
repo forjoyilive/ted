@@ -1154,7 +1154,7 @@ export function leadPending(store: TedStore, taskId: string): boolean {
   if (!awaitsLead) return false
   if (leadAdvanced === undefined) return true
   if (leadAdvanced.by === 'human') return false
-  return openMergeFailures(store, taskId).some((f) => f.createdAt > leadAdvanced.at)
+  return openMergeFailures(store, taskId).length > 0
 }
 
 const closedResolutions = ['accepted', 'fixed', 'no-longer-applicable']
