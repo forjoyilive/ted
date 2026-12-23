@@ -1194,7 +1194,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     if (resting) {
       if (!canDispatch()) return false
       if (messages.some(({ id }) => store.isImmediatePhoneMessage(id))) {
-        refuseWake()
+        refuseWhileShuttingDown()
         resting.wake = true
         return false
       }
