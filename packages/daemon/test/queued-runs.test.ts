@@ -91,6 +91,83 @@ describe('queuedRuns', () => {
     expect(source.holders()).toEqual([])
   })
 
+  test('a Side chat starts once by chat Run ID and reports a failed launch by source ID', async () => {
+    let source: QueueSource | undefined
+    const queue = {
+      addQueueSource(s: QueueSource) {
+        source = s
+        return () => {}
+      },
+    }
+    const error = new Error('launch failed')
+    const calls: unknown[] = []
+    const { starting } = queuedRuns(queue, {
+      kind: 'side-chat',
+      what: 'Side chat',
+      waiting: () => [{ id: 'source', rank: 1, factoryId: 'f' }],
+      runnable: () => true,
+      startKey: (id) => (id === 'source' ? 'chat' : undefined),
+      async launch(id) {
+        calls.push(id)
+        throw error
+      },
+      failed: (id, cause) => calls.push([id, cause]),
+      done: (id, key) => calls.push([id, key]),
+      candidates: () => ['source'],
+      holds: () => false,
+      slot: () => ({ runId: 'chat', factoryId: 'f', name: 'Side chat' }),
+    })
+    if (!source) throw new Error('no queue source')
+    source.begin('source')
+    source.begin('source')
+    expect(source.starting?.()).toEqual(['chat'])
+    expect(source.queued()).toEqual([])
+    expect(source.holders()).toEqual([
+      { kind: 'side-chat', runId: 'chat', factoryId: 'f', name: 'Side chat', runs: 1 },
+    ])
+    await starting.wait('chat')
+    expect(calls).toEqual(['source', ['source', error], ['source', 'chat']])
+    expect(source.holders()).toEqual([])
+    expect(source.queued()).toEqual([{ kind: 'side-chat', id: 'source', factoryId: 'f', rank: 1 }])
+  })
+
+  test('a Coordinator reports its current Run during launch and keeps its slot while stopping', async () => {
+    let source: QueueSource | undefined
+    const queue = {
+      addQueueSource(s: QueueSource) {
+        source = s
+        return () => {}
+      },
+    }
+    let runId = 'first'
+    let stopping = false
+    const { starting } = queuedRuns(queue, {
+      kind: 'coordinator',
+      what: 'Coordinator',
+      waiting: () => (stopping ? [] : [{ id: 'chat', rank: 0, factoryId: 'f' }]),
+      runnable: () => !stopping,
+      startingRunId: (key) => (key === 'chat' ? runId : undefined),
+      async launch() {
+        runId = 'next'
+      },
+      candidates: () => ['chat'],
+      holds: () => stopping,
+      slot: () => ({ runId, factoryId: 'f', name: 'Coordinator' }),
+    })
+    if (!source) throw new Error('no queue source')
+    source.begin('chat')
+    expect(source.starting?.()).toEqual(['next'])
+    stopping = true
+    await starting.wait('chat')
+    expect(source.starting?.()).toEqual([])
+    expect(source.queued()).toEqual([])
+    expect(source.holders()).toEqual([
+      { kind: 'coordinator', runId: 'next', factoryId: 'f', name: 'Coordinator', runs: 1 },
+    ])
+    stopping = false
+    expect(source.holders()).toEqual([])
+  })
+
   test('an owner whose waiting reads its start guard can register, because the queue pumps at once', () => {
     const queue = {
       addQueueSource(s: QueueSource) {

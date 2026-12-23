@@ -13,9 +13,7 @@ import type { RunManager } from '../runs/run-manager.ts'
 import { runTurn } from '../runs/run-turn.ts'
 import type { TedStore } from '../store/index.ts'
 import type { StoredSideChat } from '../store/side-chats.ts'
-import type { QueueSource } from '../tasks/queue.ts'
-import { startGuard } from '../tasks/queued-runs.ts'
-import type { Tasks } from '../tasks/tasks.ts'
+import { queuedRuns, type RunQueue, startGuard } from '../tasks/queued-runs.ts'
 import {
   boundSnapshot,
   questionMarker,
@@ -33,7 +31,7 @@ export function createSideChats(options: {
   runs: RunManager
   agents: Agents
   health: AgentHealthMonitor
-  tasks: Pick<Tasks, 'addQueueSource'>
+  queue: RunQueue
   idle?: IdleTimer
 }) {
   const { home, store, runs, agents, health } = options
@@ -260,64 +258,53 @@ export function createSideChats(options: {
       if (latest) reconcile(latest)
     }
   }
-  const source: QueueSource = {
-    starting: () => starts.keys(),
-    queued: () =>
+  const { pump } = queuedRuns(options.queue, {
+    kind: 'side-chat',
+    what: 'Side chat',
+    starting: starts,
+    startKey: (id) => saved.get(id)?.id,
+    waiting: () =>
       saved
         .list()
-        .filter((c) => c.state === 'queued' && !starts.has(c.id) && !stops.has(c.id))
+        .filter((c) => c.state === 'queued' && !stops.has(c.id))
         .map((c) => ({
           id: c.sourceRunId,
-          kind: 'side-chat' as const,
           factoryId: c.factoryId,
           rank: Date.parse(pending(c)?.at ?? c.snapshotAt),
         })),
-    runnable: (id) => {
+    runnable(id) {
       const c = saved.get(id)
       return !closed && !!c && !paused(c) && !!store.getTask(c.taskId)
     },
-    begin(id) {
+    launch,
+    failed(id, error) {
       const c = saved.get(id)
       if (!c) return
-      starts.begin(c.id, () => launch(id), {
-        failed(error) {
-          if (error instanceof AgentDisabledError) save({ ...requireChat(id), state: 'queued' })
-          else fail(c, String(error))
-        },
-        done() {
-          if (!closed) {
-            settle(c.id)
-            changed()
-          }
-        },
-      })
+      if (error instanceof AgentDisabledError) save({ ...requireChat(id), state: 'queued' })
+      else fail(c, String(error))
     },
-    holders: () =>
-      saved
-        .list()
-        .filter(
-          (c) =>
-            starts.has(c.id) ||
-            stops.has(c.id) ||
-            ((c.state === 'working' ||
-              ['working', 'waiting'].includes(store.getRun(c.id)?.state ?? '')) &&
-              !paused(c)),
-        )
-        .map((c) => ({
-          kind: 'side-chat' as const,
-          runId: c.id,
-          name: 'Side chat',
-          factoryId: c.factoryId,
-          runs: 1,
-        })),
-    describe: (id, place) => {
+    done(_id, key) {
+      if (!closed) {
+        settle(key)
+        changed()
+      }
+    },
+    candidates: () => saved.list().map((c) => c.sourceRunId),
+    holds(id) {
       const c = saved.get(id)
       return (
-        c && { kind: 'side-chat', place, runId: c.id, name: 'Side chat', factoryId: c.factoryId }
+        !!c &&
+        (stops.has(c.id) ||
+          ((c.state === 'working' ||
+            ['working', 'waiting'].includes(store.getRun(c.id)?.state ?? '')) &&
+            !paused(c)))
       )
     },
-  }
-  const pump = options.tasks.addQueueSource(source)
+    slot(id) {
+      const c = saved.get(id)
+      return c && { runId: c.id, name: 'Side chat', factoryId: c.factoryId }
+    },
+  })
   const unsubscribe = store.subscribe((event) => {
     if (event.type === 'run-updated' || event.type === 'run-output') {
       const id = event.type === 'run-updated' ? event.run.id : event.runId
