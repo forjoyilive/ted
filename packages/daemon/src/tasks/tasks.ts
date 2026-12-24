@@ -2996,8 +2996,7 @@ export function createTasks(options: {
   }
 
   async function checkReturn(taskId: string, findings: string, checkRunId: string): Promise<void> {
-    await untilFree(taskId)
-    await holding(find(taskId), async () => {
+    await holdingWhenFree(find(taskId), async () => {
       const task = find(taskId)
       if (!validates(task.stage) || task.archived || task.stopped) return
       const resolution = await taskWorkflow(task, { fetch: false })
@@ -3491,8 +3490,7 @@ export function createTasks(options: {
       read.pulls.get(`${taskId}:${repo.name}`)?.checks.some((check) => check.state === 'failed'),
     )
     if (!failed && !store.failures.list(taskId).some(openCiCase)) return
-    await untilFree(taskId)
-    const fix = await holding(find(taskId), () => reconcileCiHeld(taskId, read))
+    const fix = await holdingWhenFree(find(taskId), () => reconcileCiHeld(taskId, read))
     if (!fix) return
     await applyValidationFix(find(taskId), fix)
     if (!mergesHere(find(taskId).stage))
@@ -6116,6 +6114,7 @@ export function createTasks(options: {
         untilChecksReported,
         find,
         holding,
+        holdingWhenFree,
         failures: {
           findDecision: failures.findDecision,
           resolve: validation.resolve,
@@ -6516,6 +6515,10 @@ export function createTasks(options: {
 
   function holding<T>(task: Task, work: () => Promise<T>): Promise<T> {
     return inFlight.transition(task, work)
+  }
+
+  function holdingWhenFree<T>(task: Task, work: () => Promise<T>): Promise<T> {
+    return inFlight.transitionWhenFree(task, work, humanWaitMs, () => find(task.id))
   }
 
   function holdingSignoff<T>(task: Task, work: () => Promise<T>): Promise<T> {
@@ -9219,7 +9222,7 @@ export function createTasks(options: {
     inBackground,
     recoverTask,
     holding,
-    untilFree,
+    holdingWhenFree,
     openRequests,
     drafts,
     publicTask,
@@ -9825,8 +9828,7 @@ export function createTasks(options: {
     work: (task: StoredTask, runId: string) => Promise<T> | T,
   ): Promise<T> {
     const { task } = taskLead(ref, caller, 'manages failure cases')
-    await untilFree(task.id)
-    return holding(find(task.id), async () => {
+    return holdingWhenFree(task, async () => {
       const { task: current, runId } = taskLead(ref, caller, 'manages failure cases')
       if (
         current.archived ||
@@ -10185,8 +10187,7 @@ export function createTasks(options: {
     },
     async validationObligations(ref, caller) {
       const task = caller.kind === 'run' ? ownTask(ref, caller).task : find(ref)
-      await untilFree(task.id)
-      return holding(find(task.id), async () => {
+      return holdingWhenFree(task, async () => {
         const current = await validation.currentCoverage(find(task.id))
         const result = await failures.obligations(find(task.id))
         const progress = store.failures.progress(task.id)
@@ -10804,8 +10805,7 @@ export function createTasks(options: {
       if (caller.kind !== 'app')
         throw new RequestError(403, 'only the Ted app can change Autopilot')
       const id = find(ref).id
-      await untilFree(id)
-      const task = await holding(find(id), async () => {
+      const task = await holdingWhenFree(find(id), async () => {
         const current = find(id)
         if (current.archived || current.stage === 'done')
           throw new RequestError(409, 'This Task has finished')
@@ -10843,8 +10843,7 @@ export function createTasks(options: {
       if (caller.kind !== 'app')
         throw new RequestError(403, 'only the Ted app can change Task sign-offs')
       const id = find(ref).id
-      await untilFree(id)
-      return holding(find(id), async () => {
+      return holdingWhenFree(find(id), async () => {
         const before = await signOffs.rows(id)
         if (before.revision !== request.revision) {
           throw new RequestError(

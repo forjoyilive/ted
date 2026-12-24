@@ -133,8 +133,7 @@ test('transitionWhenFree gives up after its limit without running', async () => 
   )
   const refused = expect(waiting).rejects.toMatchObject({
     status: 409,
-    message:
-      'NB-1 is still busy after waiting a minute. No answer was applied; try again when its current operation finishes.',
+    message: 'NB-1 is still busy. Try again when its current operation finishes.',
   })
   clock.advance(59_999)
   await Promise.resolve()

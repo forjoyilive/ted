@@ -117,7 +117,7 @@ export function createInFlight(options: InFlightOptions): InFlight {
       if (left <= 0) {
         throw new RequestError(
           409,
-          `${task.displayId} is still busy after waiting a minute. No answer was applied; try again when its current operation finishes.`,
+          `${task.displayId} is still busy. Try again when its current operation finishes.`,
         )
       }
       const timer = new AbortController()

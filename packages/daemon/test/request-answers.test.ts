@@ -66,6 +66,7 @@ beforeEach(async () => {
     untilFree: async () => {},
     untilChecksReported: async () => {},
     holding: async (_task, work) => work(),
+    holdingWhenFree: async (_task, work) => work(),
     holdingSignoff: async (_task, work) => work(),
     failures: { findDecision: () => undefined, resolve: unexpected, refreshStale: async () => 0 },
     waitForRepair: unexpected,
