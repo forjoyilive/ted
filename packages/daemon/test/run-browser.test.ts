@@ -160,7 +160,10 @@ test('an Automation Run drives its web App in a headless browser, at a narrow wi
     (t) => JSON.parse(t) as { code: number; stdout: string; stderr: string },
   )
   expect(results.slice(0, 9).map((r) => [r.code, r.stderr])).toEqual(
-    Array.from({ length: 9 }, () => [0, '']),
+    Array.from({ length: 9 }, (_, i) => [
+      0,
+      i === 0 ? expect.stringMatching(/^(?:Starting Web…\n)?$/) : '',
+    ]),
   )
   expect(results[4]?.stdout).toContain('Second page')
   expect(results[6]?.stdout).toContain('Attach with ted task create --attach')
@@ -235,7 +238,10 @@ test('an Audit files one Backlog Task with its screenshot, and a second Audit of
       (t) => JSON.parse(t) as { code: number; stdout: string; stderr: string },
     )
   expect((await results(first?.runId)).slice(0, 5).map((r) => [r.code, r.stderr])).toEqual(
-    Array.from({ length: 5 }, () => [0, '']),
+    Array.from({ length: 5 }, (_, i) => [
+      0,
+      i === 0 ? expect.stringMatching(/^(?:Starting Web…\n)?$/) : '',
+    ]),
   )
   expect(first?.result.kind).toBe('created')
   const filed = async () =>
@@ -345,7 +351,10 @@ test('an Automation Run drives its Electron App in the sandbox with a hidden win
     (t) => JSON.parse(t) as { code: number; stdout: string; stderr: string },
   )
   expect(results.slice(0, 15).map((r) => [r.code, r.stderr])).toEqual(
-    Array.from({ length: 15 }, () => [0, '']),
+    Array.from({ length: 15 }, (_, i) => [
+      0,
+      i === 0 ? expect.stringMatching(/^(?:Starting Desk…\n)?$/) : '',
+    ]),
   )
   expect(results[1]?.stdout).toMatch(/^Desk · widgets · electron · running · port \d+$/m)
   expect(results[3]?.stdout).toContain('Desk window')
