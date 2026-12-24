@@ -1,5 +1,5 @@
 import type { Attachment, MessageBox } from '@ted/protocol'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useState } from 'react'
 import {
   type DraftContent,
   emptyDraftContent,
@@ -39,7 +39,7 @@ export function useMessageDraft(box: MessageBox | undefined): MessageDraftHandle
   const id = box?.id
   const [content, setContent] = useState(emptyDraftContent)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setContent(emptyDraftContent())
     if (kind === undefined || id === undefined) return
     return sessions.join({ kind, id }, setContent)

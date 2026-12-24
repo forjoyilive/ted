@@ -58,15 +58,28 @@ test('Run chat queues ordinary messages, deletes a queued message and interrupts
       api.emit({ type: 'run-output', runId: 'r1' })
     },
   })
-  render(<Conversation runId="r1" />)
-  await screen.findByText('Working on the sync layer.')
+  const message = 'Leave archived notes alone.'
+  const observer = new MutationObserver(() => {
+    const input = screen.queryByRole('textbox', { name: 'Message to this Run' })
+    if (!input) return
+    observer.disconnect()
+    fireEvent.change(input, { target: { value: message } })
+  })
+  observer.observe(document.body, { childList: true, subtree: true })
+  try {
+    render(<Conversation runId="r1" />)
+    await screen.findByText('Working on the sync layer.')
+  } finally {
+    observer.disconnect()
+  }
   expect(screen.getByText('just now', { exact: true })).toBeTruthy()
   expect(screen.queryByText(/writing…/)).toBeNull()
   const box = screen.getByRole('textbox', { name: 'Message to this Run' })
-  fireEvent.change(box, { target: { value: 'Leave archived notes alone.' } })
+  expect(box).toHaveProperty('value', message)
   fireEvent.keyDown(box, { key: 'Enter' })
   await screen.findByText('Queued')
-  expect(api.request).toHaveBeenCalledWith('sendRunMessage', 'r1', 'Leave archived notes alone.', {
+  expect(api.request.mock.calls.filter(([name]) => name === 'sendRunMessage')).toHaveLength(1)
+  expect(api.request).toHaveBeenCalledWith('sendRunMessage', 'r1', message, {
     interrupt: false,
   })
   await user().click(screen.getByRole('button', { name: 'Delete' }))
@@ -94,6 +107,22 @@ test('Run chat queues ordinary messages, deletes a queued message and interrupts
   })
   expect(screen.getByText('Redirected.')).toBeTruthy()
   expect(screen.getByText(/Interrupted by you/)).toBeTruthy()
+})
+
+test('Run chat restores the right saved draft when switching between Runs', async () => {
+  bridge(
+    {},
+    {
+      getRunChat: (id) => ({ run: { ...lead, id }, items: [] }),
+      messageDraft: ({ id }) => ({ draft: { text: `Draft for ${id}`, attachments: [] } }),
+    },
+  )
+  const view = render(<Conversation runId="first" />)
+  await screen.findByDisplayValue('Draft for first')
+  view.rerender(<Conversation runId="second" />)
+  await screen.findByDisplayValue('Draft for second')
+  view.rerender(<Conversation runId="first" />)
+  await screen.findByDisplayValue('Draft for first')
 })
 
 test('Run chat attaches files, removes one, sends a file-only message and keeps files in the draft', async () => {
