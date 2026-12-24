@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Comment, FailureCase, Task } from '@ted/protocol'
 import { tedPaths } from '@ted/protocol'
@@ -297,6 +297,7 @@ async function passBeforeAnswer(client: Client, task: Task, failure: FailureCase
 test(
   'a failure assessment waits behind another capture queued on the same Task',
   async () => {
+    const { scratch, ghState } = ctx
     const clock = new ManualClock()
     const client = await start({
       daemon: { clock, githubReadBurst: 10_000 },
@@ -314,12 +315,12 @@ test(
     const agent = await lead(client, task)
     const capture = () => agent.call('POST', `/tasks/${task.id}/failure-contexts`, {})
     await client.ok('GET', `/tasks/${task.id}/validation-obligations`)
-    const entered = path.join(ctx.scratch, 'capture-entered')
-    const release = path.join(ctx.scratch, 'capture-release')
-    await writeFile(
-      ctx.ghState,
-      JSON.stringify({ ...(await readGh()), graphqlGate: { entered, release } }),
-    )
+    const entered = path.join(scratch, 'capture-entered')
+    const release = path.join(scratch, 'capture-release')
+    const state = JSON.parse(await readFile(ghState, 'utf8'))
+    const pending = path.join(scratch, 'capture-state.tmp')
+    await writeFile(pending, JSON.stringify({ ...state, graphqlGate: { entered, release } }))
+    await rename(pending, ghState)
     const first = capture()
     try {
       await waitUntil(() => readFile(entered, 'utf8').catch(() => undefined), 'the first capture')
