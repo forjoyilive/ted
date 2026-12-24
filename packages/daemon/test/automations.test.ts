@@ -781,7 +781,7 @@ describe('Automations', () => {
     const route = `/runs/${runId}/apps`
     const apps = await client.ok('GET', route)
     expect(apps).toMatchObject([{ name: 'Web', repo: 'widgets' }])
-    await daemon?.stop()
+    await stopDaemonWithin(daemon)
     daemon = undefined
     const restarted = await startTed({ addFactory: false, resetSettings: false })
     expect(await restarted.ok('GET', route)).toEqual(apps)
@@ -792,6 +792,9 @@ describe('Automations', () => {
       (rows) => rows[0]?.finishedAt !== undefined,
       'the restored Run to finish',
     )
+    await stopDaemonWithin(daemon)
+    daemon = undefined
+    expect(await readdir(tedPaths(home).automationRuns)).not.toContain(runId)
   }, 90_000)
 
   test('missed firings are made up once when Ted starts again', async () => {

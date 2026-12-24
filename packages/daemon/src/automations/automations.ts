@@ -2001,6 +2001,7 @@ export function createAutomations(options: AutomationsOptions): Automations {
       limits.close()
       releaseIdle?.()
       releaseIdle = undefined
+      await checkouts.waitForReleases()
     },
   }
 
