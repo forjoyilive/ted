@@ -94,7 +94,9 @@ describe('Merge sign-off', () => {
           clock.advance(45_000)
           const [result] = await Promise.all(answers)
           expect(result?.status).toBe(409)
-          expect(JSON.stringify(result?.body)).toContain('No answer was applied')
+          expect(JSON.stringify(result?.body)).toContain(
+            'is still busy. Try again when its current operation finishes.',
+          )
           expect(
             (await comments(client, task)).find((c) => c.id === signoff.id)?.answer,
           ).toBeUndefined()

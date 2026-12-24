@@ -72,6 +72,7 @@ export interface RequestAnswerPort {
   untilChecksReported(id: string): Promise<void>
   find(id: string): StoredTask
   holding<T>(task: Task, work: () => Promise<T>): Promise<T>
+  holdingWhenFree<T>(task: Task, work: () => Promise<T>): Promise<T>
   holdingSignoff<T>(task: Task, work: () => Promise<T>): Promise<T>
   failures: Pick<ReturnType<typeof createFailureCases>, 'findDecision' | 'resolve' | 'refreshStale'>
   waitForRepair(
@@ -193,6 +194,7 @@ export function createRequestAnswers(
     untilChecksReported,
     find,
     holding,
+    holdingWhenFree,
     holdingSignoff,
     failures,
     humanComment,
@@ -847,8 +849,7 @@ export function createRequestAnswers(
     sendDrafts: boolean,
   ): Promise<Comment> {
     await untilChecksReported(task.id)
-    await untilFree(task.id)
-    return holding(task, async () => {
+    return holdingWhenFree(task, async () => {
       const current = find(task.id)
       if (!handsOff(current.stage)) throw new RequestError(409, `${task.displayId} has left Work`)
       const enterValidate = await leaveWorkToRerun(current)
@@ -942,8 +943,7 @@ export function createRequestAnswers(
       if (comment.choices && !comment.choices.includes(request.choice))
         throw new RequestError(400, `“${request.choice}” isn’t one of the question’s choices`)
       await untilChecksReported(task.id)
-      await untilFree(task.id)
-      return holding(task, async () => {
+      return holdingWhenFree(task, async () => {
         await failures.resolve(
           find(task.id),
           failure.id,

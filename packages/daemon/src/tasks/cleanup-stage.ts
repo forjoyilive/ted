@@ -48,7 +48,7 @@ interface CleanupOptions {
   inBackground(what: string, work: () => Promise<void>): void
   recoverTask(taskId: string, what: string, work: () => Promise<void>): void
   holding<T>(task: Task, work: () => Promise<T>): Promise<T>
-  untilFree(taskId: string): Promise<void>
+  holdingWhenFree<T>(task: Task, work: () => Promise<T>): Promise<T>
   openRequests(taskId: string): Comment[]
   drafts(taskId: string): string[]
   publicTask(id: string): Task
@@ -170,8 +170,7 @@ export function createCleanup(options: CleanupOptions) {
     const now = status(taskId, workflow)
     if (now.left === 'nothing') {
       inBackground(`finish ${task.displayId}’s Cleanup`, async () => {
-        await options.untilFree(taskId)
-        await options.holding(find(taskId), async () => {
+        await options.holdingWhenFree(find(taskId), async () => {
           const current = find(taskId)
           if (!isCleanup(current.stage) || current.stopped || current.archived) return
           await finish(current, await taskWorkflow(current, { fetch: false }))

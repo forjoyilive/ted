@@ -1,4 +1,5 @@
-import { rm, writeFile } from 'node:fs/promises'
+import { readFile, rename, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import type { Comment, FailureCase, Task } from '@ted/protocol'
 import { tedPaths } from '@ted/protocol'
 import { expect, test } from 'vitest'
@@ -22,7 +23,9 @@ import {
   waitForPullRequest,
   waitForStage,
 } from './merge-harness.ts'
+import { eventWait } from './support/event-wait.ts'
 import { offeredChoice } from './support/failure-choice.ts'
+import { ManualClock } from './support/manual-clock.ts'
 
 useMergeHarness()
 
@@ -107,12 +110,7 @@ async function assess(client: Client, task: Task, failure: FailureCase, assessme
 
 async function ask(client: Client, task: Task, failure: FailureCase) {
   const agent = await assess(client, task, failure)
-  const response = await waitUntil(async () => {
-    const answer = await agent.call('POST', `/tasks/${task.id}/failures/${failure.id}/decision`)
-    const moving =
-      answer.status === 409 && JSON.stringify(answer.body).includes('is already moving; try again')
-    return moving ? undefined : answer
-  }, 'the Task to finish moving')
+  const response = await agent.call('POST', `/tasks/${task.id}/failures/${failure.id}/decision`)
   expect(response.status, JSON.stringify(response.body)).toBe(201)
   return (response.body as FailureCase).decisions.at(-1)?.commentId ?? ''
 }
@@ -295,6 +293,52 @@ async function passBeforeAnswer(client: Client, task: Task, failure: FailureCase
   await waitForStage(client, task, 'done')
   expect((await resolve(client, task, failure, request, 'accepted')).status).toBe(409)
 }
+
+test(
+  'a failure assessment waits behind another capture queued on the same Task',
+  async () => {
+    const { scratch, ghState } = ctx
+    const clock = new ManualClock()
+    const client = await start({
+      daemon: { clock, githubReadBurst: 10_000 },
+      files: { '.github/workflows/ci.yml': 'on: pull_request\n' },
+      merge: { checks: [failing()] },
+    })
+    const { task, signoff } = await toSignoff(client, { title: heldLeadSteps(client) }, clock)
+    await approve(client, signoff)
+    await waitForPullRequest(client, task.id)
+    const failure = await waitUntil(async () => {
+      const [value] = await cases(client, task)
+      if (!value && clock.pending.includes(100)) clock.advance(100)
+      return value
+    }, 'the failed check')
+    const agent = await lead(client, task)
+    const capture = () => agent.call('POST', `/tasks/${task.id}/failure-contexts`, {})
+    await client.ok('GET', `/tasks/${task.id}/validation-obligations`)
+    const entered = path.join(scratch, 'capture-entered')
+    const release = path.join(scratch, 'capture-release')
+    const state = JSON.parse(await readFile(ghState, 'utf8'))
+    const pending = path.join(scratch, 'capture-state.tmp')
+    await writeFile(pending, JSON.stringify({ ...state, graphqlGate: { entered, release } }))
+    await rename(pending, ghState)
+    const first = capture()
+    try {
+      await waitUntil(() => readFile(entered, 'utf8').catch(() => undefined), 'the first capture')
+      const waits = () => clock.pending.filter((ms) => ms === 15_000).length
+      const before = waits()
+      const second = capture()
+      await eventWait(clock.subscribe, () => waits() === before + 1, 'the second capture to queue')
+      const assessment = assess(client, task, failure)
+      await eventWait(clock.subscribe, () => waits() === before + 2, 'the assessment to queue')
+      await writeFile(release, '')
+      const [one, two] = await Promise.all([first, second, assessment])
+      expect([one.status, two.status]).toEqual([201, 201])
+    } finally {
+      await writeFile(release, '')
+    }
+  },
+  long,
+)
 
 test(
   'a rerun that passes before the user answers withdraws the question and the Task merges',
