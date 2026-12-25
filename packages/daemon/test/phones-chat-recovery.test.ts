@@ -10,7 +10,7 @@ import {
 } from '@ted/protocol'
 import { expect, test } from 'vitest'
 import { type RunningDaemon, startDaemon } from '../src/daemon.ts'
-import { holdsLock } from '../src/lock.ts'
+import { holdsLock, isLockHeld } from '../src/lock.ts'
 import { runFiles } from '../src/runs/host-files.ts'
 import type { TedStore } from '../src/store/index.ts'
 import {
@@ -269,7 +269,6 @@ test('a sleeping planner delivers phone messages once after host delays and paus
   let ahead = 0
   let allow = false
   let checked = false
-  let wakeHeld = false
   const text = 'Deliver after the old host exits'
   try {
     const scratch = path.join(home, 'fixture')
@@ -290,9 +289,6 @@ test('a sleeping planner delivers phone messages once after host delays and paus
       idleSleep: { now: () => Date.now() + ahead, checkEveryMs: 50 },
       runs: {
         stopGraceMs: 3_000,
-        onWakeHeld: () => {
-          wakeHeld = true
-        },
         sleepHostHoldsLock: async (lock, pid) => {
           checked = true
           return allow && holdsLock(lock, pid)
@@ -378,12 +374,12 @@ test('a sleeping planner delivers phone messages once after host delays and paus
         text: retry ? 'Retried during the pause' : 'Sent once during the pause',
         createId: createId(),
       }
-      wakeHeld = false
       store.holdNewWork('test disk full')
       try {
         expect(body(await phone.send(message))).toEqual({ queued: true })
         if (retry) expect(body(await phone.send(message))).toEqual({ queued: true })
-        await waitUntil(() => wakeHeld, 'the pending wake to encounter the pause')
+        const lock = runFiles(path.join(home, 'runs', chat.id)).lock
+        await waitUntil(() => !isLockHeld(lock) || undefined, 'the old host to release its lock')
         expect((await client.getRun(chat.id)).run.asleep).toBe(true)
         expect(
           store

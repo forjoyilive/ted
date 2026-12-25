@@ -148,13 +148,7 @@ export interface DaemonOptions {
   }
   runs?: Pick<
     RunManagerOptions,
-    | 'stopGraceMs'
-    | 'inputAckMs'
-    | 'inputRetries'
-    | 'inputRetryMs'
-    | 'wakeTimeoutMs'
-    | 'sleepHostHoldsLock'
-    | 'onWakeHeld'
+    'stopGraceMs' | 'inputAckMs' | 'inputRetries' | 'inputRetryMs' | 'sleepHostHoldsLock'
   >
   lockWaitMs?: number
   simulators?: { supported?: boolean; pollMs?: number; idleMs?: number }
