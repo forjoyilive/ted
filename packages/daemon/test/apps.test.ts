@@ -85,6 +85,23 @@ async function start(logBytes?: number, hostStartMs?: number) {
 
 type Client = Awaited<ReturnType<typeof start>>
 
+test('Run App routes check the device caller before reporting a missing checkout', async () => {
+  const client = await start()
+  const route = '/runs/missing/apps'
+  const missing = { status: 404, body: { error: 'This Run has no checkout, so it has no Apps' } }
+  expect(await client.call('GET', route)).toEqual(missing)
+  expect(await client.call('GET', `${route}/widgets/Web/log`)).toEqual(missing)
+  for (const action of ['start', 'show', 'stop']) {
+    expect(await client.call('POST', `${route}/${action}`, { name: 'Web' })).toEqual(missing)
+  }
+  expect(
+    await client.call('POST', `${route}/device`, { action: 'screen', app: { name: 'Phone' } }),
+  ).toEqual({
+    status: 403,
+    body: { error: 'A Run can reach only its own Apps' },
+  })
+})
+
 async function selfSignedCertificate(): Promise<Record<string, string>> {
   const folder = await mkdtemp(path.join(scratch, 'tls-'))
   await execFileAsync('/usr/bin/openssl', [

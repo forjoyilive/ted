@@ -752,6 +752,51 @@ describe('Automations', () => {
     )
   })
 
+  test('a live Automation Run keeps its App declarations across a daemon restart', async () => {
+    await commitToOrigin(scratch, {
+      '.ted/workflow.yaml': [
+        'version: 1',
+        'order: [intake, work, merge]',
+        'repos:',
+        '  - name: widgets',
+        '    apps:',
+        '      - name: Web',
+        '        run: "node web.js"',
+      ].join('\n'),
+    })
+    const client = await startTed()
+    const automation = await create(client, {
+      checkout: true,
+      prompt: steps({ say: 'Holding' }, hold(), { endTurn: true }),
+    })
+    await client.ok('POST', `/automations/${automation.id}/run`)
+    const runId = await waitUntil(
+      async () => {
+        const id = (await history(client, automation.id))[0]?.runId
+        return id && (await said(client, id)).includes('Holding') ? id : undefined
+      },
+      'the Automation to start in its checkout',
+      30_000,
+    )
+    const route = `/runs/${runId}/apps`
+    const apps = await client.ok('GET', route)
+    expect(apps).toMatchObject([{ name: 'Web', repo: 'widgets' }])
+    await stopDaemonWithin(daemon)
+    daemon = undefined
+    const restarted = await startTed({ addFactory: false, resetSettings: false })
+    expect(await restarted.ok('GET', route)).toEqual(apps)
+    await release()
+    await waitForHistory(
+      restarted,
+      automation.id,
+      (rows) => rows[0]?.finishedAt !== undefined,
+      'the restored Run to finish',
+    )
+    await stopDaemonWithin(daemon)
+    daemon = undefined
+    expect(await readdir(tedPaths(home).automationRuns)).not.toContain(runId)
+  }, 90_000)
+
   test('missed firings are made up once when Ted starts again', async () => {
     let client = await startTed()
     const automation = await create(client, {

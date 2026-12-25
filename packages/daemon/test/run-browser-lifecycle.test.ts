@@ -51,3 +51,25 @@ test('an App that stops while the browser starts or opens it closes the browser'
   expect(browsers.opened('run-2')).toBeUndefined()
   await waitUntil(async () => ((await profiles()).length === 0 ? true : undefined), 'the profile')
 })
+
+test('shutdown cancels a pending browser launch and prevents reopening', async () => {
+  scratch = await mkdtemp(path.join(tmpdir(), 'ted-run-browser-shutdown-'))
+  const dir = path.join(scratch, 'browsers')
+  browsers = createRunBrowsers({
+    dir,
+    env: () => {
+      throw new Error('a cancelled launch must not start a helper')
+    },
+    lowPriority: () => false,
+  })
+  const request = { action: 'open' as const, app: { name: 'Web' } }
+  const opening = browsers.command('run-1', web, request)
+  browsers.closeAll()
+  await expect(opening).rejects.toThrow('The Run’s browser closed')
+  expect(browsers.opened('run-1')).toBeUndefined()
+  await expect(browsers.command('run-1', web, request)).rejects.toThrow('The Run’s browser closed')
+  await waitUntil(
+    async () => ((await readdir(dir)).length === 0 ? true : undefined),
+    'the cancelled profile to be removed',
+  )
+})

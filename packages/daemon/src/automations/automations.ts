@@ -46,7 +46,6 @@ import { redactSecrets } from '../redact.ts'
 import type { RunManager } from '../runs/run-manager.ts'
 import { runTurn } from '../runs/run-turn.ts'
 import type { Sandbox } from '../sandbox.ts'
-import type { StorageLocations } from '../storage-locations.ts'
 import type {
   AutomationTaskRecord,
   StoredAutomation,
@@ -65,7 +64,7 @@ import {
   runLimits,
   startGuard,
 } from '../tasks/queued-runs.ts'
-import type { Caller, CheckFailureInput, Tasks } from '../tasks/tasks.ts'
+import type { Caller, CheckFailureInput } from '../tasks/tasks.ts'
 import { messageOf } from '../text.ts'
 import { resolveAgentChoices } from '../workflow/agent-choices.ts'
 import { stageTitle } from '../workflow/workflow.ts'
@@ -79,7 +78,7 @@ import {
   sandboxSkipped,
   setupErrorSummary,
 } from './check-failures.ts'
-import { createCheckouts } from './checkout.ts'
+import type { Checkouts } from './checkout.ts'
 import { createAutomationDrafts } from './drafts.ts'
 import {
   createScheduledChecks,
@@ -103,10 +102,9 @@ export interface AutomationsOptions {
   banners: Banners
   workflows: Workflows
   queue: RunQueue
-  apps: Pick<Tasks, 'setRunAppOwner' | 'stopRunApps'>
-  reposDir: string
+  checkouts: Checkouts
+  reattached: Promise<void>
   sandbox: Sandbox
-  storageLocations?: StorageLocations
   env: () => NodeJS.ProcessEnv
   idle?: IdleTimer
   systemTimeZone?: () => string
@@ -258,17 +256,7 @@ export function createAutomations(options: AutomationsOptions): Automations {
     isClosed: () => closed,
     ready: () => pump(),
   })
-  const checkouts = createCheckouts({
-    home: options.home,
-    reposDir: options.reposDir,
-    store,
-    banners,
-    workflows,
-    sandbox: options.sandbox,
-    ...(options.storageLocations && { locations: options.storageLocations }),
-    env: options.env,
-    stopApps: (runId) => options.apps.stopRunApps(runId),
-  })
+  const { checkouts, reattached } = options
   const scheduledChecks =
     options.checkSlots && options.libraryDir !== undefined
       ? createScheduledChecks({
@@ -283,32 +271,9 @@ export function createAutomations(options: AutomationsOptions): Automations {
           ...(options.memory && { memory: options.memory }),
         })
       : undefined
-  const checkoutLive = (runId: string) => saved.firing(runId)?.state === 'started'
   const release = (runId: string) => {
     void checkouts.release(runId)
   }
-  const reattached = (async () => {
-    for (const firing of saved.firings()) {
-      if (firing.state !== 'started') continue
-      const automation = saved.get(firing.automationId)
-      const factory = automation && store.getFactory(automation.factoryId)
-      const agentCheckout = automation?.check !== undefined && firing.agentPhase === 'started'
-      if (!(automation?.checkout || agentCheckout) || !factory || !automation) continue
-      await checkouts.restore({
-        runId: firing.id,
-        automationId: automation.id,
-        name: automation.name,
-        factory,
-      })
-    }
-    await checkouts.sweep(checkoutLive)
-  })().catch((error: unknown) => console.error('couldn’t reattach Automation checkouts:', error))
-  options.apps.setRunAppOwner({
-    ready: reattached,
-    owns: (runId) => checkouts.get(runId) !== undefined,
-    live: (runId) => checkoutLive(runId) && store.getRun(runId)?.state !== 'finished',
-    appTask: (runId) => checkouts.appTask(runId),
-  })
 
   const factoryOf = (automation: StoredAutomation) => store.getFactory(automation.factoryId)
   const live = () => {
@@ -2036,6 +2001,7 @@ export function createAutomations(options: AutomationsOptions): Automations {
       limits.close()
       releaseIdle?.()
       releaseIdle = undefined
+      await checkouts.waitForReleases()
     },
   }
 

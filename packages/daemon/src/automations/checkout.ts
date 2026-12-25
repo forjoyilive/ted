@@ -52,8 +52,28 @@ export interface Checkouts {
   get(runId: string): Checkout | undefined
   appTask(runId: string): Promise<AppTask>
   release(runId: string): Promise<void>
+  waitForReleases(): Promise<void>
   sweep(keep: (runId: string) => boolean): Promise<void>
   forget(automationId: string): Promise<void>
+}
+
+export async function reattachCheckouts(store: TedStore, checkouts: Checkouts): Promise<void> {
+  const saved = store.automations
+  const checkoutLive = (runId: string) => saved.firing(runId)?.state === 'started'
+  for (const firing of saved.firings()) {
+    if (firing.state !== 'started') continue
+    const automation = saved.get(firing.automationId)
+    const factory = automation && store.getFactory(automation.factoryId)
+    const agentCheckout = automation?.check !== undefined && firing.agentPhase === 'started'
+    if (!(automation?.checkout || agentCheckout) || !factory || !automation) continue
+    await checkouts.restore({
+      runId: firing.id,
+      automationId: automation.id,
+      name: automation.name,
+      factory,
+    })
+  }
+  await checkouts.sweep(checkoutLive)
 }
 
 export function createCheckouts(options: {
@@ -232,6 +252,9 @@ export function createCheckouts(options: {
       })().finally(() => releasing.delete(runId))
       releasing.set(runId, done)
       return done
+    },
+    async waitForReleases() {
+      while (releasing.size > 0) await Promise.all(releasing.values())
     },
     async forget(automationId) {
       await files

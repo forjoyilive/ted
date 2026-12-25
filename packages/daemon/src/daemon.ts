@@ -16,9 +16,11 @@ import { effectiveTimeZone, requestSnoozePresets } from '@ted/protocol/time'
 import { createAgentAvailability } from './agent-availability.ts'
 import { createAgents } from './agents/index.ts'
 import type { Apps } from './apps/apps.ts'
+import { createRunApps } from './apps/run-apps.ts'
 import { type AsanaOptions, createAsana } from './asana/asana.ts'
 import { createAttachments } from './attachments.ts'
 import { createAutomations } from './automations/automations.ts'
+import { createCheckouts, reattachCheckouts } from './automations/checkout.ts'
 import { createBanners } from './banners.ts'
 import { createBusyHold } from './busy.ts'
 import { createChatArchiveCleanup } from './chat-expiry.ts'
@@ -606,7 +608,37 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
             coordinators?.deliveryAllowed(runId, admitted) === true),
       })
       let plans: Plans | undefined
-      const tasks = createTasks({
+      const checkouts = createCheckouts({
+        home: paths.home,
+        reposDir: paths.repos,
+        store,
+        banners,
+        workflows,
+        sandbox,
+        locations,
+        env: environment.current,
+        stopApps: (id) => runApps.stopAll(id),
+      })
+      // Recovery may release stale checkouts. Their Apps must be wired before the sweep starts.
+      const reattached = Promise.resolve()
+        .then(() => reattachCheckouts(store, checkouts))
+        .catch((error: Error) => console.error('couldn’t reattach Automation checkouts:', error))
+      const automationUploads = new Set<string>()
+      const saveAttachment = (file: string, name: string, mediaType: string) =>
+        attachments.saveFile(file, name, mediaType)
+      const runApps = createRunApps({
+        store,
+        checkouts,
+        ready: reattached,
+        apps: () => apps,
+        dir: path.join(paths.home, 'browsers'),
+        env: environment.current,
+        automationUploads,
+        saveAttachment,
+      })
+      const { tasks, apps } = createTasks({
+        runApps,
+        automationUploads,
         storageLocations: locations,
         testReportingEnv: async (task, checkRunId, position, supported) => {
           const registration = await new DaemonClient(info, token, {
@@ -712,7 +744,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           ...(avdmanagerBin && { avdmanager: avdmanagerBin }),
           ...options.emulators,
         },
-        saveAttachment: (file, name, mediaType) => attachments.saveFile(file, name, mediaType),
+        saveAttachment,
         checkSlots,
         sandbox,
       })
@@ -738,7 +770,8 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
       const automationOptions = options.automations ?? {}
       const automations = createAutomations({
         home: paths.home,
-        storageLocations: locations,
+        checkouts,
+        reattached,
         store,
         runs,
         agents,
@@ -746,8 +779,6 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         banners,
         workflows,
         queue: tasks,
-        apps: tasks,
-        reposDir: paths.repos,
         sandbox,
         env: environment.current,
         checkSlots,
@@ -1318,6 +1349,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
         runs,
         conversations,
         tasks,
+        runApps,
         banners,
         workflows,
         health,
@@ -1364,6 +1396,7 @@ export async function startDaemon(options: DaemonOptions): Promise<RunningDaemon
           health.close()
           await integrations.close()
           await factories.close()
+          runApps.close()
           await tasks.close()
           await runs.close()
           await shellsClosed
