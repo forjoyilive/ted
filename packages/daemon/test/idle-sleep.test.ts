@@ -471,7 +471,6 @@ test('an exit record before lock release still allows chat to time out and clean
   let checked = false
   const client = await start({
     stopGraceMs: 3_000,
-    wakeTimeoutMs: 3_000,
     sleepHostHoldsLock: async (lock, pid) => {
       checked = true
       return allow && holdsLock(lock, pid)

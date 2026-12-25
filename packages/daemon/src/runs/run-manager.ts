@@ -37,7 +37,6 @@ import {
   piSandboxQuestion,
   runTokenEnv,
 } from '@ted/protocol'
-import { isInteger, isObject, parseJson } from '@ted/protocol/parse'
 import { chatToolPolicy } from '@ted/protocol/run'
 import { AgentDisabledError } from '../agent-eligibility.ts'
 import {
@@ -92,6 +91,7 @@ import { parsedOutput } from './parsed-output.ts'
 import { piFilesText } from './pi-files.ts'
 import { piSandboxScope } from './pi-sandbox.ts'
 import { createRunOutput, type RunOutputReader } from './run-output.ts'
+import { createSleepingRuns } from './sleeping-runs.ts'
 
 const hostMain = fileURLToPath(new URL('./host/main.ts', import.meta.url))
 const defaultCli = fileURLToPath(new URL('../../../cli/src/main.ts', import.meta.url))
@@ -109,9 +109,7 @@ export interface RunManagerOptions {
   env?: () => NodeJS.ProcessEnv
   oldestHost?: number
   stopGraceMs?: number
-  wakeTimeoutMs?: number
   sleepHostHoldsLock?: typeof holdsLock
-  onWakeHeld?: () => void
   inputAckMs?: number
   inputRetries?: number
   inputRetryMs?: number
@@ -268,7 +266,6 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
   const stoppedOutsideUntold: { runId: string; at: string | undefined }[] = []
   const outdated = new Set<string>()
   const replacing = new Set<string>()
-  const asleep = new Map<string, Resting>()
   const launchEnvs = new Map<string, Record<string, string>>()
   let envSource: RunEnvSource | undefined
   const dispatching = new Map<string, number>()
@@ -397,84 +394,48 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
         stopRequested.delete(runId)
         if (watching && memoryWatches.get(runId) === watching) memoryWatches.delete(runId)
         void watching?.finish()
-        endRest(runId)
+        sleeping.endRest(runId)
         stirred.delete(runId)
         release?.()
       })
     following.set(runId, done)
   }
 
-  function rest(runId: string, inputFrom: number, pid?: number): AbortSignal {
-    const gone = new AbortController()
-    if (pid === undefined) gone.abort()
-    asleep.set(runId, {
-      inputFrom,
-      wake: false,
-      failures: 0,
-      retryAt: 0,
-      waiters: new Set(),
-      hostGone: gone,
-      pid,
-    })
-    replacing.add(runId)
-    store.setRunAsleep(runId, true)
-    return gone.signal
-  }
-
-  function restFromMarker(runId: string, inputFrom: number): void {
-    const run = store.getRun(runId)
-    if (run?.state !== 'idle' || run.sessionId === undefined || !sleepKind(run, store)) {
-      rmSync(runFiles(path.join(runsDir, runId)).asleep, { force: true })
-      return
-    }
-    rest(runId, inputFrom)
-    let size = 0
-    try {
-      size = statSync(runFiles(path.join(runsDir, runId)).input).size
-    } catch {}
-    const resting = asleep.get(runId)
-    if (resting && size > inputFrom) resting.wake = true
-  }
-
-  function endRest(runId: string): void {
-    const resting = asleep.get(runId)
-    if (!resting) return
-    asleep.delete(runId)
-    resting.hostGone.abort()
-    tellObservers(runId, (observer, ended) => observer.woke?.(ended))
-    const stopped = new RequestError(409, 'The Run stopped before its agent started again')
-    for (const waiter of resting.waiters) waiter.reject(stopped)
-    if (store.getRun(runId)?.state === 'finished') {
-      rmSync(runFiles(path.join(runsDir, runId)).asleep, { force: true })
-      store.setRunAsleep(runId, false)
-    }
-  }
-
-  async function wakeAsked(resting: Resting, signal: AbortSignal): Promise<void> {
-    for (;;) {
-      signal.throwIfAborted()
-      if (resting.wake && envSource !== undefined && Date.now() >= resting.retryAt) {
-        if (store.newWorkHold() === undefined) return
-        options.onWakeHeld?.()
+  const sleeping = createSleepingRuns({
+    runsDir,
+    pollMs,
+    stopGraceMs,
+    now: Date.now,
+    sleep,
+    isLockHeld,
+    holdsLock,
+    confirmOwner: options.sleepHostHoldsLock ?? holdsLock,
+    parentOf,
+    hostExited,
+    signal,
+    oneLine,
+    shuttingDown: () => shuttingDown,
+    closed: () => closed,
+    refuseWhileShuttingDown,
+    canRestore(runId) {
+      const run = store.getRun(runId)
+      return run?.state === 'idle' && run.sessionId !== undefined && !!sleepKind(run, store)
+    },
+    finished: (runId) => store.getRun(runId)?.state === 'finished',
+    envReady: () => envSource !== undefined,
+    newWorkHold: () => store.newWorkHold(),
+    stateChanged(runId, state) {
+      if (state === 'asleep') replacing.add(runId)
+      if (state === 'awake') {
+        stirred.add(runId)
+        outdated.delete(runId)
       }
-      await sleep(pollMs)
-    }
-  }
-
-  function refuseWake(): void {
-    refuseWhileShuttingDown()
-    const hold = store.newWorkHold()
-    if (hold !== undefined)
-      throw new RequestError(409, `Ted isn’t starting agents right now: ${hold}`)
-  }
-
-  function wake(runId: string): Promise<void> {
-    const resting = asleep.get(runId)
-    if (!resting) return Promise.resolve()
-    refuseWake()
-    resting.wake = true
-    return new Promise((resolve, reject) => resting.waiters.add({ resolve, reject }))
-  }
+      store.setRunAsleep(runId, state === 'asleep')
+    },
+    woke: (runId) => tellObservers(runId, (observer, run) => observer.woke?.(run)),
+    wakeFailed: (runId, count, message) =>
+      tellObservers(runId, (observer, run) => observer.wakeFailed?.(run, count, message)),
+  })
 
   async function followHostLog(
     runId: string,
@@ -482,8 +443,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     signal: AbortSignal,
   ): Promise<void> {
     const files = runFiles(path.join(runsDir, runId))
-    const marker = revived ? undefined : restingFrom(files)
-    if (marker && !isLockHeld(files.lock)) restFromMarker(runId, marker.inputFrom)
+    const finishRecovery = revived ? undefined : sleeping.recover(runId)
     const held = heldRead(files)
     if (held !== undefined) store.holdRunOutput(runId, held)
     let offset = store.runReadOffset(runId)
@@ -497,14 +457,8 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     let reconciled = false
     const last = await lastStartRecord(path.join(runsDir, runId))
     if (last?.permissions !== undefined) store.setRunPermissions(runId, last.permissions)
-    if (marker && !asleep.has(runId)) {
-      for (let waited = 0; isLockHeld(files.lock) && waited < stopGraceMs; waited += pollMs) {
-        await sleep(pollMs)
-      }
-      if (isLockHeld(files.lock)) rmSync(files.asleep, { force: true })
-      else restFromMarker(runId, marker.inputFrom)
-    }
-    if (last !== undefined && !(last.v >= oldestHost) && !asleep.has(runId)) {
+    if (finishRecovery) await finishRecovery()
+    if (last !== undefined && !(last.v >= oldestHost) && !sleeping.has(runId)) {
       outdated.add(runId)
       if (store.getRun(runId)?.state === 'idle') void replaceWhenIdle(runId)
     }
@@ -541,13 +495,9 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
         commitBatch(runId, { ...batch, records: kept }, false, generation)
         offset = batch.toOffset
         if (exited || hostGone) {
-          const sleepingPid = asleep.get(runId)?.pid
-          if (sleepingPid !== undefined) {
-            // The exit record precedes lock release. Another process can acquire it before we poll.
-            while (!hostGone && isLockHeld(files.lock) && !hostExited(sleepingPid)) {
-              if (signal.aborted || closed) break
-              await sleep(pollMs)
-            }
+          const waiting = sleeping.waitForHost(runId, hostGone, signal)
+          if (waiting) {
+            await waiting
             if (signal.aborted && !stopRequested.has(runId)) return
           } else {
             for (let waited = 0; isLockHeld(files.lock) && waited < stopGraceMs; waited += pollMs) {
@@ -557,51 +507,30 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
           const run = store.getRun(runId)
           if (!run) return
           let spawned: ReturnType<typeof spawnHost> | undefined
-          const resting = asleep.get(runId)
-          if (resting && run.state !== 'idle') resting.wake = true
-          resting?.hostGone.abort()
+          const launch = async (inputFrom?: number) => {
+            try {
+              await untilCanceled(
+                withRunPermissions(store, run, async () => {
+                  signal.throwIfAborted()
+                  const before = await startRecordCount(path.join(runsDir, runId))
+                  signal.throwIfAborted()
+                  const env = await prepareReplacement(runId, signal, inputFrom)
+                  signal.throwIfAborted()
+                  spawned = spawnHost(path.join(runsDir, runId), env)
+                  const host = spawned
+                  await waitForStart(runId, before, () => killSpawnedHostGroup(host), signal)
+                }),
+                signal,
+              )
+            } catch (error) {
+              if (!signal.aborted) spawned = undefined
+              throw error
+            }
+          }
           try {
-            for (;;) {
-              if (resting) await wakeAsked(resting, signal)
-              try {
-                await untilCanceled(
-                  withRunPermissions(store, run, async () => {
-                    signal.throwIfAborted()
-                    const before = await startRecordCount(path.join(runsDir, runId))
-                    signal.throwIfAborted()
-                    const env = await prepareReplacement(runId, signal, resting?.inputFrom)
-                    signal.throwIfAborted()
-                    spawned = spawnHost(path.join(runsDir, runId), env)
-                    const host = spawned
-                    await waitForStart(runId, before, () => killSpawnedHostGroup(host), signal)
-                  }),
-                  signal,
-                )
-                break
-              } catch (error) {
-                if (!resting || signal.aborted) throw error
-                console.error(`couldn’t start Run ${runId}’s agent again; trying later:`, error)
-                spawned = undefined
-                resting.failures += 1
-                resting.retryAt = Date.now() + Math.min(60_000, stopGraceMs * resting.failures)
-                const failure = error instanceof Error ? error : new Error(String(error))
-                for (const waiter of resting.waiters) waiter.reject(failure)
-                resting.waiters.clear()
-                const failures = resting.failures
-                tellObservers(runId, (observer, failed) =>
-                  observer.wakeFailed?.(failed, failures, failure.message),
-                )
-              }
-            }
-            if (resting) {
-              rmSync(files.asleep, { force: true })
-              stirred.add(runId)
-              asleep.delete(runId)
-              outdated.delete(runId)
-              store.setRunAsleep(runId, false)
-              for (const waiter of resting.waiters) waiter.resolve()
-              tellObservers(runId, (observer, awake) => observer.woke?.(awake))
-            }
+            if (sleeping.has(runId))
+              await sleeping.resume(runId, run.state === 'idle', signal, launch)
+            else await launch()
           } catch (error) {
             if (!signal.aborted) throw error
             if (!stopRequested.has(runId)) return
@@ -912,7 +841,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
   async function prepareReplacement(
     runId: string,
     signal: AbortSignal,
-    restingFrom?: number,
+    sleepInputFrom?: number,
   ): Promise<NodeJS.ProcessEnv> {
     signal.throwIfAborted()
     const run = store.getRun(runId)
@@ -924,7 +853,9 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       launchEnvs.get(runId) ??
       rememberEnv(
         runId,
-        restingFrom === undefined ? await readRunEnv(files.env) : ((await envSource?.(run)) ?? {}),
+        sleepInputFrom === undefined
+          ? await readRunEnv(files.env)
+          : ((await envSource?.(run)) ?? {}),
       )
     signal.throwIfAborted()
     const launch = agents.get(run.agent).launch({
@@ -944,7 +875,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       (info) => info.size,
       () => 0,
     )
-    const inputFrom = Math.min(restingFrom ?? inputSize, inputSize)
+    const inputFrom = Math.min(sleepInputFrom ?? inputSize, inputSize)
     signal.throwIfAborted()
     const sandbox = await launchSandbox(run.agent, run.id, run.taskId, run.cwd, permissions)
     signal.throwIfAborted()
@@ -1187,15 +1118,13 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     const runDir = path.join(runsDir, runId)
     const run = store.getRun(runId)
     if (!run || run.state === 'finished') throw new Error(`no live Run ${runId}`)
-    const resting = asleep.get(runId)
-    if (resting) {
+    if (sleeping.has(runId)) {
       if (!canDispatch()) return false
       if (messages.some(({ id }) => store.isImmediatePhoneMessage(id))) {
-        refuseWhileShuttingDown()
-        resting.wake = true
+        sleeping.requestWake(runId)
         return false
       }
-      await wake(runId)
+      await sleeping.wake(runId)
     }
     stirred.add(runId)
     const agent = agents.get(run.agent)
@@ -1321,67 +1250,6 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     return true
   }
 
-  async function finishSleep(
-    runId: string,
-    lock: string,
-    pid: number,
-    agent: number | undefined,
-    gone: AbortSignal,
-  ): Promise<void> {
-    const started = Date.now()
-    const pending = () => !shuttingDown && !gone.aborted && isLockHeld(lock)
-    while (Date.now() - started < stopGraceMs && pending()) await sleep(pollMs)
-    if (!pending()) return
-    const host = `Run ${runId}’s host (PID ${pid})`
-    console.warn(oneLine(`${host} still holds its lock after ${Date.now() - started} ms`))
-    const confirm = options.sleepHostHoldsLock ?? holdsLock
-    let delay = pollMs
-    let warned = false
-    while (pending()) {
-      const owned = await confirm(lock, pid)
-      if (!pending()) return
-      if (owned) {
-        const child = agent !== undefined && (await parentOf(agent)) === pid
-        if (!pending()) return
-        if (child) signal(agent, 'SIGKILL')
-        signal(pid, 'SIGKILL')
-      } else if (!warned) {
-        console.warn(
-          oneLine(`Couldn’t confirm ${host} owns the lock. Retrying without signaling it.`),
-        )
-        warned = true
-      }
-      await sleep(delay)
-      delay = Math.min(delay * 2, 2_000)
-    }
-  }
-
-  async function wakeForInput(runId: string): Promise<void> {
-    stirred.add(runId)
-    const resting = asleep.get(runId)
-    if (!resting) return
-    const gone = resting.hostGone.signal
-    if (!gone.aborted) {
-      await new Promise<void>((resolve, reject) => {
-        const ready = () => {
-          clearTimeout(timer)
-          resolve()
-        }
-        const timer = setTimeout(() => {
-          gone.removeEventListener('abort', ready)
-          reject(
-            new RequestError(
-              409,
-              'The previous agent is still stopping. Your message wasn’t sent. Try again shortly.',
-            ),
-          )
-        }, options.wakeTimeoutMs ?? 20_000)
-        gone.addEventListener('abort', ready, { once: true })
-      })
-    }
-    resting.wake = true
-  }
-
   function inputQuiet(runId: string, since: number): boolean {
     try {
       return statSync(runFiles(path.join(runsDir, runId)).input).mtimeMs <= since
@@ -1403,7 +1271,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       following.has(runId) &&
       !replacing.has(runId) &&
       !outdated.has(runId) &&
-      !asleep.has(runId) &&
+      !sleeping.has(runId) &&
       !dispatching.has(runId) &&
       !stirred.has(runId) &&
       !stopRequested.has(runId) &&
@@ -1594,10 +1462,10 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       const signal = launchStops.get(runId)?.signal
       if (!signal) throw new Error(`Run ${runId} has no live launch controller`)
       signal.throwIfAborted()
-      if (asleep.has(runId)) {
-        refuseWake()
+      if (sleeping.has(runId)) {
+        sleeping.refuseWake()
         const restarted = store.restartRun(runId, flags)
-        await wake(runId)
+        await sleeping.wake(runId)
         return store.getRun(runId) ?? restarted
       }
       const runDir = path.join(runsDir, runId)
@@ -1658,30 +1526,13 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     async sleep(runId, quietSince) {
       if (!maySleep(runId, quietSince)) return false
       const runDir = path.join(runsDir, runId)
-      const files = runFiles(runDir)
       const start = await startRecord(runDir)
       if (!start) return false
       const pid = await hostPid(runDir, start)
       const agentPid = (await lastStartRecord(runDir))?.agentPid ?? undefined
-      const agent =
-        agentPid !== undefined && (await parentOf(agentPid)) === pid ? agentPid : undefined
-      if (!(await holdsLock(files.lock, pid)) || !maySleep(runId, quietSince)) return false
-      let inputFrom = 0
-      try {
-        inputFrom = statSync(files.input).size
-      } catch {}
-      const temporary = `${files.asleep}.tmp`
-      rmSync(temporary, { force: true })
-      writeFileSync(temporary, JSON.stringify({ inputFrom }), { mode: 0o600, flag: 'wx' })
-      renameSync(temporary, files.asleep)
-      const gone = rest(runId, inputFrom, pid)
-      signal(pid, 'SIGTERM')
-      void finishSleep(runId, files.lock, pid, agent, gone).catch((error: Error) =>
-        console.error(`couldn’t end Run ${runId}’s host:`, oneLine(error.message)),
-      )
-      return true
+      return sleeping.putToSleep(runId, pid, agentPid, () => maySleep(runId, quietSince))
     },
-    asleep: (runId) => asleep.has(runId),
+    asleep: (runId) => sleeping.has(runId),
     lastHeard: (runId) => heard.get(runId),
     async dispatch(runId, messages, steer, canDispatch, options) {
       dispatching.set(runId, (dispatching.get(runId) ?? 0) + 1)
@@ -1734,7 +1585,8 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       const run = store.getRun(runId)
       if (!run) throw new Error(`no Run ${runId}`)
       const sent = await forAgent(run.agent, runId, run.taskId, text, files)
-      await wakeForInput(runId)
+      stirred.add(runId)
+      await sleeping.wakeForInput(runId)
       await appendFile(input, `${agents.get(run.agent).message(text, sent)}\n`, {
         mode: 0o600,
       })
@@ -1746,7 +1598,8 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
       const sent = await Promise.all(
         texts.map((text) => forAgent(run.agent, runId, run.taskId, text)),
       )
-      await wakeForInput(runId)
+      stirred.add(runId)
+      await sleeping.wakeForInput(runId)
       await appendFile(
         runFiles(path.join(runsDir, runId)).input,
         texts.map((text, i) => `${agent.steer(text, sent[i])}\n`).join(''),
@@ -1756,7 +1609,7 @@ export async function startRunManager(options: RunManagerOptions): Promise<RunMa
     async interrupt(runId) {
       const run = store.getRun(runId)
       if (!run) throw new Error(`no Run ${runId}`)
-      if (asleep.has(runId)) return
+      if (sleeping.has(runId)) return
       await appendFile(
         runFiles(path.join(runsDir, runId)).input,
         agents
@@ -1935,34 +1788,6 @@ async function hostPid(
 ): Promise<number> {
   const written = Number(await readFile(runFiles(runDir).pid, 'utf8').catch(() => ''))
   return Number.isInteger(written) && written > 0 ? written : first.hostPid
-}
-
-interface Resting {
-  inputFrom: number
-  wake: boolean
-  failures: number
-  retryAt: number
-  waiters: Set<{ resolve: () => void; reject: (error: Error) => void }>
-  pid: number | undefined
-  hostGone: AbortController
-}
-
-function restingFrom(files: ReturnType<typeof runFiles>): { inputFrom: number } | undefined {
-  let fd: number | undefined
-  try {
-    fd = openSync(files.asleep, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    const info = fstatSync(fd)
-    if (!info.isFile() || info.size > 1024) return undefined
-    const bytes = Buffer.alloc(info.size)
-    readSync(fd, bytes, 0, info.size, 0)
-    const marker = parseJson(bytes.toString('utf8'))
-    const inputFrom = isObject(marker) ? marker.inputFrom : undefined
-    return isInteger(inputFrom) && inputFrom >= 0 ? { inputFrom } : undefined
-  } catch {
-    return undefined
-  } finally {
-    if (fd !== undefined) closeSync(fd)
-  }
 }
 
 export async function currentHostPid(runDir: string): Promise<number | undefined> {
