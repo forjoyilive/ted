@@ -10,6 +10,7 @@
   --surface-inset: light-dark(#f1f1ed, #262624);
   --surface-hover: light-dark(#fbfbf9, #20201f);
   --surface-selected: light-dark(#f3f3f0, #2a2a28);
+  --surface-raised-selected: light-dark(#f3f3f0, #454540);
   --surface-neutral: light-dark(#efeee9, #2c2c2a);
   --surface-inverse: light-dark(#1c1c1a, #3a3a37);
   --surface-scrim: light-dark(#1c1c1a52, #0000008f);
@@ -28,6 +29,8 @@
   --text-tertiary: light-dark(#61605b, #adaba4);
   --text-caption: light-dark(#676560, #a3a19a);
   --text-muted: light-dark(#6c6b65, #96948d);
+  --text-on-raised-selected-caption: light-dark(#676560, #c2c0b9);
+  --text-on-raised-selected-muted: light-dark(#6c6b65, #b5b3ac);
   --text-faint: light-dark(#8a8985, #767570);
   --text-on-accent: light-dark(#ffffff, #ffffff);
   --text-on-accent-muted: light-dark(#e0e5ff, #f7fbff);

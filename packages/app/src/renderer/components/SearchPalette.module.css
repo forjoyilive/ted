@@ -113,7 +113,9 @@
 }
 
 .option[aria-selected='true'] {
-  background: var(--surface-selected);
+  --text-caption: var(--text-on-raised-selected-caption);
+  --text-muted: var(--text-on-raised-selected-muted);
+  background: var(--surface-raised-selected);
 }
 
 .ref {
