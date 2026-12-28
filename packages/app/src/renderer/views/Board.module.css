@@ -122,6 +122,8 @@
 }
 
 .card {
+  --status-chip-max-width: 100%;
+  --status-chip-white-space: normal;
   position: relative;
   box-sizing: border-box;
   display: flex;
