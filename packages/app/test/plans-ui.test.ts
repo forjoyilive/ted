@@ -149,6 +149,29 @@ describe('Planning chats', () => {
     expect(await roundCard.evaluate((el) => el.closest('[data-scroller]') !== null)).toBe(true)
     await chat.getByRole('navigation', { name: 'Requests waiting for you' }).waitFor()
 
+    const listHeader = window.getByRole('region', { name: 'Agent chats' }).locator('header')
+    const chatHeader = chat.locator('header').first()
+    for (const [width, height] of [
+      [900, 560],
+      [1280, 768],
+    ] as const) {
+      await window.setViewportSize({ width, height })
+      await expect.poll(() => window.evaluate(() => globalThis.innerWidth)).toBe(width)
+      for (const header of [listHeader, chatHeader]) {
+        await header.waitFor()
+        expect(await header.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      }
+      for (const button of [
+        listHeader.getByRole('button', { name: 'New chat' }),
+        chatHeader.getByRole('button', { name: 'Plan notebook sharing' }),
+        chatHeader.getByRole('button', { name: 'Stop', exact: true }),
+        chatHeader.getByRole('button', { name: 'Archive', exact: true }),
+        chatHeader.getByRole('button', { name: 'Chat actions' }),
+      ]) {
+        await button.click({ trial: true })
+      }
+    }
+
     await sidebar(window)
       .getByRole('button', { name: /^Inbox/ })
       .click()

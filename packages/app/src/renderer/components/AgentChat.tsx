@@ -60,29 +60,32 @@ export function AgentChat({
         <header className={styles.header} {...contextMenu(openMenu)}>
           <div className={styles.titleRow}>
             <TitleEditor current={title} renameSignal={controls.renameSignal} onRename={onRename} />
-            <StatusChip tone={chip.tone} {...(chip.glyph && { glyph: chip.glyph })}>
-              {chip.label}
-            </StatusChip>
-            <span className={styles.spacer} />
-            {state.stoppable && (
-              <Button disabled={busy} onClick={() => perform('stop')}>
-                Stop
-              </Button>
-            )}
-            {!state.archived && (
-              <Button disabled={busy} onClick={() => perform('archive')}>
-                Archive
-              </Button>
-            )}
-            <ActionButton
-              type="button"
-              className={styles.more}
-              aria-label="Chat actions"
-              aria-haspopup="menu"
-              onClick={(event) => openMenu(buttonPosition(event.currentTarget))}
-            >
-              <MoreIcon />
-            </ActionButton>
+            <div className={styles.status}>
+              <StatusChip tone={chip.tone} {...(chip.glyph && { glyph: chip.glyph })}>
+                {chip.label}
+              </StatusChip>
+            </div>
+            <div className={styles.actions}>
+              {state.stoppable && (
+                <Button disabled={busy} onClick={() => perform('stop')}>
+                  Stop
+                </Button>
+              )}
+              {!state.archived && (
+                <Button disabled={busy} onClick={() => perform('archive')}>
+                  Archive
+                </Button>
+              )}
+              <ActionButton
+                type="button"
+                className={styles.more}
+                aria-label="Chat actions"
+                aria-haspopup="menu"
+                onClick={(event) => openMenu(buttonPosition(event.currentTarget))}
+              >
+                <MoreIcon />
+              </ActionButton>
+            </div>
           </div>
           <p className={styles.meta}>{meta}</p>
           {shownAlert !== undefined && (

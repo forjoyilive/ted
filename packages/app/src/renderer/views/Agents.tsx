@@ -228,7 +228,6 @@ export function AgentsView({
     <ListPane className={`${views.pane} ${views.listPane}`} aria-label="Agent chats">
       <header className={styles.listHeader}>
         <h1 className={views.listTitle}>Agents</h1>
-        <span className={styles.spacer} />
         <MenuButton label="Display" icon={<DisplayIcon />}>
           {(close) => (
             <>
