@@ -8,7 +8,9 @@
   font-size: var(--text-12);
   font-weight: var(--weight-medium);
   line-height: 1.45;
-  white-space: nowrap;
+  max-width: var(--status-chip-max-width, none);
+  white-space: var(--status-chip-white-space, nowrap);
+  overflow-wrap: anywhere;
 }
 
 .tall {

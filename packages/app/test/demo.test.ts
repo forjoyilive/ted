@@ -75,7 +75,7 @@ test('opens the populated demo and reuses it when reopened', async () => {
   let window = await loadedWindow(app)
   let nav = window.getByRole('navigation', { name: 'Sidebar' })
   await nav.waitFor({ timeout: 180_000 })
-  await nav.getByRole('button', { name: 'Garden', exact: true }).click()
+  await nav.getByRole('button', { name: /^Garden\b/ }).click()
   const gardenViews = nav
     .getByRole('article', { name: 'Garden', exact: true })
     .getByRole('button', { name: 'Views', exact: true })
@@ -86,6 +86,14 @@ test('opens the populated demo and reuses it when reopened', async () => {
     .getByRole('region', { name: 'Backlog', exact: true })
     .getByText('Add keyboard hints to the editor')
     .waitFor()
+  const card = window.getByRole('article', { name: /Check the export filename on Windows/ })
+  const paused = card.getByText('Paused · Codex isn’t signed in', { exact: true })
+  await paused.waitFor()
+  const cardRight = await card.evaluate((element) => element.getBoundingClientRect().right)
+  expect(await paused.evaluate((element) => element.getBoundingClientRect().right)).toBeLessThan(
+    cardRight,
+  )
+  expect(await paused.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   const manifest = JSON.parse(await readFile(path.join(home, 'demo.json'), 'utf8'))
   console.log(
     `Demo prepared and opened in ${Date.now() - started} ms; scenarios ${manifest.elapsedMs} ms`,
@@ -97,7 +105,7 @@ test('opens the populated demo and reuses it when reopened', async () => {
   nav = window.getByRole('navigation', { name: 'Sidebar' })
   await nav.waitFor()
   expect(await readFile(path.join(home, 'demo.json'), 'utf8')).toBe(before)
-  await nav.getByRole('button', { name: 'Garden', exact: true }).waitFor()
+  await nav.getByRole('button', { name: /^Garden\b/ }).waitFor()
   const info = await readDaemonInfo(home)
   expect(info).toBeDefined()
   if (info) await verifyDemo(new DaemonClient(info, info.token))
