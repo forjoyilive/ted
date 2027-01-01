@@ -307,11 +307,12 @@ test('watch observes note timestamps in the public Task snapshot', async () => {
   const cursor = peers.list(caller).cursor
   const controller = new AbortController()
   const pending = peers.watch(caller, cursor, 1, controller.signal)
-  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-01T00:00:00Z') })
+  const commentTime = new Date(Date.now() + 60 * 60 * 1000)
+  vi.useFakeTimers({ toFake: ['Date'], now: commentTime })
   try {
     store.postComment({ taskId: recipient, body: 'Coordination note', author: { kind: 'ted' } })
     expect((await pending).tasks.find((t) => t.id === recipient)?.updatedAt).toBe(
-      '2027-01-01T00:00:00.000Z',
+      commentTime.toISOString(),
     )
   } finally {
     controller.abort()
