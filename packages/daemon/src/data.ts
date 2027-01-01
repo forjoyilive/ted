@@ -8,6 +8,7 @@ import type {
   RestoreBackupResult,
 } from '@ted/protocol'
 import { tedPaths } from '@ted/protocol'
+import type { RunApps } from './apps/run-apps.ts'
 import type { Automations } from './automations/automations.ts'
 import { type Backups, compareVersions, createBackups, displayPath } from './backups.ts'
 import type { Banners } from './banners.ts'
@@ -62,6 +63,7 @@ export interface Services {
   coordinators: Coordinators
   plans: Plans
   runs: RunManager
+  runApps: RunApps
   tasks: Tasks
   banners: Banners
   workflows: Workflows

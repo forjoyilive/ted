@@ -38,7 +38,7 @@ const pngSize = (data: Buffer) => ({ width: data.readUInt32BE(16), height: data.
 
 const browser = (...args: string[]) => ({ run: ['ted', 'browser', ...args] })
 
-async function setUp(apps?: string[]) {
+async function setUp(desk?: { apps: string[]; reads: string[] }) {
   const { home, cleanup } = await makeTempHome()
   const scratch = await mkdtemp(path.join(tmpdir(), 'ted-run-browser-'))
   process.env.TED_ELECTRON_BIN = resolveElectron()
@@ -55,11 +55,12 @@ async function setUp(apps?: string[]) {
   await commitToOrigin(scratch, {
     '.ted/workflow.yaml': [
       'version: 1',
+      `sandbox_reads: ${JSON.stringify(desk?.reads ?? [stubApp])}`,
       'order: [intake, work, merge]',
       'repos:',
       '  - name: widgets',
       '    apps:',
-      ...(apps ?? [
+      ...(desk?.apps ?? [
         '      - name: Web',
         '        kind: web',
         `        run: "'${process.execPath}' '${stubApp}'"`,
@@ -159,7 +160,10 @@ test('an Automation Run drives its web App in a headless browser, at a narrow wi
     (t) => JSON.parse(t) as { code: number; stdout: string; stderr: string },
   )
   expect(results.slice(0, 9).map((r) => [r.code, r.stderr])).toEqual(
-    Array.from({ length: 9 }, () => [0, '']),
+    Array.from({ length: 9 }, (_, i) => [
+      0,
+      i === 0 ? expect.stringMatching(/^(?:Starting Web…\n)?$/) : '',
+    ]),
   )
   expect(results[4]?.stdout).toContain('Second page')
   expect(results[6]?.stdout).toContain('Attach with ted task create --attach')
@@ -177,6 +181,7 @@ test('an Automation Run drives its web App in a headless browser, at a narrow wi
     'GET',
     `/attachments/${shots[0]?.hash}/${encodeURIComponent('Web screenshot.png')}`,
   )
+  expect(await ok('GET', `/runs/${runId}/browser/captures/${shots[0]?.hash}`)).toEqual(bytes)
   const { width, height } = pngSize(Buffer.from(bytes.data, 'base64'))
   expect({ width, height }).toEqual({ width: 390, height: 844 })
 })
@@ -233,7 +238,10 @@ test('an Audit files one Backlog Task with its screenshot, and a second Audit of
       (t) => JSON.parse(t) as { code: number; stdout: string; stderr: string },
     )
   expect((await results(first?.runId)).slice(0, 5).map((r) => [r.code, r.stderr])).toEqual(
-    Array.from({ length: 5 }, () => [0, '']),
+    Array.from({ length: 5 }, (_, i) => [
+      0,
+      i === 0 ? expect.stringMatching(/^(?:Starting Web…\n)?$/) : '',
+    ]),
   )
   expect(first?.result.kind).toBe('created')
   const filed = async () =>
@@ -260,14 +268,21 @@ test('an Audit files one Backlog Task with its screenshot, and a second Audit of
 // Its own setup: an Electron App instead of the web App, started in the real OS sandbox.
 test('an Automation Run drives its Electron App in the sandbox with a hidden window, and every Electron process ends with the firing', async () => {
   const mark = `stub-electron-${randomUUID()}`
-  const { client, ok } = await setUp([
-    '      - name: Desk',
-    '        kind: command',
-    '        electron: true',
-    `        run: "'${resolveElectron()}' '${stubElectron}' $TED_ELECTRON_ARGS"`,
-    '        env:',
-    `          STUB_ELECTRON_MARK: ${mark}`,
-  ])
+  const electron = resolveElectron()
+  const executableDir = path.dirname(electron)
+  const bundle =
+    process.platform === 'darwin' ? path.resolve(executableDir, '../..') : executableDir
+  const { client, ok } = await setUp({
+    reads: [stubElectron, bundle],
+    apps: [
+      '      - name: Desk',
+      '        kind: command',
+      '        electron: true',
+      `        run: "'${electron}' '${stubElectron}' $TED_ELECTRON_ARGS"`,
+      '        env:',
+      `          STUB_ELECTRON_MARK: ${mark}`,
+    ],
+  })
   const electronProcesses = async () => {
     const args =
       process.platform === 'darwin' ? ['-axEww', '-o', 'command='] : ['axeww', '-o', 'command=']
@@ -336,7 +351,10 @@ test('an Automation Run drives its Electron App in the sandbox with a hidden win
     (t) => JSON.parse(t) as { code: number; stdout: string; stderr: string },
   )
   expect(results.slice(0, 15).map((r) => [r.code, r.stderr])).toEqual(
-    Array.from({ length: 15 }, () => [0, '']),
+    Array.from({ length: 15 }, (_, i) => [
+      0,
+      i === 0 ? expect.stringMatching(/^(?:Starting Desk…\n)?$/) : '',
+    ]),
   )
   expect(results[1]?.stdout).toMatch(/^Desk · widgets · electron · running · port \d+$/m)
   expect(results[3]?.stdout).toContain('Desk window')

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, readFile, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   AgentKind,
@@ -156,7 +156,6 @@ import {
   declaredSendBackCauses,
   defaultInstructionCheckTimeout,
   isChat,
-  isLoopbackUrl,
   isTrackerGroupAsk,
   joinChoices,
   keepArchiveChoice,
@@ -210,7 +209,7 @@ import {
   type SimulatorOptions,
 } from '../apps/apps.ts'
 import { type AppDeclaration, appDeclarations } from '../apps/declared.ts'
-import { createRunBrowsers } from '../apps/run-browser.ts'
+import type { RunAppHooks } from '../apps/run-apps.ts'
 import { AsanaReadError } from '../asana/asana.ts'
 import { checkAsanaRoot, confirmAsanaScope, listAsanaIntake, scopeName } from '../asana/intake.ts'
 import { confirmAsanaProject, listAsanaProjects } from '../asana/projects.ts'
@@ -585,13 +584,6 @@ export type Caller =
   | { kind: 'run'; runId: string }
   | { kind: 'phone'; phoneId: string }
 
-export interface RunAppOwner {
-  ready: Promise<void>
-  owns(runId: string): boolean
-  live(runId: string): boolean
-  appTask(runId: string): Promise<AppTask>
-}
-
 export interface TaskPlanning {
   fromTask(input: { taskId: string; sizeCheckId: string; text: string }): Promise<{
     id: string
@@ -893,16 +885,11 @@ export interface Tasks {
   recordApp(ref: string, caller: Caller, request: RecordAppRequest): Promise<AppCapture>
   simulators(): SimulatorSlots
   emulators(): SimulatorSlots
-  setRunAppOwner(owner: RunAppOwner): void
-  listRunApps(runId: string, caller: Caller): Promise<TaskApp[]>
-  startRunApp(runId: string, caller: Caller, app: StartAppRequest): Promise<TaskApp>
-  stopRunApp(runId: string, caller: Caller, app: AppRef): Promise<TaskApp>
-  showRunApp(runId: string, caller: Caller, app: AppRef): Promise<TaskApp>
-  runAppLog(runId: string, caller: Caller, app: AppRef): Promise<AppLog>
-  stopRunApps(runId: string): Promise<void>
-  runBrowserCommand(runId: string, caller: Caller, request: BrowserRequest): Promise<BrowserResult>
-  runBrowserCapture(runId: string, caller: Caller, hash: string): Attachment
-  runDeviceCommand(runId: string, caller: Caller, request: DeviceRequest): Promise<DeviceResult>
+  taskDeviceCommand(
+    taskId: string,
+    caller: Caller & { kind: 'run' },
+    request: DeviceRequest,
+  ): Promise<DeviceResult>
   planApproved(taskId: string, input: PlanApproval): Promise<void>
   stopLeadForChildren(taskId: string): Promise<void>
   planEnded(taskId: string, input: PlanEnd): Promise<void>
@@ -922,7 +909,14 @@ function withoutRepeats(files: readonly Attachment[]): Attachment[] {
   return [...seen.values()]
 }
 
+interface TaskServices {
+  tasks: Tasks
+  apps: Apps
+}
+
 export function createTasks(options: {
+  runApps: RunAppHooks
+  automationUploads: Set<string>
   storageLocations?: StorageLocations
   testReportingEnv?: (
     task: Task,
@@ -997,7 +991,7 @@ export function createTasks(options: {
   ) => Promise<SaveSettingsResult>
   sandbox: Sandbox
   checkSlots: CheckSlots
-}): Tasks {
+}): TaskServices {
   const {
     store,
     runs,
@@ -1080,7 +1074,7 @@ export function createTasks(options: {
   const humanWaitMs = 15_000
   const signoffWaitMs = 60_000
   const runUploads = new Set<string>()
-  const automationUploads = new Set<string>()
+  const { automationUploads } = options
   const checkOwnFiles = (task: StoredTask, files: readonly Attachment[]) => {
     const known = new Set(store.taskFiles(task.id).map((a) => a.hash))
     const foreign = files.find((a) => !known.has(a.hash) && !runUploads.has(`${task.id}:${a.hash}`))
@@ -1179,25 +1173,6 @@ export function createTasks(options: {
     timer.abort()
   }
   const pullRequests = options.gh && createPullRequests({ store, gh: options.gh })
-  let runAppOwner: RunAppOwner | undefined
-  let ownerSet: (owner: RunAppOwner) => void = () => {}
-  const ownerKnown = new Promise<RunAppOwner>((resolve) => {
-    ownerSet = resolve
-  })
-
-  async function ownerAppTask(id: string): Promise<AppTask> {
-    if (store.getTask(id) === undefined && store.automations.firing(id) !== undefined) {
-      const owner = await ownerKnown
-      await owner.ready
-      if (owner.owns(id)) return owner.appTask(id)
-    }
-    return appTask(id)
-  }
-  const runBrowsers = createRunBrowsers({
-    dir: path.join(path.dirname(worktreesDir), 'browsers'),
-    env: () => options.env?.() ?? process.env,
-    lowPriority: () => store.settings().lowPriorityWork,
-  })
   const busy =
     options.busy ??
     createBusyHold({
@@ -1238,21 +1213,15 @@ export function createTasks(options: {
           )
           .catch(() => undefined)
       }
-      if (event.type === 'apps-changed' && runBrowsers.opened(event.taskId)) {
-        const runId = event.taskId
-        void apps.list(runId).then(
-          (list) => runBrowsers.appsChanged(runId, list),
-          () => runBrowsers.close(runId),
-        )
-      }
+      if (event.type === 'apps-changed') options.runApps.changed(event.taskId)
       for (const listener of listeners) listener(event)
     },
     keep(taskId) {
       const task = store.getTask(taskId)
-      if (task === undefined) return store.automations.firing(taskId)?.state === 'started'
+      if (task === undefined) return options.runApps.keep(taskId)
       return !task.archived && task.stage !== 'done'
     },
-    task: ownerAppTask,
+    task: (id) => options.runApps.resolve(id, appTask),
     sandbox: options.sandbox,
     sandboxProblem,
   })
@@ -1476,27 +1445,6 @@ export function createTasks(options: {
         attachments: [attachment],
       })
     return attachment
-  }
-
-  async function saveRunCapture(runId: string, file: string, app: string): Promise<Attachment> {
-    if (!options.saveAttachment) throw new RequestError(503, 'Ted can’t save files here')
-    const attachment = await options
-      .saveAttachment(file, `${app} screenshot.png`, 'image/png')
-      .finally(() => rm(file, { force: true }))
-    store.automations.recordBrowserCapture(runId, attachment)
-    await store.persisted()
-    automationUploads.add(`${runId}:${attachment.hash}`)
-    return attachment
-  }
-
-  async function ownedRun(runId: string, caller: Caller): Promise<void> {
-    if (caller.kind === 'run' && caller.runId !== runId) {
-      throw new RequestError(403, 'A Run can reach only its own Apps')
-    }
-    await runAppOwner?.ready
-    if (runAppOwner?.owns(runId) !== true) {
-      throw new RequestError(404, 'This Run has no checkout, so it has no Apps')
-    }
   }
 
   function runnableApps(ref: string, caller: Caller) {
@@ -10164,7 +10112,7 @@ export function createTasks(options: {
     return startInBackground === true ? queueAndAnswer(task.id, cause) : start(task.id, {}, cause)
   }
 
-  return {
+  const tasks: Tasks = {
     failureContext(ref, id, caller) {
       const task = caller.kind === 'run' ? ownTask(ref, caller).task : find(ref)
       const context =
@@ -11790,7 +11738,6 @@ export function createTasks(options: {
       mergeWatcher.close()
       browser.close()
       browserApps.clear()
-      runBrowsers.closeAll()
       subAgents.close()
       heldRequests.close()
       leadLifecycle.close()
@@ -11933,111 +11880,22 @@ export function createTasks(options: {
     },
     simulators: () => apps.simulators(),
     emulators: () => apps.emulators(),
-    setRunAppOwner(owner) {
-      runAppOwner = owner
-      ownerSet(owner)
-    },
-    async listRunApps(runId, caller) {
-      await ownedRun(runId, caller)
-      return apps.list(runId)
-    },
-    async startRunApp(runId, caller, { shutDown: _, reason: __, ...app }) {
-      await ownedRun(runId, caller)
-      if (caller.kind !== 'run')
-        throw new RequestError(403, 'Only the Automation’s Run starts its Apps')
-      if (runAppOwner?.live(runId) !== true) throw new RequestError(409, 'This Run has ended')
-      return apps.start(runId, app, 'automation', { runId })
-    },
-    async stopRunApp(runId, caller, app) {
-      await ownedRun(runId, caller)
-      return apps.stop(runId, app)
-    },
-    async showRunApp(runId, caller, app) {
-      await ownedRun(runId, caller)
-      return apps.show(runId, app)
-    },
-    async runAppLog(runId, caller, app) {
-      await ownedRun(runId, caller)
-      return apps.log(runId, app)
-    },
-    stopRunApps(runId) {
-      runBrowsers.close(runId)
-      return apps.stopTask(runId)
-    },
-    async runBrowserCommand(runId, caller, request) {
-      await ownedRun(runId, caller)
-      if (caller.kind !== 'run')
-        throw new RequestError(403, 'Only the Automation’s Run uses its browser')
-      if (runAppOwner?.live(runId) !== true) throw new RequestError(409, 'This Run has ended')
-      if (store.newWorkHold() !== undefined) throw new RequestError(507, 'New work is on hold')
-      const selected = request.app ?? runBrowsers.opened(runId)
-      if (!selected) throw new RequestError(409, 'Open an App with ted browser open first')
-      const matches = (await apps.list(runId)).filter(
-        (a) =>
-          a.name === selected.name && (selected.repo === undefined || a.repo === selected.repo),
-      )
-      const shown = matches.length === 1 ? matches[0] : undefined
-      if (!shown) throw new RequestError(409, 'Choose a running App this Run started, and its repo')
-      const web = shown.kind === 'web' && !!shown.url && isLoopbackUrl(shown.url)
-      const desktop =
-        shown.kind === 'command' &&
-        shown.electron === true &&
-        !!shown.port &&
-        shown.startedBy !== 'human'
-      if (shown.state !== 'running' || shown.removed || !(web || desktop))
+    async taskDeviceCommand(taskId, caller, request) {
+      const { task } = taskLead(taskId, caller, 'controls its device Apps')
+      const readsInWork = request.action === 'screen' && handsOff(task.stage)
+      if (task.archived || task.stopped || liveLead(task)?.id !== caller.runId)
+        throw new RequestError(403, 'Only a live Task Lead can control its device Apps')
+      if (!readsInWork && !validates(task.stage))
         throw new RequestError(
-          409,
-          'Choose a running web or Electron App this Run started, and its repo',
+          403,
+          request.action === 'screen'
+            ? 'Only a Work or Validate Task Lead can use ted app screen'
+            : `Only a Validate Task Lead can use ted app ${request.action}`,
         )
-      const { capture, ...result } = await runBrowsers.command(runId, shown, request)
-      if (!capture) return result
-      if (!options.saveAttachment) throw new RequestError(503, 'Ted can’t save files here')
-      const dir = path.join(path.dirname(worktreesDir), 'browsers')
-      const file = path.join(dir, `capture-${randomUUID()}.png`)
-      await writeFile(file, capture, { mode: 0o600 })
-      return { ...result, attachment: await saveRunCapture(runId, file, shown.name) }
-    },
-    async runDeviceCommand(runId, caller, request) {
-      if (caller.kind !== 'run' || caller.runId !== runId)
-        throw new RequestError(403, 'A Run can reach only its own Apps')
-      const taskId = store.getRun(runId)?.taskId
-      if (taskId && !store.automations.firing(runId)) {
-        const { task } = taskLead(taskId, caller, 'controls its device Apps')
-        const readsInWork = request.action === 'screen' && handsOff(task.stage)
-        if (task.archived || task.stopped || liveLead(task)?.id !== runId)
-          throw new RequestError(403, 'Only a live Task Lead can control its device Apps')
-        if (!readsInWork && !validates(task.stage))
-          throw new RequestError(
-            403,
-            request.action === 'screen'
-              ? 'Only a Work or Validate Task Lead can use ted app screen'
-              : `Only a Validate Task Lead can use ted app ${request.action}`,
-          )
-        if (request.action !== 'screen' && request.action !== 'tap' && request.action !== 'pair')
-          throw new RequestError(403, 'Validate Task Leads can use screen, tap and pair')
-        if (store.newWorkHold() !== undefined) throw new RequestError(507, 'New work is on hold')
-        return { text: await apps.control(task.id, request, 'task-lead') }
-      }
-      await ownedRun(runId, caller)
-      if (request.action === 'pair')
-        throw new RequestError(403, 'Only a Validate Task Lead can send a pairing code')
-      if (runAppOwner?.live(runId) !== true) throw new RequestError(409, 'This Run has ended')
+      if (request.action !== 'screen' && request.action !== 'tap' && request.action !== 'pair')
+        throw new RequestError(403, 'Validate Task Leads can use screen, tap and pair')
       if (store.newWorkHold() !== undefined) throw new RequestError(507, 'New work is on hold')
-      if (request.action !== 'screenshot') return { text: await apps.control(runId, request) }
-      if (!options.saveAttachment) throw new RequestError(503, 'Ted can’t save files here')
-      const { file, app } = await apps.screenshot(runId, request.app)
-      const attachment = await saveRunCapture(runId, file, app.name)
-      return { text: `Took a screenshot of ${app.name}.`, attachment }
-    },
-    runBrowserCapture(runId, caller, hash) {
-      if (caller.kind === 'run' && caller.runId !== runId)
-        throw new RequestError(403, 'A Run can reach only its own browser')
-      const capture = store.automations
-        .browserCaptures([runId])
-        .get(runId)
-        ?.find((c) => c.hash === hash)
-      if (!capture) throw new RequestError(404, 'No browser capture on this Run')
-      return capture
+      return { text: await apps.control(task.id, request, 'task-lead') }
     },
     async stopApp(ref, caller, app) {
       const lead = caller.kind === 'run' ? taskLead(ref, caller, 'stops an App') : undefined
@@ -12056,6 +11914,7 @@ export function createTasks(options: {
       return apps.log(find(ref).id, app)
     },
   }
+  return { tasks, apps }
 }
 
 const mergeOffMessage =
